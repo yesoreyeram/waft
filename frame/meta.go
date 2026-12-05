@@ -171,6 +171,22 @@ func (m Meta) clone() Meta {
 	return m
 }
 
+// metaOverhead is the fixed size [Collect] counts for each batch it keeps.
+const metaOverhead = 64
+
+// size estimates the memory m holds, for [Collect]'s byte budget: a fixed
+// overhead plus each reason and source with its strings.
+func (m Meta) size() int64 {
+	n := int64(metaOverhead)
+	for _, r := range m.Reasons {
+		n += int64(metaOverhead + len(r.Code) + len(r.Message) + len(r.Node))
+	}
+	for _, s := range m.Lineage {
+		n += int64(metaOverhead + len(s.Connector) + len(s.Version) + len(s.Operation) + len(s.CredentialID))
+	}
+	return n
+}
+
 // MergeMeta combines the metadata of frames that are combined into one.
 //
 //   - Status is the worst status.

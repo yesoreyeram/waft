@@ -69,6 +69,13 @@ func TestDiff(t *testing.T) {
 			}
 		})
 	}
+	bdefs := []frame.FieldDef{{Name: "y", Type: frame.NullableOf(frame.Bytes)}}
+	if err := frametest.Diff(mk(t, "a", frame.StatusComplete, bdefs, []any{[]byte(nil)}), mk(t, "a", frame.StatusComplete, bdefs, []any{[]byte{}})); err != nil {
+		t.Errorf("Diff of nil and empty bytes = %v", err)
+	}
+	if err := frametest.Diff(mk(t, "a", frame.StatusComplete, bdefs, []any{nil}), mk(t, "a", frame.StatusComplete, bdefs, []any{[]byte{}})); err == nil {
+		t.Error("Diff of null and empty bytes = nil")
+	}
 	if err := frametest.Diff(nil, nil); err != nil {
 		t.Errorf("Diff(nil, nil) = %v", err)
 	}

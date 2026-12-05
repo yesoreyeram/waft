@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 )
 
 // Stream is a sequence of frame batches with one schema, for results too
@@ -17,7 +18,8 @@ type Stream = iter.Seq2[*Frame, error]
 //   - A field is nullable in the result if it is nullable in any input, or
 //     missing from any input (its values there are counted as missing).
 //   - Int64 and Float64 widen to Float64; any other kind mismatch widens to
-//     JSON. Each widening adds a [ReasonTypeWidened] reason.
+//     JSON. Each field whose kind differs between inputs adds one
+//     [ReasonTypeWidened] reason, whatever the order of the inputs.
 //   - Field metadata comes from the first input that has the field, except
 //     the classification, which is the most sensitive one of any input
 //     (see [MoreSensitive]).
@@ -32,6 +34,7 @@ func Concat(frames ...*Frame) (*Frame, error) {
 	var defs []FieldDef
 	index := map[string]int{}
 	present := map[string]int{} // field name -> number of frames that have it
+	var mixed []bool            // per output field: inputs disagree on the kind
 	var reasons []Reason
 	for _, fr := range frames {
 		for _, fd := range fr.fields {
@@ -40,18 +43,26 @@ func Concat(frames ...*Frame) (*Frame, error) {
 			if !ok {
 				index[fd.name] = len(defs)
 				defs = append(defs, FieldDef{Name: fd.name, Type: fd.typ, Meta: fd.meta})
+				mixed = append(mixed, false)
 				continue
 			}
 			d := &defs[i]
 			d.Meta.Classification = MoreSensitive(d.Meta.Classification, fd.meta.Classification)
 			d.Type.Nullable = d.Type.Nullable || fd.typ.Nullable
-			if k := widen(d.Type.Kind, fd.typ.Kind); k != d.Type.Kind {
-				reasons = append(reasons, Reason{
-					Code:    ReasonTypeWidened,
-					Message: fmt.Sprintf("field %q widened from %s to %s across batches", fd.name, d.Type.Kind, k),
-				})
-				d.Type.Kind = k
+			if fd.typ.Kind != d.Type.Kind {
+				// Widening is monotonic, so any disagreement means some input
+				// is converted, whichever order the batches come in.
+				mixed[i] = true
+				d.Type.Kind = widen(d.Type.Kind, fd.typ.Kind)
 			}
+		}
+	}
+	for i := range defs {
+		if mixed[i] {
+			reasons = append(reasons, Reason{
+				Code:    ReasonTypeWidened,
+				Message: fmt.Sprintf("field %q has different kinds across batches and was widened to %s", defs[i].Name, defs[i].Type.Kind),
+			})
 		}
 	}
 	for i := range defs {
@@ -68,23 +79,16 @@ func Concat(frames ...*Frame) (*Frame, error) {
 	if err != nil {
 		return nil, err
 	}
-	row := make([]any, len(defs))
-	for _, fr := range frames {
-		cols := make([]*Field, len(defs))
-		for i, d := range defs {
-			cols[i], _ = fr.Field(d.Name)
-		}
-		for r := range fr.Len() {
-			for i, d := range defs {
-				row[i], err = convertValue(cols[i], r, d.Type.Kind)
-				if err != nil {
-					return nil, err
-				}
+	if len(defs) == 0 {
+		// Without fields there are no cells to copy: only the row counts add up.
+		for _, fr := range frames {
+			if fr.Len() > math.MaxInt-b.rows {
+				return nil, fmt.Errorf("%w: total row count overflows", ErrInvalid)
 			}
-			if err := b.AppendRow(row...); err != nil {
-				return nil, err
-			}
+			b.rows += fr.Len()
 		}
+	} else if err := appendFrames(b, frames, defs, index); err != nil {
+		return nil, err
 	}
 	out, err := b.Build()
 	if err != nil {
@@ -98,6 +102,32 @@ func Concat(frames ...*Frame) (*Frame, error) {
 	m := MergeMeta(metas...)
 	m.Reasons = append(m.Reasons, reasons...)
 	return out.WithMeta(m), nil
+}
+
+// appendFrames appends the rows of frames to b, converting each value to the
+// merged schema defs. index maps a field name to its position in defs.
+func appendFrames(b *Builder, frames []*Frame, defs []FieldDef, index map[string]int) error {
+	row := make([]any, len(defs))
+	cols := make([]*Field, len(defs)) // per output field, the input field (nil when absent)
+	for _, fr := range frames {
+		clear(cols)
+		for _, fd := range fr.fields {
+			cols[index[fd.name]] = fd
+		}
+		for r := range fr.Len() {
+			for i, d := range defs {
+				v, err := convertValue(cols[i], r, d.Type.Kind)
+				if err != nil {
+					return err
+				}
+				row[i] = v
+			}
+			if err := b.AppendRow(row...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // widen returns the kind that can hold values of both a and b.
@@ -137,6 +167,12 @@ func convertValue(f *Field, r int, to Kind) (any, error) {
 // reached it stops reading and returns a frame marked [StatusTruncated].
 // When the stream yields an error, Collect returns the rows read so far
 // marked [StatusPartial], together with the error.
+//
+// Every batch is kept until the end, so besides its cells each batch counts
+// a fixed overhead plus the size of its reasons and lineage toward
+// MaxBytes. With MaxBytes set, a stream of empty batches therefore stops
+// too; with only MaxRows set, only rows are bounded. The overhead is not
+// part of the result's [Frame.Size].
 func Collect(s Stream, limits Limits) (*Frame, error) {
 	var batches []*Frame
 	var rows int
@@ -149,17 +185,23 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 			streamErr = err
 			break
 		}
-		if limits.MaxRows > 0 && rows+batch.Len() > limits.MaxRows {
+		// Compare with the remaining budget: adding to it could overflow.
+		if limits.MaxRows > 0 && batch.Len() > limits.MaxRows-rows {
 			batch = batch.Slice(0, limits.MaxRows-rows)
 			truncated = ReasonRowCap
 		}
-		if limits.MaxBytes > 0 && bytes+batch.Size() > limits.MaxBytes {
-			batch = fitBytes(batch, limits.MaxBytes-bytes)
+		overhead := batch.meta.size()
+		if limits.MaxBytes > 0 && overhead > limits.MaxBytes-bytes {
+			truncated = ReasonByteCap
+			break
+		}
+		if limits.MaxBytes > 0 && batch.Size() > limits.MaxBytes-bytes-overhead {
+			batch = fitBytes(batch, limits.MaxBytes-bytes-overhead)
 			truncated = ReasonByteCap
 		}
 		batches = append(batches, batch)
 		rows += batch.Len()
-		bytes += batch.Size()
+		bytes += batch.Size() + overhead
 		if truncated != "" {
 			break
 		}

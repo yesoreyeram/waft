@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 )
 
 // Missing marks a value that was absent in the source (for example a JSON
+// key that was not present). It is stored as a null and tracked per row; see
 // [Field.MissingCount] and [Field.IsMissing]. Use nil for an explicit null.
-// [Field.MissingCount]. Use nil for an explicit null.
 var Missing = missing{}
 
 type missing struct{}
@@ -32,7 +33,9 @@ func WithName(name string) Option { return func(b *Builder) { b.name = name } }
 // [StatusTruncated] with a reason.
 func WithLimits(l Limits) Option { return func(b *Builder) { b.limits = l } }
 
-// WithCapacity preallocates room for n rows.
+// WithCapacity preallocates room for n rows. The capacity is clamped to the
+// limits (see [WithLimits]), so it never allocates more than they allow;
+// a negative n is treated as 0.
 func WithCapacity(n int) Option { return func(b *Builder) { b.capacity = n } }
 
 // Lenient makes the builder accept a null in a non-nullable field: the field
@@ -68,6 +71,7 @@ func NewBuilder(defs []FieldDef, opts ...Option) (*Builder, error) {
 		o(b)
 	}
 	seen := map[string]bool{}
+	var rowSize int64 // fixed size of one row, payloads excluded
 	for _, d := range defs {
 		if d.Name == "" {
 			return nil, fmt.Errorf("%w: empty field name", ErrInvalid)
@@ -79,14 +83,31 @@ func NewBuilder(defs []FieldDef, opts ...Option) (*Builder, error) {
 			return nil, fmt.Errorf("%w: field %q has invalid kind %s", ErrInvalid, d.Name, d.Type.Kind)
 		}
 		seen[d.Name] = true
+		rowSize += cellSize(d.Type.Kind, 0)
+	}
+	capacity := b.clampCapacity(rowSize)
+	for _, d := range defs {
 		b.fields = append(b.fields, &Field{
 			name:   d.Name,
 			typ:    d.Type,
 			meta:   d.Meta,
-			values: newStorage(d.Type.Kind, b.capacity),
+			values: newStorage(d.Type.Kind, capacity),
 		})
 	}
 	return b, nil
+}
+
+// clampCapacity returns the requested capacity, limited to the number of
+// rows of rowSize bytes that fit in the limits.
+func (b *Builder) clampCapacity(rowSize int64) int {
+	n := max(b.capacity, 0)
+	if b.limits.MaxRows > 0 {
+		n = min(n, b.limits.MaxRows)
+	}
+	if b.limits.MaxBytes > 0 && rowSize > 0 {
+		n = int(min(int64(n), b.limits.MaxBytes/rowSize))
+	}
+	return n
 }
 
 // Len returns the number of rows appended so far.
@@ -247,6 +268,10 @@ func normalize(k Kind, v any) (any, error) {
 		}
 	case String:
 		if x, ok := v.(string); ok {
+			if !utf8.ValidString(x) {
+				// JSON cannot carry it: the wire format would replace it with U+FFFD.
+				return nil, fmt.Errorf("%w: string is not valid UTF-8", ErrInvalid)
+			}
 			return x, nil
 		}
 	case Time:
@@ -271,7 +296,7 @@ func normalize(k Kind, v any) (any, error) {
 		default:
 			return nil, fmt.Errorf("%w: got %T, want json.RawMessage", ErrTypeMismatch, v)
 		}
-		if !json.Valid(raw) {
+		if !json.Valid(raw) || !utf8.Valid(raw) {
 			return nil, fmt.Errorf("%w: invalid JSON value", ErrInvalid)
 		}
 		return json.RawMessage(raw), nil
@@ -336,6 +361,9 @@ func (b *Builder) Build() (*Frame, error) {
 
 	f := &Frame{name: b.name, fields: b.fields, meta: meta}
 	b.fields = nil
+	if err := f.Validate(); err != nil { // Meta is public and may hold an unknown status
+		return nil, err
+	}
 	return f, nil
 }
 

@@ -86,6 +86,10 @@ func schemaString(defs []frame.FieldDef) string {
 
 func valueEqual(a, b any) bool {
 	switch x := a.(type) {
+	case []byte:
+		// nil and empty are the same non-null value: JSON decodes nil as empty.
+		y, ok := b.([]byte)
+		return ok && bytes.Equal(x, y)
 	case time.Time:
 		y, ok := b.(time.Time)
 		return ok && x.Equal(y)

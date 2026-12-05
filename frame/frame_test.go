@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"log/slog"
 	"math"
@@ -519,7 +520,9 @@ func TestCollect(t *testing.T) {
 		}
 	})
 	t.Run("byte cap", func(t *testing.T) {
-		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{MaxBytes: 20})
+		// The first batch costs 64 bytes of overhead plus 18 of cells; the
+		// second's overhead no longer fits.
+		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{MaxBytes: 100})
 		if err != nil || f.Len() != 2 || f.Status() != frame.StatusTruncated {
 			t.Fatalf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
 		}
@@ -942,7 +945,7 @@ func TestCollectByteCapSlicesOnce(t *testing.T) {
 		return after.Mallocs - before.Mallocs
 	}
 	byRows := collect(frame.Limits{MaxRows: 999})
-	byBytes := collect(frame.Limits{MaxBytes: 9 * 999})
+	byBytes := collect(frame.Limits{MaxBytes: 9*999 + 64}) // 64: the batch overhead Collect counts
 	// Finding the cut-off must not copy the batch again and again.
 	if byBytes > byRows+50 {
 		t.Errorf("byte cap made %d allocations, row cap %d", byBytes, byRows)
@@ -1004,5 +1007,160 @@ func TestJSONKeepsRowsOfZeroColumnFrame(t *testing.T) {
 	bad := `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":-1,"bytes":0}}}`
 	if err := json.Unmarshal([]byte(bad), &back); !errors.Is(err, frame.ErrInvalid) {
 		t.Errorf("negative rows error = %v", err)
+	}
+}
+
+func TestCapacityClampedToLimits(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	b, err := frame.NewBuilder(defs, frame.WithCapacity(1_000_000), frame.WithLimits(frame.Limits{MaxRows: 1_000_000, MaxBytes: 25}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Errorf("NewBuilder allocated %d bytes, want the capacity clamped to the byte limit", got)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	b2, _ := frame.NewBuilder(defs, frame.WithCapacity(1_000_000), frame.WithLimits(frame.Limits{MaxRows: 1}))
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Errorf("NewBuilder allocated %d bytes, want the capacity clamped to the row limit", got)
+	}
+	if err := b.AppendRow(t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := frame.NewBuilder(defs, frame.WithCapacity(-1)); err != nil {
+		t.Errorf("negative capacity: %v", err)
+	}
+	runtime.KeepAlive(b2)
+}
+
+func TestInvalidUTF8Rejected(t *testing.T) {
+	b, _ := frame.NewBuilder([]frame.FieldDef{
+		{Name: "s", Type: frame.NullableOf(frame.String)},
+		{Name: "j", Type: frame.NullableOf(frame.JSON)},
+	})
+	if err := b.AppendRow(string([]byte{0xff}), nil); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("invalid UTF-8 string error = %v", err)
+	}
+	if err := b.AppendRow(nil, json.RawMessage("\"\xff\"")); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("invalid UTF-8 JSON error = %v", err)
+	}
+	if b.Len() != 0 {
+		t.Errorf("Len = %d", b.Len())
+	}
+}
+
+// zeroColumn returns a valid zero-column frame with n rows.
+func zeroColumn(t *testing.T, n int) *frame.Frame {
+	t.Helper()
+	var f frame.Frame
+	data := fmt.Sprintf(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":%d,"bytes":0}}}`, n)
+	if err := json.Unmarshal([]byte(data), &f); err != nil {
+		t.Fatal(err)
+	}
+	return &f
+}
+
+func TestCollectZeroColumnRowsCannotOverflow(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f, err := frame.Collect(stream([]*frame.Frame{zeroColumn(t, 1), zeroColumn(t, math.MaxInt)}, -1), frame.Limits{MaxRows: 1})
+		if err != nil || f.Len() != 1 || f.Status() != frame.StatusTruncated {
+			t.Errorf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
+		}
+		if _, err := frame.Concat(zeroColumn(t, 1), zeroColumn(t, math.MaxInt)); !errors.Is(err, frame.ErrInvalid) {
+			t.Errorf("Concat overflow error = %v", err)
+		}
+		f, err = frame.Concat(zeroColumn(t, 2), zeroColumn(t, math.MaxInt-2))
+		if err != nil || f.Len() != math.MaxInt {
+			t.Errorf("Concat Len=%d err=%v", f.Len(), err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Collect or Concat iterated over the advertised rows")
+	}
+}
+
+func TestCollectBoundsEmptyBatches(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	empty := build(t, defs, nil).WithMeta(frame.Meta{Lineage: []frame.Source{{Connector: "api"}}})
+	endless := func(yield func(*frame.Frame, error) bool) {
+		for yield(empty, nil) {
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f, err := frame.Collect(endless, frame.Limits{MaxBytes: 1 << 20})
+		if err != nil || f.Status() != frame.StatusTruncated || f.Len() != 0 {
+			t.Errorf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
+			return
+		}
+		if got := f.Meta().Lineage; len(got) != 1 || got[0].Connector != "api" {
+			t.Errorf("lineage = %v", got)
+		}
+		if _, ok := f.Field("n"); !ok {
+			t.Error("schema of the empty batches was lost")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Collect never stopped reading empty batches")
+	}
+}
+
+func TestBuildValidatesMeta(t *testing.T) {
+	b, _ := frame.NewBuilder(nil)
+	b.Meta.Status = frame.Status(42)
+	if _, err := b.Build(); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("Build error = %v", err)
+	}
+}
+
+func TestConcatWidenReasonIndependentOfOrder(t *testing.T) {
+	fl := build(t, []frame.FieldDef{{Name: "v", Type: frame.NonNull(frame.Float64)}}, [][]any{{1.5}})
+	in := build(t, []frame.FieldDef{{Name: "v", Type: frame.NonNull(frame.Int64)}}, [][]any{{int64(2)}})
+	js := build(t, []frame.FieldDef{{Name: "v", Type: frame.NonNull(frame.JSON)}}, [][]any{{json.RawMessage(`"x"`)}})
+	for name, frames := range map[string][]*frame.Frame{
+		"float first": {fl, in},
+		"int first":   {in, fl},
+		"json first":  {js, in},
+		"json last":   {in, js},
+	} {
+		got, err := frame.Concat(frames...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		for _, r := range got.Meta().Reasons {
+			if r.Code == frame.ReasonTypeWidened {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s: %d type_widened reasons, want 1", name, n)
+		}
+	}
+}
+
+func BenchmarkConcatWide(b *testing.B) {
+	defs := make([]frame.FieldDef, 500)
+	row := make([]any, len(defs))
+	for i := range defs {
+		defs[i] = frame.FieldDef{Name: fmt.Sprint("c", i), Type: frame.NonNull(frame.Int64)}
+		row[i] = int64(i)
+	}
+	f := build(b, defs, [][]any{row})
+	for b.Loop() {
+		_, _ = frame.Concat(f, f)
 	}
 }
