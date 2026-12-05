@@ -244,7 +244,10 @@ func (f *Frame) overhead() int64 {
 // MergeMeta combines the metadata of frames that are combined into one.
 //
 //   - Status is the worst status.
-//   - Reasons and lineage are concatenated in order; duplicate sources are dropped.
+//   - Reasons and lineage are concatenated in order; duplicate sources are
+//     dropped. Sources are duplicates when their strings are equal and
+//     their FetchedAt times are the same instant, whatever their location
+//     or monotonic clock reading; the first one is kept.
 //   - Rows, bytes, pages, requests and duration are summed.
 //   - CacheHit is true only if every input was a cache hit.
 //   - AsOf is the oldest non-zero AsOf, so stale data is never hidden.
@@ -256,13 +259,13 @@ func MergeMeta(metas ...Meta) Meta {
 	}
 	cacheHit := true
 	out.Shape = metas[0].Shape
-	seen := map[Source]bool{}
+	seen := map[Source]bool{} // keyed by sourceKey
 	for _, m := range metas {
 		out.Status = Worse(out.Status, m.Status)
 		out.Reasons = append(out.Reasons, m.Reasons...)
 		for _, s := range m.Lineage {
-			if !seen[s] {
-				seen[s] = true
+			if k := sourceKey(s); !seen[k] {
+				seen[k] = true
 				out.Lineage = append(out.Lineage, s)
 			}
 		}
@@ -281,4 +284,12 @@ func MergeMeta(metas ...Meta) Meta {
 	}
 	out.Stats.CacheHit = cacheHit
 	return out
+}
+
+// sourceKey returns s with FetchedAt in one representation per instant
+// (UTC, without a monotonic reading), so == on keys compares instants as
+// [time.Time.Equal] does.
+func sourceKey(s Source) Source {
+	s.FetchedAt = s.FetchedAt.Round(0).UTC()
+	return s
 }

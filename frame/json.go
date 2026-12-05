@@ -179,14 +179,15 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	rows := -1
-	for _, wf := range w.Fields {
+	for i := range w.Fields {
+		wf := &w.Fields[i]
 		if rows == -1 {
 			rows = len(wf.Values)
 		} else if len(wf.Values) != rows {
 			return fmt.Errorf("%w: field %q has %d values, want %d", ErrInvalid, wf.Name, len(wf.Values), rows)
 		}
-		for i, m := range wf.Missing {
-			if m < 0 || m >= len(wf.Values) || (i > 0 && m <= wf.Missing[i-1]) {
+		for j, m := range wf.Missing {
+			if m < 0 || m >= len(wf.Values) || (j > 0 && m <= wf.Missing[j-1]) {
 				return fmt.Errorf("%w: field %q has missing rows out of order or range", ErrInvalid, wf.Name)
 			}
 		}
@@ -195,7 +196,8 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 	row := make([]any, len(defs))
 	next := make([]int, len(defs)) // per field, the next entry of Missing
 	for r := range max(rows, 0) {
-		for i, wf := range w.Fields {
+		for i := range w.Fields {
+			wf := &w.Fields[i] // a pointer: this runs per cell
 			// The error names the field, row and kind, never the value: cells
 			// may hold secrets or personal data.
 			v, err := unmarshalValue(defs[i].Type.Kind, wf.Values[r])

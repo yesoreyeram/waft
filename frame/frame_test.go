@@ -2189,3 +2189,24 @@ func TestConcatDisjointFieldsWithEmptyFrames(t *testing.T) {
 		t.Errorf("rows = %v, want %v", got, want)
 	}
 }
+
+// TestMergeMetaDedupsSourcesByInstant checks that sources fetched at the
+// same instant are duplicates whatever the time's location or monotonic
+// reading, as when frames come from different decoders or clocks.
+func TestMergeMetaDedupsSourcesByInstant(t *testing.T) {
+	now := time.Now() // has a monotonic reading
+	src := frame.Source{Connector: "c", FetchedAt: now}
+	inZone := src
+	inZone.FetchedAt = now.In(time.FixedZone("x", 3600))
+	stripped := src
+	stripped.FetchedAt = now.Round(0).UTC()
+	later := src
+	later.FetchedAt = now.Add(time.Second)
+	m := frame.MergeMeta(
+		frame.Meta{Lineage: []frame.Source{src}},
+		frame.Meta{Lineage: []frame.Source{inZone, stripped, later}},
+	)
+	if len(m.Lineage) != 2 || m.Lineage[0] != src || m.Lineage[1] != later {
+		t.Errorf("lineage = %v, want the first source and the later one", m.Lineage)
+	}
+}
