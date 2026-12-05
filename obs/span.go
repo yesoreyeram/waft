@@ -2,8 +2,8 @@ package obs
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"reflect"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -76,8 +76,8 @@ func RecordError(span trace.Span, err error) {
 
 // safeMessage returns a description of err that never includes its text.
 func safeMessage(err error) string {
-	if c, ok := errors.AsType[coder](err); ok && c.ErrorCode() != "" {
-		return c.ErrorCode()
+	if code := errorCode(err); code != "" {
+		return code
 	}
 	return "error"
 }
@@ -85,13 +85,54 @@ func safeMessage(err error) string {
 // errorAttrs returns the code and category attributes of err, if any.
 func errorAttrs(err error) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
-	if c, ok := errors.AsType[coder](err); ok && c.ErrorCode() != "" {
-		attrs = append(attrs, attribute.String(AttrErrorCode, c.ErrorCode()))
+	if code := errorCode(err); code != "" {
+		attrs = append(attrs, attribute.String(AttrErrorCode, code))
 	}
-	if c, ok := errors.AsType[categorizer](err); ok && c.ErrorCategory() != "" {
-		attrs = append(attrs, attribute.String(AttrErrorCategory, c.ErrorCategory()))
+	if cat := find(err, func(e error) string {
+		if c, ok := e.(categorizer); ok {
+			return c.ErrorCategory()
+		}
+		return ""
+	}); cat != "" {
+		attrs = append(attrs, attribute.String(AttrErrorCategory, cat))
 	}
 	return attrs
+}
+
+func errorCode(err error) string {
+	return find(err, func(e error) string {
+		if c, ok := e.(coder); ok {
+			return c.ErrorCode()
+		}
+		return ""
+	})
+}
+
+// find walks err's chain depth-first, in the order [errors.As] uses, and
+// returns the first non-empty value get reports. Nil pointers are skipped
+// rather than called, so a typed-nil error in an errors.Join cannot hide
+// the classification of a later one.
+func find(err error, get func(error) string) string {
+	if err == nil {
+		return ""
+	}
+	if v := reflect.ValueOf(err); v.Kind() == reflect.Pointer && v.IsNil() {
+		return ""
+	}
+	if v := get(err); v != "" {
+		return v
+	}
+	switch x := err.(type) {
+	case interface{ Unwrap() error }:
+		return find(x.Unwrap(), get)
+	case interface{ Unwrap() []error }:
+		for _, child := range x.Unwrap() {
+			if v := find(child, get); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 // SetResultStatus sets [AttrFrameStatus] and [AttrFrameRows] on span, to

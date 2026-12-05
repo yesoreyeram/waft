@@ -524,3 +524,42 @@ func TestRecordErrorNeverExportsErrorText(t *testing.T) {
 		}
 	}
 }
+
+type nilSafeErr struct{ code, category string }
+
+func (e *nilSafeErr) Error() string { return "nil-safe" }
+func (e *nilSafeErr) ErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	return e.code
+}
+func (e *nilSafeErr) ErrorCategory() string {
+	if e == nil {
+		return ""
+	}
+	return e.category
+}
+
+func TestErrorAttrsSkipTypedNil(t *testing.T) {
+	var typedNil *nilSafeErr
+	real := faultErr{"connector.unavailable", "retryable"}
+	for name, err := range map[string]error{
+		"join":         errors.Join(typedNil, real),
+		"wrapped join": fmt.Errorf("op: %w", errors.Join(io.EOF, typedNil, real)),
+		"multi %w":     fmt.Errorf("%w; %w", typedNil, real),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := map[string]string{}
+			for _, kv := range errorAttrs(err) {
+				got[string(kv.Key)] = kv.Value.AsString()
+			}
+			if got[AttrErrorCode] != "connector.unavailable" || got[AttrErrorCategory] != "retryable" {
+				t.Errorf("attrs = %v", got)
+			}
+			if msg := safeMessage(err); msg != "connector.unavailable" {
+				t.Errorf("safeMessage = %q", msg)
+			}
+		})
+	}
+}
