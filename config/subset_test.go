@@ -33,13 +33,13 @@ func TestDecodeErrorLinesComeFromTheDocument(t *testing.T) {
 	}{
 		{&struct {
 			V lineEchoError `yaml:"v"`
-		}{}, "\nv: x\n", "line 2: invalid value for config.lineEchoError"},
+		}{}, "\nv: x\n", errRejected},
 		{&struct {
 			V lineEchoTypeError `yaml:"v"`
-		}{}, "\nv: x\n", "line 2: invalid value for config.lineEchoTypeError"},
+		}{}, "\nv: x\n", errRejected},
 		{&struct {
 			V map[string][]*lineEchoError `yaml:"v"`
-		}{}, "v:\n  a:\n    - x\n", "line 3: invalid value for config.lineEchoError"},
+		}{}, "v:\n  a:\n    - x\n", errRejected},
 	}
 	for _, tt := range tests {
 		err := Decode([]byte(tt.yaml), tt.dst)

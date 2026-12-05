@@ -46,19 +46,31 @@ func Load(ctx context.Context, path string, dst any) error {
 // Decode decodes the YAML document in data into dst strictly: keys that do
 // not match a field, duplicate keys, values of the wrong type (including
 // floats such as 8080.0 or 1e3 for integer fields: integers must be
-// written as integers) and more than one document are errors, as are
-// documents too large to decode quickly once aliases are expanded.
+// written as integers), arrays of the wrong length and more than one
+// document are errors, as are documents too large to decode quickly once
+// aliases are expanded.
 //
 // Decode accepts the subset of YAML that configuration files need: every
 // mapping key must be an untagged string, plain or quoted (or the merge
 // key <<), so keys such as 1, true, ~, !!binary cG9ydA== or [a] are
 // errors, and every map that yaml.v3 decodes into dst must have keys of
-// type string. A destination type holding any other map is an error
-// before decoding.
+// type string. A destination type holding any other map, or a pointer to
+// a yaml.Node (yaml.v3 decodes it as a struct; use a yaml.Node), is an
+// error before decoding.
 //
-// Errors are a [*DecodeError] that gives line numbers but never the
-// offending values, which might be sensitive. Empty input leaves dst
-// unchanged.
+// Decode first checks the document against the type of dst without
+// running any custom unmarshaler, and reports every problem it finds with
+// its line, leaving dst unchanged. Values of types that decode themselves
+// (with UnmarshalYAML, or UnmarshalText for scalars), other than this
+// package's [SecretRef] and [Sensitive], of interface types other than
+// any, and yaml.Node values are not checked then. Only if the check finds
+// nothing does yaml.v3 decode into dst, running each custom unmarshaler
+// once. If one of them fails or panics, Decode reports a single problem
+// without a line or the unmarshaler's message, and dst may be partly
+// updated.
+//
+// Errors are a [*DecodeError] that never gives the offending values, which
+// might be sensitive. Empty input leaves dst unchanged.
 func Decode(data []byte, dst any) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.IsNil() {
@@ -84,22 +96,41 @@ func Decode(data []byte, dst any) error {
 	if err := preflight(&root); err != nil {
 		return err
 	}
-
-	strict := yaml.NewDecoder(bytes.NewReader(data))
-	strict.KnownFields(true)
-	err := strict.Decode(dst)
-	// yaml.v3's messages may come from custom unmarshalers that quote the
-	// input, so the checker finds the problems itself.
-	c := checker{budget: maxVisits, explain: err != nil}
+	c := checker{budget: maxVisits}
 	c.check(&root, v.Type(), nil)
-	if err != nil && len(c.problems) == 0 {
-		c.add("invalid value")
-	}
 	if len(c.problems) > 0 {
 		return &DecodeError{Problems: c.problems}
 	}
+	return decodeOnce(data, dst)
+}
+
+// errRejected is the problem reported when decoding fails after the check
+// found nothing: a custom unmarshaler rejected a value or panicked. Its
+// message and panic value may quote the input, so neither is shown.
+const errRejected = "a value was rejected by its type's unmarshaler"
+
+// decodeOnce decodes data into dst with yaml.v3, the only place where
+// custom unmarshalers run.
+func decodeOnce(data []byte, dst any) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = &DecodeError{Problems: []string{errRejected}}
+		}
+	}()
+	strict := yaml.NewDecoder(bytes.NewReader(data))
+	strict.KnownFields(true)
+	if err := strict.Decode(dst); err != nil {
+		// yaml.v3 also limits the share of aliases in what it decodes, by
+		// a measure that depends on dst; its message quotes nothing.
+		if err.Error() == "yaml: "+errAliasing {
+			return &DecodeError{Problems: []string{errAliasing}}
+		}
+		return &DecodeError{Problems: []string{errRejected}}
+	}
 	return nil
 }
+
+const errAliasing = "document contains excessive aliasing"
 
 // DecodeError lists every problem found while decoding a YAML document,
 // each prefixed with its line number when known, for example
@@ -149,22 +180,39 @@ func safeKey(s string) bool {
 var (
 	durationType        = reflect.TypeFor[time.Duration]()
 	stringType          = reflect.TypeFor[string]()
+	nodeType            = reflect.TypeFor[yaml.Node]()
 	unmarshalerType     = reflect.TypeFor[yaml.Unmarshaler]()
+	obsoleteType        = reflect.TypeFor[interface{ UnmarshalYAML(func(any) error) error }]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
+
+// hasHook reports whether yaml.v3 passes values of type t, unless null, to
+// their own UnmarshalYAML method.
+func hasHook(t reflect.Type) bool {
+	pt := reflect.PointerTo(t)
+	return pt.Implements(unmarshalerType) || pt.Implements(obsoleteType)
+}
 
 // checkType rejects a destination type t holding a map, where yaml.v3
 // decodes into it, whose keys are not of type string. Merged keys then
 // compare as yaml.v3 compares them, by their text: keys of other types
 // compare by identity (pointers), by decoded value (1 and 1.0) or by type
 // (a named string type never matches a mapping's own keys).
+//
+// It also rejects pointers to yaml.Node, which yaml.v3 decodes as a struct
+// rather than as the raw subtree it stores in a yaml.Node.
 func checkType(t reflect.Type, done map[reflect.Type]bool) error {
-	if done[t] || reflect.PointerTo(t).Implements(unmarshalerType) {
+	if done[t] || t == nodeType || hasHook(t) {
 		return nil
 	}
 	done[t] = true
 	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array:
+	case reflect.Pointer:
+		if t.Elem() == nodeType {
+			return fmt.Errorf("config: %s is not supported: use yaml.Node", t)
+		}
+		return checkType(t.Elem(), done)
+	case reflect.Slice, reflect.Array:
 		return checkType(t.Elem(), done)
 	case reflect.Map:
 		if t.Key() != stringType {
@@ -193,13 +241,18 @@ const (
 	// duplicates: it compares every key of a mapping with every other.
 	// A single mapping may hold about 8,000 keys.
 	maxKeyPairs = 1 << 25
-	// maxVisits bounds the visits of the float check, which visits each
-	// node once, and the keys of merged mappings once more.
+	// maxVisits bounds the visits of the check, which visits each node
+	// once for each type it decodes into, and the keys of merged mappings
+	// once more.
 	maxVisits = 2 * maxNodes
 )
 
 // errTooComplex is reported when a document exceeds the limits.
 const errTooComplex = "document is too complex to check"
+
+// errSelfAlias is reported for an alias inside its own anchor, even where
+// yaml.v3 would store it in a yaml.Node without expanding it.
+const errSelfAlias = "anchor value contains itself"
 
 // size is the size of a node and its children, aliases expanded.
 type size struct{ nodes, pairs int64 }
@@ -223,7 +276,7 @@ func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 		if !ok {
 			// The parser accepts only known anchors, so this one
 			// encloses the alias.
-			return size{}, &DecodeError{Problems: []string{"anchor value contains itself"}}
+			return size{}, &DecodeError{Problems: []string{errSelfAlias}}
 		}
 		return s, nil
 	}
@@ -279,17 +332,17 @@ func checkKeys(n *yaml.Node) error {
 	return nil
 }
 
-// checker reports every float, such as 8080.0 or 1e3, bound for an integer
-// field. yaml.v3 converts those through float64, which truncates fractions
-// and rounds large values: 9007199254740993.0 becomes 9007199254740992.
-// When explaining a failed decode, it also reports unknown keys and every
-// value that yaml.v3 does not decode.
+// checker walks the node tree alongside the destination type as yaml.v3
+// decodes it and reports the problems yaml.v3 would find, with their
+// lines, without running custom unmarshalers. It also reports every float,
+// such as 8080.0 or 1e3, bound for an integer field: yaml.v3 converts
+// those through float64, which truncates fractions and rounds large
+// values, so 9007199254740993.0 becomes 9007199254740992.
 type checker struct {
 	problems []string
 	reported map[string]bool
 	budget   int            // visits left
-	explain  bool           // report every value yaml.v3 rejects
-	active   map[visit]bool // node and type pairs being checked, to stop at cycles
+	done     map[visit]bool // node and type pairs checked, outside merges
 }
 
 type visit struct {
@@ -321,39 +374,65 @@ func (c *checker) spend() bool {
 	return true
 }
 
+// ownTypes are this package's types whose UnmarshalYAML methods have no
+// side effects and report problems without quoting the input, so the
+// check runs them too.
+var ownTypes = map[reflect.Type]bool{
+	reflect.TypeFor[SecretRef](): true,
+	reflect.TypeFor[Sensitive](): true,
+}
+
 // check walks the node tree n alongside the destination type t, maps keys
-// to fields as yaml.v3 does, and stops at types that decode themselves.
+// to fields as yaml.v3 does, and skips values that custom code decodes.
 // seen is nil, or the keys already set when n is merged into another
 // mapping.
 func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 	n = resolve(n)
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
+	if t == nodeType || !c.spend() {
+		return // a yaml.Node holds the raw subtree
 	}
-	if !c.spend() {
-		return
-	}
-	v := visit{n, t}
-	if c.active[v] {
-		return // a merge that includes itself; yaml.v3 reports it
-	}
-	if c.active == nil {
-		c.active = map[visit]bool{}
-	}
-	c.active[v] = true
-	defer delete(c.active, v)
-
-	pt, k := reflect.PointerTo(t), t.Kind()
-	switch {
-	case n.Kind == yaml.DocumentNode:
+	if n.Kind == yaml.DocumentNode {
 		for _, child := range n.Content {
 			c.check(child, t, nil)
 		}
-	case pt.Implements(unmarshalerType):
-		c.decode(n, t)
-	case n.Kind == yaml.ScalarNode && isInteger(t) && n.ShortTag() == "!!float" && !pt.Implements(textUnmarshalerType):
-		c.add(fmt.Sprintf("line %d: cannot unmarshal !!float into %s", n.Line, t))
+		return
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	// An alias decodes as its anchor does, so each node is checked once
+	// for each type, however many aliases repeat it. Merged mappings
+	// depend on the keys already seen. Preflight rejected cycles.
+	if v := (visit{n, t}); seen == nil {
+		if c.done[v] {
+			return
+		}
+		if c.done == nil {
+			c.done = map[visit]bool{}
+		}
+		c.done[v] = true
+	}
+
+	line, k, scalar := fmt.Sprintf("line %d: ", n.Line), t.Kind(), n.Kind == yaml.ScalarNode
+	switch {
+	case scalar && n.ShortTag() == "!!null":
+		c.decode(n, t) // yaml.v3 runs no custom code for null
+	case ownTypes[t]:
+		var te *yaml.TypeError
+		if err := reflect.New(t).Interface().(yaml.Unmarshaler).UnmarshalYAML(n); errors.As(err, &te) {
+			for _, p := range te.Errors {
+				c.add(p)
+			}
+		}
+	case hasHook(t), k == reflect.Interface && t.NumMethod() > 0,
+		scalar && reflect.PointerTo(t).Implements(textUnmarshalerType):
+		// Custom code decodes these values, once, after the check.
+	case scalar && isInteger(t) && n.ShortTag() == "!!float":
+		c.add(line + "cannot unmarshal !!float into " + t.String())
 	case n.Kind == yaml.SequenceNode && (k == reflect.Slice || k == reflect.Array || k == reflect.Interface):
+		if k == reflect.Array && t.Len() != len(n.Content) {
+			c.add(fmt.Sprintf("%sinvalid array: want %d elements but got %d", line, t.Len(), len(n.Content)))
+		}
 		for _, child := range n.Content {
 			c.check(child, elemType(t), nil)
 		}
@@ -364,29 +443,14 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 	}
 }
 
-// decode reports n, when explaining, if yaml.v3 does not decode it into a
-// value of type t. The problem gives the line of n and the type t: the
-// error's text is dropped, as a custom unmarshaler may quote the input,
-// unless it is one of this package's own messages for this line.
+// decode reports n if yaml.v3 does not decode it into a value of type t.
+// It is called only for a single node that yaml.v3 decodes without custom
+// code and without looking at its children: a scalar, or a node of the
+// wrong kind for t. Only the line and the type are reported.
 func (c *checker) decode(n *yaml.Node, t reflect.Type) {
-	if !c.explain {
-		return
+	if n.Decode(reflect.New(t).Interface()) != nil {
+		c.add(fmt.Sprintf("line %d: invalid value for %s", n.Line, t))
 	}
-	err := n.Decode(reflect.New(t).Interface())
-	if err == nil {
-		return
-	}
-	line := fmt.Sprintf("line %d: ", n.Line)
-	var te *yaml.TypeError
-	if errors.As(err, &te) && len(te.Errors) == 1 {
-		for _, own := range []string{ErrInvalidSecretRef.Error(), errSecretNotString, errSensitiveNotString} {
-			if te.Errors[0] == line+own {
-				c.add(line + own)
-				return
-			}
-		}
-	}
-	c.add(line + "invalid value for " + t.String())
 }
 
 // mapping checks the entries of mapping n that yaml.v3 assigns to a value
@@ -415,7 +479,7 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 			c.check(v, elemType(t), nil)
 		} else if ft := fieldType(t, k.Value, true); ft != nil {
 			c.check(v, ft, nil)
-		} else if c.explain {
+		} else {
 			name := k.Value
 			if !safeKey(name) {
 				name = "(name withheld)"
@@ -432,12 +496,16 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 			seen[n.Content[i].Value] = true
 		}
 	}
-	merge = resolve(merge)
+	// yaml.v3 merges a mapping, an alias of one, or a sequence of those.
 	items := []*yaml.Node{merge}
 	if merge.Kind == yaml.SequenceNode {
 		items = merge.Content
 	}
 	for _, m := range items {
+		if resolve(m).Kind != yaml.MappingNode {
+			c.add(fmt.Sprintf("line %d: merge needs a mapping or a sequence of mappings", m.Line))
+			continue
+		}
 		c.check(m, t, seen)
 	}
 }
@@ -457,8 +525,8 @@ func resolve(n *yaml.Node) *yaml.Node {
 }
 
 // elemType returns the type of the elements of a slice, array or map type
-// t, or t itself for an interface, into which yaml.v3 decodes elements as
-// it decodes the whole.
+// t, or t itself for an empty interface, into which yaml.v3 decodes
+// elements as it decodes the whole.
 func elemType(t reflect.Type) reflect.Type {
 	if t.Kind() == reflect.Interface {
 		return t

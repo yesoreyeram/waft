@@ -98,7 +98,7 @@ func TestDecodeCustomTypeErrorsNeverQuoteInput(t *testing.T) {
 		V echoTypeError `yaml:"v"`
 	}
 	err := Decode([]byte("\nv: hunter2\n"), &dst)
-	want := "line 2: invalid value for config.echoTypeError"
+	want := errRejected
 	if err == nil || err.Error() != want {
 		t.Errorf("Decode = %v, want %q", err, want)
 	}

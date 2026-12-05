@@ -61,10 +61,10 @@ func TestDecodeErrorsNeverQuoteInput(t *testing.T) {
 	}{
 		{"custom error", &struct {
 			V leakyUnmarshaler `yaml:"v"`
-		}{}, "\nv: s3cr3t\n", "line 2: invalid value for config.leakyUnmarshaler"},
+		}{}, "\nv: s3cr3t\n", errRejected},
 		{"custom type error", &struct {
 			V leakyTypeError `yaml:"v"`
-		}{}, "\nv: s3cr3t\n", "line 2: invalid value for config.leakyTypeError"},
+		}{}, "\nv: s3cr3t\n", errRejected},
 		{"self alias", &struct {
 			A any `yaml:"a"`
 		}{}, "a: &s3cr3t [*s3cr3t]\n", "anchor value contains itself"},
