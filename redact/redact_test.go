@@ -405,3 +405,21 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestInsideMask(t *testing.T) {
+	masks := [][2]int{{2, 5}, {10, 20}, {30, 31}}
+	for _, tt := range []struct {
+		start, end int
+		want       bool
+	}{
+		{0, 1, false}, {2, 5, true}, {3, 4, true}, {1, 4, false}, {4, 6, false},
+		{6, 9, false}, {10, 20, true}, {12, 21, false}, {30, 31, true}, {31, 32, false},
+	} {
+		if got := insideMask(masks, tt.start, tt.end); got != tt.want {
+			t.Errorf("insideMask(%d, %d) = %v, want %v", tt.start, tt.end, got, tt.want)
+		}
+	}
+	if insideMask(nil, 0, 1) {
+		t.Error("insideMask with no masks = true")
+	}
+}

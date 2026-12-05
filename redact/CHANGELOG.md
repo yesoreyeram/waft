@@ -20,5 +20,5 @@ All notable changes to this module are documented here. The format follows
   original value.
 - `WithHashKey` for keyed HMAC-SHA256 masks and `WithClasses` to keep only
   some classes of rules.
-- Idempotent redaction: text wholly inside an existing mask is not redacted
+- Idempotent redaction (linear in the number of existing masks): text wholly inside an existing mask is not redacted
   again, also by custom patterns.

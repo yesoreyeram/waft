@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -41,6 +43,21 @@ func BenchmarkHandler(b *testing.B) {
 					slog.String("authorization", "Bearer abc"),
 					slog.String("user", "alice@example.com"),
 				)
+			}
+		})
+	}
+}
+
+// BenchmarkReRedact re-redacts text that holds many masks already; the cost
+// per mask should stay flat as the count grows.
+func BenchmarkReRedact(b *testing.B) {
+	r := newDefault(b)
+	for _, n := range []int{100, 10000} {
+		once := r.String(strings.Repeat("password=hunter2 ", n))
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.SetBytes(int64(len(once)))
+			for b.Loop() {
+				_ = r.String(once)
 			}
 		})
 	}

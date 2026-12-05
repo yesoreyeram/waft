@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -266,13 +267,11 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 }
 
 // insideMask reports whether [start, end) lies wholly inside one of masks.
+// masks are sorted and disjoint (see maskSpans), so the only candidate is
+// the last mask starting at or before start, found by binary search.
 func insideMask(masks [][2]int, start, end int) bool {
-	for _, m := range masks {
-		if m[0] <= start && end <= m[1] {
-			return true
-		}
-	}
-	return false
+	i := sort.Search(len(masks), func(i int) bool { return masks[i][0] > start }) - 1
+	return i >= 0 && end <= masks[i][1]
 }
 
 // mask returns the replacement for a sensitive value. A value that already
