@@ -52,6 +52,21 @@ All notable changes to this module are documented here. The format follows
   `Format`, and writes the mask for a cycle, a channel, function or unsafe
   pointer, and any part past the budget. Its text is close to `%+v`; nested
   pointers are written as `&` and their target rather than an address.
+  All of the formatter's work is charged to the budget: a `slog.Value` or
+  `slog.Attr` (or a pointer to one) inside a value, and an `errors.Join`
+  error, are written by the formatter itself rather than by their `String`
+  or `Error` methods, which recurse without a bound (a group that holds
+  itself no longer overflows the stack); any string, map key, number or
+  `Error`/`String` result that would take the text past 1 MiB is masked
+  before it is copied, as is the rest of the value; a `*big.Int`,
+  `*big.Rat` or `net.IP` too long to fit is masked without calling
+  `String`; a method call on a large value costs one visit per KiB it
+  copies; and sorting a map costs one visit per key value past the first
+  that comparing keys may look at, so a map whose keys cost more than the
+  budget left (`map[[1000000]byte]T`) is masked whole. A user `String` or
+  `Error` method that builds a huge string is only bounded after it
+  returns. Errors logged through `Attr` and `Handler` are written by the
+  same formatter, with the same text as `Error()`.
 - A sensitive key, or a sensitive `WithGroup`, masks its value without
   looking into it. With `WithHashKey` the value is hashed over the bounded
   formatter's text, or given the plain mask if a part of it was cut.

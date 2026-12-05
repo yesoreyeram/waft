@@ -34,11 +34,17 @@ import (
 // Error or String for a type that has one (never Format); structs as
 // "{Name:value Other:value}", slices and arrays as "[a b]", maps as
 // "map[k:v k2:v2]" with sorted keys, and non-nil pointers as "&" and what
-// they point to, at any depth. It fails closed one part at a time: a
-// channel, a function, an unsafe pointer, a pointer, map or slice that
-// holds itself (a cycle), and any part past the budget below is written
-// as the mask. An Error, String or LogValue method that never returns is
-// user code, and is not bounded.
+// they point to, at any depth. A slog.Value or slog.Attr (or a pointer to
+// one) and an error made by errors.Join are written as their String or
+// Error method would write them, but by the formatter itself, under the
+// budget, since those methods recurse without a bound. It fails closed one
+// part at a time: a channel, a function, an unsafe pointer, a pointer, map
+// or slice that holds itself (a cycle), a map whose keys cost more to
+// sort than the budget left (such as a map with [1000000]byte keys), and
+// any part past the budget below is written as the mask. An Error, String
+// or LogValue method that never returns, or that builds a huge string, is
+// user code, and is not bounded; a result too long for the text budget is
+// masked once it returns.
 //
 // Numbers, booleans, times and durations are kept unless their key is
 // sensitive. The zero Attr and empty groups, which handlers omit, are
@@ -50,10 +56,14 @@ import (
 // LogValue call and formatted value: at most 100 levels of groups,
 // LogValuers and nested values on any path, and at most 10,000
 // attributes, LogValue calls and formatted values (each element, field,
-// map entry and method call counts) in all, and at most 1 MiB of text for
-// one formatted value. An attribute reached after the budget runs out
-// keeps its key, and its value is replaced with the mask; inside a
-// formatted value, the rest of the value is.
+// map entry and method call counts, a method call on a value over 1 KiB
+// one more per KiB it copies, and sorting a map one more per key value
+// past the first that comparing keys may look at) in all, and at most
+// 1 MiB of text for one formatted value. An attribute reached after the
+// budget runs out keeps its key, and its value is replaced with the mask;
+// inside a formatted value, the rest of the value is. A string, key or
+// method result that would take a formatted value past 1 MiB is masked
+// before it is copied, and so is the rest of that value.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 	b := budget{left: maxVisits}
 	return r.attr(a, &b, 0)
@@ -120,11 +130,14 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		}
 		return slog.GroupValue(out...)
 	case slog.KindAny:
-		if err, ok := v.Any().(error); ok {
+		if _, ok := v.Any().(error); ok {
 			// Always pass on the checked message: the next handler
 			// might log another form of the error, such as its
-			// MarshalText or MarshalJSON output.
-			return slog.StringValue(r.String(text(err.Error)))
+			// MarshalText or MarshalJSON output. The formatter writes
+			// it as Error does, but under the budget: an error made by
+			// errors.Join calls Error on every error it holds.
+			s, _ := formatAny(v.Any(), b, depth)
+			return slog.StringValue(r.String(s))
 		}
 		// Pass on only the checked text, never the value itself: the next
 		// handler might log another form of it, such as its MarshalJSON or

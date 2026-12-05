@@ -56,7 +56,12 @@ error messages before anything leaves the process. Standard library only.
   `LogValue`, `Error` or `String` method that panics, as one may for a typed
   nil pointer, is logged as the mask, without the panic message; it never
   crashes the handler. A method that never returns is user code and is not
-  bounded.
+  bounded. All of the formatter's own work is charged to the traversal
+  budget: `slog.Value`, `slog.Attr` and `errors.Join` errors are written by
+  the formatter itself, not their unbounded `String`/`Error` methods; any
+  string, key or method result that would pass 1 MiB of text is masked
+  before it is copied; and a map whose keys are too costly to sort (such as
+  `[1000000]byte` keys) is masked whole.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.
 

@@ -2,21 +2,33 @@ package redact
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
+	"net"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-// maxFormatLen is the length of text that one formatted value may reach;
-// the rest of the value is replaced with [Mask].
+// maxFormatLen is the length of text that one formatted value may reach. A
+// write that would take the text past it is replaced with [Mask], and so is
+// the rest of the value.
 const maxFormatLen = 1 << 20
 
 var (
-	errorType    = reflect.TypeFor[error]()
-	stringerType = reflect.TypeFor[fmt.Stringer]()
+	errorType     = reflect.TypeFor[error]()
+	stringerType  = reflect.TypeFor[fmt.Stringer]()
+	slogValueType = reflect.TypeFor[slog.Value]()
+	slogAttrType  = reflect.TypeFor[slog.Attr]()
+	bigIntType    = reflect.TypeFor[*big.Int]()
+	bigRatType    = reflect.TypeFor[*big.Rat]()
+	netIPType     = reflect.TypeFor[net.IP]()
+	// joinErrorType is the type of the errors made by [errors.Join], whose
+	// Error method calls Error on every error it holds.
+	joinErrorType = reflect.TypeOf(errors.Join(errors.New("")))
 )
 
 // formatter writes values of kind [slog.KindAny], and the values of
@@ -26,35 +38,54 @@ var (
 //
 //   - nil is "<nil>"; booleans, numbers and strings are written as %v
 //     writes them;
-//   - a value whose type implements error or [fmt.Stringer] is written as
-//     the result of its Error or String method, in that order, called
-//     through [text]; Format, MarshalText and MarshalJSON are never
+//   - a [slog.Value] or [slog.Attr], or a pointer to one, is written as its
+//     String method writes it ("k=v", a group as "[k=v k2=v2]"), but by the
+//     formatter itself, under its budget, resolving LogValuers as
+//     [Redactor.Attr] does;
+//   - an error made by [errors.Join] is written as its Error method writes
+//     it, the messages of the errors it holds one per line, but by the
+//     formatter itself, under its budget;
+//   - any other value whose type implements error or [fmt.Stringer] is
+//     written as the result of its Error or String method, in that order,
+//     called through [text]; Format, MarshalText and MarshalJSON are never
 //     called, and neither are the methods of unexported struct fields;
 //   - a struct is "{Name:value Other:value}", a slice or array
 //     "[a b c]", a map "map[k:v k2:v2]" with its keys sorted (numbers by
 //     value, strings by bytes, other keys by kind and then by value), and
 //     a non-nil pointer "&" followed by what it points to, at any depth
-//     (fmt writes the address of a nested pointer instead);
-//   - a slog.Value inside a group is written as [slog.Value.String] writes
-//     it: a group is "[k=v k2=v2]".
+//     (fmt writes the address of a nested pointer instead).
 //
-// The formatter fails closed, one part at a time: a part of the value that
-// it does not look into is written as [Mask], and cut is set. That part is
-// a channel, function or unsafe pointer; a pointer, map or slice already
-// being written further up the same path (a cycle); a value deeper than
-// maxDepth or reached after budget b runs out (each value written, an
-// Error or String call included, uses one visit, and so does each
-// LogValue call); a map with more entries than the visits left, masked as
-// a whole; and everything after the text reaches maxFormatLen.
+// All of its work is charged to budget b, and the formatter fails closed,
+// one part at a time: a part of the value that it does not look into is
+// written as [Mask], and cut is set. That part is
+//
+//   - a channel, function or unsafe pointer;
+//   - a pointer, map or slice already being written further up the same
+//     path (a cycle);
+//   - a value deeper than maxDepth, or reached after budget b runs out.
+//     Each value written uses one visit, and so does each Error, String
+//     and LogValue call. A method called on a value larger than 1 KiB,
+//     which copies it, uses one more visit for each KiB;
+//   - a map whose keys cost more to sort than the visits left, masked as
+//     a whole: a map with more entries than that, or whose keys are arrays,
+//     structs or interfaces holding more values in all than that (each key
+//     costs one visit for each value past its first that comparing it may
+//     look at; a map[[1000000]byte]T is masked);
+//   - a write that would take the text past maxFormatLen (a long string,
+//     map key or Error or String result), and everything after it. The
+//     write is masked before it is copied. A *big.Int or *big.Rat, or a
+//     net.IP, whose text would not fit is masked without calling String.
 //
 // The formatter cannot bound user code: an Error, String or LogValue
-// method that never returns, or that recurses without end, is not stopped.
-// A panic in one is recovered and yields [Mask].
+// method that never returns, that recurses without end, or that builds a
+// huge string before returning, is not stopped; such a string is only
+// masked once returned. A panic in one is recovered and yields [Mask].
 type formatter struct {
 	b    *budget
 	buf  []byte
 	path []visit // the pointers, maps and slices being written
 	cut  bool    // some part was written as the mask
+	full bool    // a write did not fit: the rest of the text is masked
 }
 
 // visit names a pointer, map or slice by its address and type.
@@ -71,22 +102,59 @@ func formatAny(x any, b *budget, depth int) (s string, cut bool) {
 	return string(f.buf), f.cut
 }
 
+// takeN uses up n visits, or reports false, using up none, if fewer are
+// left.
+func (b *budget) takeN(n int) bool {
+	if n > b.left {
+		return false
+	}
+	b.left -= n
+	return true
+}
+
 // mask writes the mask for a part that is not looked into.
 func (f *formatter) mask() {
 	f.buf = append(f.buf, Mask...)
 	f.cut = true
 }
 
+// fits reports whether n more bytes of text fit in maxFormatLen. If not, it
+// writes the mask, and every later write is masked too.
+func (f *formatter) fits(n int) bool {
+	if f.full || n > maxFormatLen-len(f.buf) {
+		f.full = true
+		f.mask()
+		return false
+	}
+	return true
+}
+
+// write appends s, or the mask if s does not fit. Every write of text whose
+// length depends on the value (strings, keys, names, numbers and method
+// results) goes through it or writeBytes; only fixed punctuation does not.
+func (f *formatter) write(s string) {
+	if f.fits(len(s)) {
+		f.buf = append(f.buf, s...)
+	}
+}
+
+// writeBytes is write for a byte slice.
+func (f *formatter) writeBytes(p []byte) {
+	if f.fits(len(p)) {
+		f.buf = append(f.buf, p...)
+	}
+}
+
 // spent reports whether nothing more may be written: the budget or the
 // length is used up. Loops check it before each element and stop.
 func (f *formatter) spent() bool {
-	return f.b.left <= 0 || len(f.buf) >= maxFormatLen
+	return f.full || f.b.left <= 0 || len(f.buf) >= maxFormatLen
 }
 
 // enter uses up one visit for a value at depth, or reports false, having
 // written the mask, if the value may not be looked into.
 func (f *formatter) enter(depth int) bool {
-	if depth > maxDepth || len(f.buf) >= maxFormatLen || !f.b.take() {
+	if depth > maxDepth || f.spent() || !f.b.take() {
 		f.mask()
 		return false
 	}
@@ -107,19 +175,35 @@ func (f *formatter) push(v reflect.Value) bool {
 
 func (f *formatter) pop() { f.path = f.path[:len(f.path)-1] }
 
-// method writes the result of an Error or String method.
+// method writes the result of an Error or String method, or the mask if it
+// panics or does not fit.
 func (f *formatter) method(m func() string) {
 	if s := text(m); s == Mask {
 		f.mask()
 	} else {
-		f.buf = append(f.buf, s...)
+		f.write(s)
 	}
+}
+
+// copyCost is the number of extra visits that calling a method of
+// interface iface on a value of type t costs: one for each KiB that the
+// call copies. That is the value itself, or, for a pointer whose target
+// type has the method (a value receiver), what it points to.
+func copyCost(t, iface reflect.Type) int {
+	size := t.Size()
+	if t.Kind() == reflect.Pointer {
+		size = 0
+		if t.Elem().Implements(iface) {
+			size = t.Elem().Size()
+		}
+	}
+	return int(min(size>>10, maxVisits+1))
 }
 
 func (f *formatter) any(x any, depth int) {
 	if x == nil {
 		if f.enter(depth) {
-			f.buf = append(f.buf, "<nil>"...)
+			f.write("<nil>")
 		}
 		return
 	}
@@ -133,37 +217,51 @@ func (f *formatter) value(v reflect.Value, depth int) {
 	if v.IsValid() && v.Kind() != reflect.Interface && v.CanInterface() {
 		// Check the type first: Interface allocates. An interface is
 		// looked into below, so that a nil one is not called.
-		switch t := v.Type(); {
-		case t.Implements(errorType):
-			f.method(v.Interface().(error).Error)
+		if f.special(v, depth) {
 			return
-		case t.Implements(stringerType):
-			f.method(v.Interface().(fmt.Stringer).String)
+		}
+		t := v.Type()
+		iface := errorType
+		isErr := t.Implements(errorType)
+		if !isErr {
+			iface = stringerType
+		}
+		if isErr || t.Implements(stringerType) {
+			if !f.b.takeN(copyCost(t, iface)) {
+				f.mask()
+				return
+			}
+			if isErr {
+				f.method(v.Interface().(error).Error)
+			} else {
+				f.method(v.Interface().(fmt.Stringer).String)
+			}
 			return
 		}
 	}
+	var num [64]byte
 	switch v.Kind() {
 	case reflect.Invalid:
-		f.buf = append(f.buf, "<nil>"...)
+		f.write("<nil>")
 	case reflect.Bool:
-		f.buf = strconv.AppendBool(f.buf, v.Bool())
+		f.writeBytes(strconv.AppendBool(num[:0], v.Bool()))
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		f.buf = strconv.AppendInt(f.buf, v.Int(), 10)
+		f.writeBytes(strconv.AppendInt(num[:0], v.Int(), 10))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		f.buf = strconv.AppendUint(f.buf, v.Uint(), 10)
+		f.writeBytes(strconv.AppendUint(num[:0], v.Uint(), 10))
 	case reflect.Float32:
-		f.buf = strconv.AppendFloat(f.buf, v.Float(), 'g', -1, 32)
+		f.writeBytes(strconv.AppendFloat(num[:0], v.Float(), 'g', -1, 32))
 	case reflect.Float64:
-		f.buf = strconv.AppendFloat(f.buf, v.Float(), 'g', -1, 64)
+		f.writeBytes(strconv.AppendFloat(num[:0], v.Float(), 'g', -1, 64))
 	case reflect.Complex64:
-		f.buf = append(f.buf, strconv.FormatComplex(v.Complex(), 'g', -1, 64)...)
+		f.write(strconv.FormatComplex(v.Complex(), 'g', -1, 64))
 	case reflect.Complex128:
-		f.buf = append(f.buf, strconv.FormatComplex(v.Complex(), 'g', -1, 128)...)
+		f.write(strconv.FormatComplex(v.Complex(), 'g', -1, 128))
 	case reflect.String:
-		f.buf = append(f.buf, v.String()...)
+		f.write(v.String()) // not copied unless it fits
 	case reflect.Pointer:
 		if v.IsNil() {
-			f.buf = append(f.buf, "<nil>"...)
+			f.write("<nil>")
 			return
 		}
 		if !f.push(v) {
@@ -174,13 +272,13 @@ func (f *formatter) value(v reflect.Value, depth int) {
 		f.pop()
 	case reflect.Interface:
 		if v.IsNil() {
-			f.buf = append(f.buf, "<nil>"...)
+			f.write("<nil>")
 			return
 		}
 		f.value(v.Elem(), depth+1)
 	case reflect.Slice:
 		if v.Len() == 0 {
-			f.buf = append(f.buf, "[]"...)
+			f.write("[]")
 			return
 		}
 		if !f.push(v) {
@@ -203,7 +301,7 @@ func (f *formatter) value(v reflect.Value, depth int) {
 				f.mask()
 				break
 			}
-			f.buf = append(f.buf, t.Field(i).Name...)
+			f.write(t.Field(i).Name)
 			f.buf = append(f.buf, ':')
 			f.value(v.Field(i), depth+1)
 		}
@@ -211,6 +309,78 @@ func (f *formatter) value(v reflect.Value, depth int) {
 	default: // channels, functions and unsafe pointers
 		f.mask()
 	}
+}
+
+// special writes v, which has been entered at depth, if its type is one of
+// the standard library's whose String or Error method does unbounded work
+// (recursion through slog groups and LogValuers, or through errors.Join),
+// or does work proportional to the value before it can be bounded. It
+// reports false, having written nothing, for any other type.
+func (f *formatter) special(v reflect.Value, depth int) bool {
+	t := v.Type()
+	switch t {
+	case slogValueType:
+		f.slogValue(v.Interface().(slog.Value), depth+1)
+	case slogAttrType:
+		f.slogAttr(v.Interface().(slog.Attr), depth+1)
+	case joinErrorType:
+		if v.IsNil() {
+			f.mask() // its Error method would panic
+			return true
+		}
+		if !f.push(v) {
+			return true
+		}
+		errs := v.Interface().(interface{ Unwrap() []error }).Unwrap()
+		for i, err := range errs {
+			if i > 0 {
+				f.buf = append(f.buf, '\n')
+			}
+			if f.spent() {
+				f.mask()
+				break
+			}
+			f.any(err, depth+1)
+		}
+		f.pop()
+	case bigIntType, bigRatType:
+		if v.IsNil() {
+			f.write("<nil>")
+			return true
+		}
+		// A decimal digit holds less than 10/3 bits.
+		bits := 0
+		if x, ok := v.Interface().(*big.Int); ok {
+			bits = x.BitLen()
+		} else {
+			x := v.Interface().(*big.Rat)
+			bits = x.Num().BitLen() + x.Denom().BitLen()
+		}
+		if f.fits(bits * 3 / 10) {
+			f.method(v.Interface().(fmt.Stringer).String)
+		}
+	case netIPType:
+		// An IP of unusual length is written as "?" and its bytes in hex.
+		if v.Len() <= net.IPv6len || f.fits(2*v.Len()+1) {
+			f.method(v.Interface().(fmt.Stringer).String)
+		}
+	default:
+		if t.Kind() != reflect.Pointer || (t.Elem() != slogValueType && t.Elem() != slogAttrType) {
+			return false
+		}
+		// A pointer to a slog.Value or slog.Attr is written as its String
+		// method writes it: as the value it points to.
+		if v.IsNil() {
+			f.write("<nil>")
+			return true
+		}
+		if !f.push(v) {
+			return true
+		}
+		f.special(v.Elem(), depth)
+		f.pop()
+	}
+	return true
 }
 
 // list writes the elements of slice or array v.
@@ -229,26 +399,43 @@ func (f *formatter) list(v reflect.Value, depth int) {
 	f.buf = append(f.buf, ']')
 }
 
-// mapValue writes map v with its keys sorted.
+// mapValue writes map v with its keys sorted. Sorting looks into the keys,
+// so before it the cost of the keys is charged to the budget, and a map
+// whose keys cost more than the visits left is masked whole (see
+// [keyCost]).
 func (f *formatter) mapValue(v reflect.Value, depth int) {
-	if v.Len() == 0 {
-		f.buf = append(f.buf, "map[]"...)
+	n := v.Len()
+	if n == 0 {
+		f.write("map[]")
 		return
 	}
-	if v.Len() > f.b.left {
+	if n > f.b.left {
 		f.mask() // too many entries to sort and write: mask it whole
+		return
+	}
+	// Keys of a type without interfaces all cost the same: check before
+	// copying any of them.
+	static := typeCost(v.Type().Key(), f.b.left+1)
+	if static >= 0 && !f.b.takeN(min(n*(static-1), f.b.left+1)) {
+		f.mask()
 		return
 	}
 	if !f.push(v) {
 		return
 	}
+	defer f.pop()
 	type entry struct{ k, v reflect.Value }
-	entries := make([]entry, 0, v.Len())
+	entries := make([]entry, 0, n)
 	for it := v.MapRange(); it.Next(); {
-		entries = append(entries, entry{it.Key(), it.Value()})
+		k := it.Key()
+		if static < 0 && !f.b.takeN(keyCost(k, f.b.left+1)-1) {
+			f.mask()
+			return
+		}
+		entries = append(entries, entry{k, it.Value()})
 	}
 	slices.SortStableFunc(entries, func(a, b entry) int { return compareKeys(a.k, b.k, 0) })
-	f.buf = append(f.buf, "map["...)
+	f.write("map[")
 	for i, e := range entries {
 		if i > 0 {
 			f.buf = append(f.buf, ' ')
@@ -262,12 +449,74 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 		f.value(e.v, depth+1)
 	}
 	f.buf = append(f.buf, ']')
-	f.pop()
+}
+
+// typeCost returns the number of values that [compareKeys] may look at to
+// compare two keys of type t: one for a key of a basic kind, a pointer or
+// a channel (a string is compared as one value, its bytes by memory
+// comparison), and the sum over the elements or fields of an array or
+// struct, at least one.
+// Past limit it returns limit+1. It returns -1 if t holds an interface,
+// whose cost depends on the value: see [keyCost].
+func typeCost(t reflect.Type, limit int) int {
+	switch t.Kind() {
+	case reflect.Interface:
+		return -1
+	case reflect.Array:
+		if t.Len() == 0 {
+			return 1
+		}
+		c := typeCost(t.Elem(), limit)
+		if c < 0 {
+			return -1
+		}
+		return min(c*min(t.Len(), limit+1), limit+1)
+	case reflect.Struct:
+		sum := 0
+		for i := range t.NumField() {
+			c := typeCost(t.Field(i).Type, limit)
+			if c < 0 {
+				return -1
+			}
+			sum = min(sum+c, limit+1)
+		}
+		return max(sum, 1)
+	}
+	return 1
+}
+
+// keyCost is [typeCost] for the key k, whose type may hold interfaces: it
+// looks at the values they hold, stopping past limit.
+func keyCost(k reflect.Value, limit int) int {
+	if c := typeCost(k.Type(), limit); c >= 0 {
+		return c
+	}
+	switch k.Kind() {
+	case reflect.Interface:
+		if k.IsNil() {
+			return 1
+		}
+		return keyCost(k.Elem(), limit)
+	case reflect.Array:
+		sum := 0
+		for i := 0; i < k.Len() && sum <= limit; i++ {
+			sum += keyCost(k.Index(i), limit)
+		}
+		return min(max(sum, 1), limit+1)
+	case reflect.Struct:
+		sum := 0
+		for i := 0; i < k.NumField() && sum <= limit; i++ {
+			sum += keyCost(k.Field(i), limit)
+		}
+		return min(max(sum, 1), limit+1)
+	}
+	return 1
 }
 
 // compareKeys orders two map keys of the same static type: by kind, then
 // by value. Pointers and channels are ordered by address. Keys nested
-// deeper than maxDepth compare equal.
+// deeper than maxDepth compare equal. Its cost is charged before sorting:
+// see [keyCost].
 func compareKeys(a, b reflect.Value, depth int) int {
 	if depth > maxDepth {
 		return 0
@@ -325,6 +574,14 @@ func compareKeys(a, b reflect.Value, depth int) int {
 	return 0
 }
 
+// slogAttr writes a slog.Attr at depth as "k=v", with the value written by
+// [formatter.slogValue].
+func (f *formatter) slogAttr(a slog.Attr, depth int) {
+	f.write(a.Key)
+	f.buf = append(f.buf, '=')
+	f.slogValue(a.Value, depth)
+}
+
 // slogValue writes a slog.Value at depth: a string as it is, a group as
 // "[k=v k2=v2]", a LogValuer as the value it resolves to, and a value of
 // kind [slog.KindAny] as [formatter.any] does.
@@ -348,18 +605,20 @@ func (f *formatter) slogValue(v slog.Value, depth int) {
 				f.mask()
 				break
 			}
-			f.buf = append(f.buf, a.Key...)
-			f.buf = append(f.buf, '=')
-			f.slogValue(a.Value, depth+1)
+			f.slogAttr(a, depth+1)
 		}
 		f.buf = append(f.buf, ']')
 	case slog.KindAny:
 		f.any(v.Any(), depth)
-	default:
-		// Strings, numbers, booleans, times and durations: no user code
-		// and no recursion.
+	case slog.KindString:
 		if f.enter(depth) {
-			f.buf = append(f.buf, v.String()...)
+			f.write(v.String()) // not copied unless it fits
+		}
+	default:
+		// Numbers, booleans, times and durations: no user code, no
+		// recursion, and short text (a time's location name aside).
+		if f.enter(depth) {
+			f.write(v.String())
 		}
 	}
 }
