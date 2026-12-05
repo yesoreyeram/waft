@@ -31,7 +31,7 @@ type DB struct {
 func (c Config) Validate() error {
 	var errs config.Errors
 	errs.Nest("http", c.HTTP.Validate())
-	if c.DB.Password == "" {
+	if c.DB.Password.IsZero() {
 		errs.Add("db.password", "must be set")
 	}
 	return errs.Err()
@@ -124,7 +124,7 @@ func ExampleParseSecretRef() {
 }
 
 func ExampleSensitive() {
-	user := config.Sensitive("reporting")
+	user := config.NewSensitive("reporting")
 	fmt.Println(user, user.Reveal())
 	// Output: [redacted] reporting
 }

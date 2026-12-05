@@ -65,7 +65,7 @@ func set(target any, value string) error {
 	case *string:
 		*p = value
 	case *Sensitive:
-		*p = Sensitive(value)
+		*p = NewSensitive(value)
 	case *[]string:
 		*p = splitList(value)
 	case *int:

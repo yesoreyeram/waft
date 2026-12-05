@@ -108,7 +108,7 @@ db:
 	want := testConfig{
 		Name: "waft",
 		HTTP: testHTTP{Addr: "localhost", Port: 8080, Timeout: 5 * time.Second, Origins: []string{"https://a", "https://b"}},
-		DB:   testDB{User: "admin", Password: "vault://kv/db#password"},
+		DB:   testDB{User: NewSensitive("admin"), Password: mustRef("vault://kv/db#password")},
 	}
 	if fmt.Sprint(cfg.HTTP) != fmt.Sprint(want.HTTP) || cfg.Name != want.Name || cfg.DB != want.DB {
 		t.Errorf("cfg = %+v, want %+v", cfg, want)
@@ -231,7 +231,7 @@ func TestEnvApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Name != "waft" || cfg.HTTP.Port != 9090 || !cfg.HTTP.Debug || cfg.HTTP.Timeout != 90*time.Second ||
-		!slices.Equal(cfg.HTTP.Origins, []string{"https://a", "https://b"}) || cfg.DB.Password != "env://DB_PASSWORD" ||
+		!slices.Equal(cfg.HTTP.Origins, []string{"https://a", "https://b"}) || cfg.DB.Password.String() != "env://DB_PASSWORD" ||
 		cfg.DB.User.Reveal() != "admin" || cfg.HTTP.Addr != "" {
 		t.Errorf("cfg = %#v", cfg)
 	}
@@ -292,7 +292,7 @@ func TestEnvApplyErrors(t *testing.T) {
 	if strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("error leaks a value: %v", err)
 	}
-	if n != 0 || b || d != 0 || ref != "" {
+	if n != 0 || b || d != 0 || !ref.IsZero() {
 		t.Error("invalid values changed fields")
 	}
 }
@@ -305,7 +305,7 @@ func lookup(vars map[string]string) func(string) (string, bool) {
 }
 
 func TestValidateCollectsAllErrors(t *testing.T) {
-	cfg := testConfig{HTTP: testHTTP{Port: 0, Origins: []string{"https://ok", "http://bad"}}, DB: testDB{Password: "plain"}}
+	cfg := testConfig{HTTP: testHTTP{Port: 0, Origins: []string{"https://ok", "http://bad"}}, DB: testDB{}}
 	err := cfg.Validate()
 	want := []string{
 		"name: must not be empty",
@@ -415,35 +415,49 @@ func TestSecretRef(t *testing.T) {
 	}
 }
 
-func TestSecretRefPrintsSafely(t *testing.T) {
-	bad := SecretRef("hunter2") // by conversion, bypassing ParseSecretRef
-	if bad.String() != "[invalid secret reference]" || bad.Scheme() != "" {
-		t.Errorf("String = %q, Scheme = %q", bad.String(), bad.Scheme())
+func TestSecretRefZeroAndText(t *testing.T) {
+	var ref SecretRef
+	if !ref.IsZero() || ref.String() != "" || ref.Scheme() != "" || ref.Validate() != ErrInvalidSecretRef {
+		t.Errorf("zero: String %q, Scheme %q, Validate %v", ref.String(), ref.Scheme(), ref.Validate())
 	}
-	if SecretRef("").String() != "" {
-		t.Error("empty reference does not print as empty")
+	if err := ref.UnmarshalText([]byte("hunter2")); err != ErrInvalidSecretRef || !ref.IsZero() {
+		t.Errorf("UnmarshalText(literal) = %v, ref %v", err, ref)
 	}
-	var buf strings.Builder
-	slog.New(slog.NewTextHandler(&buf, nil)).Info("x", "ref", bad)
-	if strings.Contains(buf.String(), "hunter2") {
-		t.Errorf("log leaks: %s", buf.String())
+	if err := ref.UnmarshalText([]byte("env://X")); err != nil || ref.String() != "env://X" || ref.Validate() != nil {
+		t.Errorf("UnmarshalText(valid) = %v, ref %v", err, ref)
+	}
+	if err := ref.UnmarshalText(nil); err != nil || !ref.IsZero() {
+		t.Errorf("UnmarshalText(empty) = %v, ref %v", err, ref)
 	}
 }
 
+// mustRef parses a reference that the test knows is valid.
+func mustRef(s string) SecretRef {
+	ref, err := ParseSecretRef(s)
+	if err != nil {
+		panic(err)
+	}
+	return ref
+}
+
 func TestSensitive(t *testing.T) {
-	s := Sensitive("admin")
+	s := NewSensitive("admin")
 	var buf strings.Builder
 	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "user", s)
-	for _, got := range []string{s.String(), fmt.Sprint(s), fmt.Sprintf("%v %s %#v", s, s, s), buf.String()} {
+	for _, got := range []string{s.String(), s.GoString(), fmt.Sprint(s), fmt.Sprintf("%v %s %#v", s, s, s), buf.String()} {
 		if strings.Contains(got, "admin") || !strings.Contains(got, Redacted) {
 			t.Errorf("leaks or does not redact: %q", got)
 		}
 	}
-	if j, _ := s.MarshalJSON(); string(j) != `"[redacted]"` {
-		t.Errorf("MarshalJSON = %s", j)
+	if txt, _ := s.MarshalText(); string(txt) != Redacted {
+		t.Errorf("MarshalText = %s", txt)
 	}
-	if s.Reveal() != "admin" {
+	if s.Reveal() != "admin" || s.IsZero() || !(Sensitive{}).IsZero() {
 		t.Errorf("Reveal = %q", s.Reveal())
+	}
+	var u Sensitive
+	if err := u.UnmarshalText([]byte("admin")); err != nil || u != s {
+		t.Errorf("UnmarshalText = %v", err)
 	}
 }
 
@@ -451,7 +465,7 @@ func TestDescribe(t *testing.T) {
 	cfg := testConfig{
 		Name: "waft",
 		HTTP: testHTTP{Addr: "localhost", Port: 8080, Timeout: 30 * time.Second, Origins: []string{"https://a"}},
-		DB:   testDB{User: "admin", Password: "env://DB_PASSWORD"},
+		DB:   testDB{User: NewSensitive("admin"), Password: mustRef("env://DB_PASSWORD")},
 	}
 	got, err := Describe(cfg)
 	if err != nil {

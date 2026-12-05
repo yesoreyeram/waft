@@ -14,21 +14,23 @@ import (
 // Describe redacts by type: a secret held in a plain string field is
 // printed. Keep secrets in SecretRef fields and other sensitive values in
 // Sensitive fields.
+//
+// If cfg cannot be encoded, the error names only the Go type of cfg: the
+// encoder's error, or the panic of a custom MarshalYAML method, might
+// contain a value.
 func Describe(cfg any) (out string, err error) {
+	failed := fmt.Errorf("config: describe: value of type %T could not be encoded", cfg)
 	// yaml.v3 panics on types it cannot encode, such as funcs and channels.
 	defer func() {
-		if r := recover(); r != nil {
-			out, err = "", fmt.Errorf("config: describe: %v", r)
+		if recover() != nil {
+			out, err = "", failed
 		}
 	}()
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
-	if err := enc.Encode(cfg); err != nil {
-		return "", fmt.Errorf("config: describe: %w", err)
-	}
-	if err := enc.Close(); err != nil {
-		return "", fmt.Errorf("config: describe: %w", err)
+	if enc.Encode(cfg) != nil || enc.Close() != nil {
+		return "", failed
 	}
 	return buf.String(), nil
 }

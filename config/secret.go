@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,86 +27,72 @@ var ErrInvalidSecretRef = errors.New("invalid secret reference: want env://NAME,
 //	file:///path/to/file   an absolute, clean file path
 //	vault://path/to#key    a key in a Vault secret
 //
-// [ParseSecretRef], YAML decoding and [Env] reject any other text, so a
-// literal secret cannot be loaded by mistake. Resolving a reference is the
-// job of a secrets store, not of this package.
+// The zero SecretRef is empty, meaning no reference. [ParseSecretRef], YAML
+// and text decoding, and [Env] are the only ways to set one, and they
+// reject any other text, so a literal secret cannot be loaded by mistake.
+// Resolving a reference is the job of a secrets store, not of this package.
 //
-// Formatting with any fmt verb, LogValue, and YAML, JSON and text encoding
-// show the reference itself, which is safe to log. A SecretRef created by
-// conversion from an invalid string shows as "[invalid secret reference]"
-// so that it cannot leak.
-type SecretRef string
+// Formatting with any fmt verb, LogValue, and YAML, JSON and text encoding,
+// including as a map key, show the reference itself, which is safe to log.
+type SecretRef struct {
+	ref string // empty or valid
+}
 
 // ParseSecretRef checks that s is a valid reference and returns it. The
 // error never contains s.
 func ParseSecretRef(s string) (SecretRef, error) {
-	r := SecretRef(s)
-	if err := r.Validate(); err != nil {
-		return "", err
+	if !validSecretRef(s) {
+		return SecretRef{}, ErrInvalidSecretRef
 	}
-	return r, nil
+	return SecretRef{s}, nil
 }
 
-// Validate reports whether r is a valid reference. The empty reference is
-// invalid; check for "" first if the secret is optional.
+// IsZero reports whether r is the empty reference.
+func (r SecretRef) IsZero() bool { return r.ref == "" }
+
+// Validate returns [ErrInvalidSecretRef] for the empty reference and nil
+// otherwise. Use it for a required secret.
 func (r SecretRef) Validate() error {
-	scheme, rest, ok := strings.Cut(string(r), "://")
-	if !ok {
+	if r.IsZero() {
 		return ErrInvalidSecretRef
 	}
-	switch scheme {
-	case "env":
-		if validEnvName(rest) {
-			return nil
-		}
-	case "file":
-		if strings.HasPrefix(rest, "/") && rest != "/" && path.Clean(rest) == rest && printable(rest) {
-			return nil
-		}
-	case "vault":
-		p, key, ok := strings.Cut(rest, "#")
-		if ok && validVaultPath(p) && validWord(key, "_.-") {
-			return nil
-		}
-	}
-	return ErrInvalidSecretRef
+	return nil
 }
 
-// Scheme returns "env", "file" or "vault", or "" if r is invalid.
+// Scheme returns "env", "file" or "vault", or "" for the empty reference.
 func (r SecretRef) Scheme() string {
-	if r.Validate() != nil {
-		return ""
-	}
-	scheme, _, _ := strings.Cut(string(r), "://")
+	scheme, _, _ := strings.Cut(r.ref, "://")
 	return scheme
 }
 
-// String returns the reference, or "[invalid secret reference]".
-func (r SecretRef) String() string {
-	if r == "" {
-		return ""
-	}
-	if r.Validate() != nil {
-		return "[invalid secret reference]"
-	}
-	return string(r)
-}
+// String returns the reference, or "" for the empty reference.
+func (r SecretRef) String() string { return r.ref }
 
 // LogValue implements [slog.LogValuer] and logs the same text as String.
-func (r SecretRef) LogValue() slog.Value { return slog.StringValue(r.String()) }
+func (r SecretRef) LogValue() slog.Value { return slog.StringValue(r.ref) }
 
 // Format implements [fmt.Formatter] so that every verb, including %#v and
 // %d, prints the same text as String: %q quotes it, others print it as is.
-func (r SecretRef) Format(f fmt.State, verb rune) { formatSafe(f, verb, r.String()) }
+func (r SecretRef) Format(f fmt.State, verb rune) { formatSafe(f, verb, r.ref) }
 
-// MarshalYAML encodes the same text as String.
-func (r SecretRef) MarshalYAML() (any, error) { return r.String(), nil }
+// MarshalText returns the same text as String. JSON and YAML encoding,
+// including of map keys, use it.
+func (r SecretRef) MarshalText() ([]byte, error) { return []byte(r.ref), nil }
 
-// MarshalJSON encodes the same text as String as a JSON string.
-func (r SecretRef) MarshalJSON() ([]byte, error) { return json.Marshal(r.String()) }
-
-// MarshalText returns the same text as String.
-func (r SecretRef) MarshalText() ([]byte, error) { return []byte(r.String()), nil }
+// UnmarshalText parses a reference like [ParseSecretRef]; empty text gives
+// the empty reference.
+func (r *SecretRef) UnmarshalText(text []byte) error {
+	if len(text) == 0 {
+		*r = SecretRef{}
+		return nil
+	}
+	ref, err := ParseSecretRef(string(text))
+	if err != nil {
+		return err
+	}
+	*r = ref
+	return nil
+}
 
 // UnmarshalYAML decodes a reference from a YAML string and rejects anything
 // that is not a valid reference, reporting the line but not the text.
@@ -123,17 +108,44 @@ func (r *SecretRef) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// validSecretRef reports whether s has one of the three reference forms.
+func validSecretRef(s string) bool {
+	scheme, rest, ok := strings.Cut(s, "://")
+	if !ok {
+		return false
+	}
+	switch scheme {
+	case "env":
+		return validEnvName(rest)
+	case "file":
+		return strings.HasPrefix(rest, "/") && rest != "/" && path.Clean(rest) == rest && printable(rest)
+	case "vault":
+		p, key, ok := strings.Cut(rest, "#")
+		return ok && validVaultPath(p) && validWord(key, "_.-")
+	}
+	return false
+}
+
 // Sensitive is a string that must never be printed, such as a user name or
 // an internal host name. Formatting with any fmt verb, LogValue, and YAML,
-// JSON and text encoding all give [Redacted]; call [Sensitive.Reveal] to
-// use the value.
+// JSON and text encoding, including as a map key, all give [Redacted]; call
+// [Sensitive.Reveal] to use the value. Create one with [NewSensitive], YAML
+// or text decoding, or [Env].
 //
 // Secrets (passwords, tokens, keys) do not belong in configuration at all:
 // use a [SecretRef] for them.
-type Sensitive string
+type Sensitive struct {
+	value string
+}
+
+// NewSensitive returns a Sensitive holding s.
+func NewSensitive(s string) Sensitive { return Sensitive{s} }
 
 // Reveal returns the value. Do not log it.
-func (s Sensitive) Reveal() string { return string(s) }
+func (s Sensitive) Reveal() string { return s.value }
+
+// IsZero reports whether the value is empty.
+func (s Sensitive) IsZero() bool { return s.value == "" }
 
 // String returns [Redacted].
 func (s Sensitive) String() string { return Redacted }
@@ -144,18 +156,31 @@ func (s Sensitive) GoString() string { return Redacted }
 // LogValue implements [slog.LogValuer] and returns [Redacted].
 func (s Sensitive) LogValue() slog.Value { return slog.StringValue(Redacted) }
 
-// MarshalYAML encodes [Redacted], so [Describe] never shows the value.
-func (s Sensitive) MarshalYAML() (any, error) { return Redacted, nil }
-
 // Format implements [fmt.Formatter] so that every verb, including %d and
 // %x, prints [Redacted]: %q quotes it, others print it as is.
 func (s Sensitive) Format(f fmt.State, verb rune) { formatSafe(f, verb, Redacted) }
 
-// MarshalJSON encodes [Redacted] as a JSON string.
-func (s Sensitive) MarshalJSON() ([]byte, error) { return []byte(`"` + Redacted + `"`), nil }
-
-// MarshalText returns [Redacted].
+// MarshalText returns [Redacted]. JSON and YAML encoding, including of map
+// keys, use it, so [Describe] never shows the value.
 func (s Sensitive) MarshalText() ([]byte, error) { return []byte(Redacted), nil }
+
+// UnmarshalText sets the value to text.
+func (s *Sensitive) UnmarshalText(text []byte) error {
+	*s = Sensitive{string(text)}
+	return nil
+}
+
+// UnmarshalYAML decodes the value from a YAML scalar, which is read as a
+// string, as for a string field. Other nodes are rejected without
+// repeating them.
+func (s *Sensitive) UnmarshalYAML(node *yaml.Node) error {
+	var v string
+	if node.Kind != yaml.ScalarNode || node.Decode(&v) != nil {
+		return lineError(node, errSensitiveNotString)
+	}
+	*s = Sensitive{v}
+	return nil
+}
 
 // formatSafe writes text for any verb, quoted for %q. It ignores width and
 // flags so that no other formatting path can reach the underlying value.

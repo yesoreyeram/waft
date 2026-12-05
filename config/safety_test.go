@@ -32,7 +32,7 @@ other: 8
 		t.Fatal(err)
 	}
 	if !slices.Equal(got.Ports, []int{1, 2, 1000}) || got.Limits["a"] != 7 || *got.Retries != 3 || got.Nested.Weight != 4 ||
-		got.Ratio != 0.5 || got.Any != 1.5 || got.Ref != "env://X" || got.Plain != 5 || got.N != 6 || got.Rest["other"] != 8 {
+		got.Ratio != 0.5 || got.Any != 1.5 || got.Ref.String() != "env://X" || got.Plain != 5 || got.N != 6 || got.Rest["other"] != 8 {
 		t.Errorf("got %+v", got)
 	}
 }
@@ -93,7 +93,7 @@ func TestSafeProblem(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"line 2: cannot unmarshal !!str `a`b` into int", "line 2: cannot unmarshal !!str into int"},
 		{"line 2: cannot unmarshal !!str `x into y` into int", "line 2: cannot unmarshal !!str into int"},
-		{"line 2: cannot unmarshal !!str `s3cr3t...", "line 2: invalid value"},
+		{"line 2: cannot unmarshal !!str `s3cr3t...", "line 2: cannot unmarshal !!str"},
 		{"line 3: field a.b-c_1 already set in type T", "line 3: field a.b-c_1 already set in type T"},
 		{"line 3: field s3 cr3t already set in type T", "line 3: field (name withheld) already set in type T"},
 		{"line 3: field s3cr3t", "line 3: invalid value"},
@@ -103,9 +103,21 @@ func TestSafeProblem(t *testing.T) {
 		{"line 5: s3cr3t", "line 5: invalid value"},
 		{"s3cr3t", "invalid value"},
 		{"line 6: " + ErrInvalidSecretRef.Error(), "line 6: " + ErrInvalidSecretRef.Error()},
+		{"line 6: " + errSensitiveNotString, "line 6: " + errSensitiveNotString},
+		// Names not taken from the destination type or the document's keys
+		// may be values echoed by a custom unmarshaler.
+		{"line 2: cannot unmarshal !!str into s3cr3t", "line 2: cannot unmarshal !!str"},
+		{"line 3: field a.b-c_1 not found in type s3cr3t", "line 3: field a.b-c_1 not found"},
+		{"line 3: field s3cr3t not found in type T", "line 3: invalid value"},
+		{"line 4: field a.b-c_1 already set in type T", "line 4: invalid value"},
+		{`line 3: mapping key "s3cr3t" already defined at line 1`, "line 3: duplicate mapping key, first defined at line 1"},
+	}
+	tr := trusted{
+		types: map[string]bool{"int": true, "T": true},
+		keys:  map[string]bool{"3:a.b-c_1": true, "3:s3 cr3t": true, "4:k": true},
 	}
 	for _, tt := range tests {
-		if got := safeProblem(tt.in); got != tt.want {
+		if got := tr.safeProblem(tt.in); got != tt.want {
 			t.Errorf("safeProblem(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
@@ -127,39 +139,39 @@ func TestLoadContextAndDirectory(t *testing.T) {
 }
 
 func TestSecretRefFormatsAndEncodesSafely(t *testing.T) {
-	bad := SecretRef("hunter2")
-	good := SecretRef("env://X")
-	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x", "%X", "%10s"} {
-		if got := fmt.Sprintf(verb, bad); strings.Contains(got, "hunter2") || strings.Contains(got, "68756e") {
-			t.Errorf("Sprintf(%q) = %q leaks", verb, got)
+	good := mustRef("env://X")
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%d", "%x", "%X", "%10s"} {
+		if got := fmt.Sprintf(verb, good); got != "env://X" {
+			t.Errorf("Sprintf(%q) = %q", verb, got)
 		}
 	}
-	if got := fmt.Sprintf("%v %q %#v", good, good, good); got != `env://X "env://X" env://X` {
-		t.Errorf("valid reference formats as %q", got)
+	if got := fmt.Sprintf("%q", good); got != `"env://X"` {
+		t.Errorf("%%q = %s", got)
 	}
 	type holder struct {
 		Ref  SecretRef   `json:"ref"`
 		Refs []SecretRef `json:"refs"`
 	}
-	j, err := json.Marshal(holder{Ref: bad, Refs: []SecretRef{good, bad}})
-	if err != nil || string(j) != `{"ref":"[invalid secret reference]","refs":["env://X","[invalid secret reference]"]}` {
+	j, err := json.Marshal(holder{Ref: good, Refs: []SecretRef{good, {}}})
+	if err != nil || string(j) != `{"ref":"env://X","refs":["env://X",""]}` {
 		t.Errorf("json = %s, %v", j, err)
 	}
-	if txt, _ := bad.MarshalText(); string(txt) != "[invalid secret reference]" {
-		t.Errorf("MarshalText = %s", txt)
+	var back holder
+	if err := json.Unmarshal(j, &back); err != nil || back.Ref != good || len(back.Refs) != 2 || !back.Refs[1].IsZero() {
+		t.Errorf("json round trip = %+v, %v", back, err)
 	}
-	if j, _ := json.Marshal(good); string(j) != `"env://X"` {
-		t.Errorf("json(valid) = %s", j)
+	if err := json.Unmarshal([]byte(`{"ref":"hunter2"}`), &back); err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("json(literal) = %v", err)
 	}
 	var buf strings.Builder
-	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "cfg", holder{Ref: bad})
-	if strings.Contains(buf.String(), "hunter2") {
-		t.Errorf("JSON log leaks: %s", buf.String())
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "cfg", holder{Ref: good})
+	if !strings.Contains(buf.String(), `"ref":"env://X"`) {
+		t.Errorf("JSON log = %s", buf.String())
 	}
 }
 
 func TestSensitiveFormatsSafely(t *testing.T) {
-	s := Sensitive("hunter2")
+	s := NewSensitive("hunter2")
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%d", "%x", "%X", "%c", "%U", "%10.3s", "%08d"} {
 		if got := fmt.Sprintf(verb, s); got != Redacted {
 			t.Errorf("Sprintf(%q) = %q, want %q", verb, got, Redacted)

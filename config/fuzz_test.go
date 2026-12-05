@@ -12,11 +12,8 @@ func FuzzParseSecretRef(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		ref, err := ParseSecretRef(s)
 		if err != nil {
-			if err != ErrInvalidSecretRef || ref != "" {
+			if err != ErrInvalidSecretRef || !ref.IsZero() {
 				t.Fatalf("ParseSecretRef(%q) = %q, %v", s, ref, err)
-			}
-			if got := SecretRef(s).String(); got != "" && got != "[invalid secret reference]" {
-				t.Fatalf("invalid reference prints as %q", got)
 			}
 			return
 		}
@@ -34,6 +31,7 @@ func FuzzDecode(f *testing.F) {
 	f.Add("http:\n  port: 8080.9\n")
 	f.Add("db:\n  password: *x\n")
 	f.Add("http:\n  port: '`s3`cr3t'\n")
+	f.Add("http: &h {port: 1, port: 2, <<: *h}\n")
 	f.Fuzz(func(t *testing.T, data string) {
 		var cfg testConfig
 		if err := Decode([]byte(data), &cfg); err != nil {
@@ -45,7 +43,7 @@ func FuzzDecode(f *testing.F) {
 			return
 		}
 		// Anything accepted holds only valid secret references.
-		if cfg.DB.Password != "" && cfg.DB.Password.Validate() != nil {
+		if _, err := ParseSecretRef(cfg.DB.Password.String()); !cfg.DB.Password.IsZero() && err != nil {
 			t.Fatalf("Decode accepted an invalid secret reference")
 		}
 		if _, err := Describe(cfg); err != nil {
@@ -67,7 +65,7 @@ func FuzzEnvApply(f *testing.F) {
 				t.Fatalf("bad list item %q", o)
 			}
 		}
-		if cfg.DB.Password != "" && cfg.DB.Password.Validate() != nil {
+		if _, err := ParseSecretRef(cfg.DB.Password.String()); !cfg.DB.Password.IsZero() && err != nil {
 			t.Fatal("Apply set an invalid secret reference")
 		}
 	})
