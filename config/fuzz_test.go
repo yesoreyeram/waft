@@ -31,9 +31,17 @@ func FuzzDecode(f *testing.F) {
 	f.Add("bogus: 1\n")
 	f.Add("a: &x [*x]\n")
 	f.Add("---\n---\n")
+	f.Add("http:\n  port: 8080.9\n")
+	f.Add("db:\n  password: *x\n")
+	f.Add("http:\n  port: '`s3`cr3t'\n")
 	f.Fuzz(func(t *testing.T, data string) {
 		var cfg testConfig
 		if err := Decode([]byte(data), &cfg); err != nil {
+			// Rebuilt messages never carry the quoted values that yaml.v3
+			// puts between backticks or single quotes.
+			if strings.ContainsAny(err.Error(), "`'") {
+				t.Fatalf("error quotes input: %v", err)
+			}
 			return
 		}
 		// Anything accepted holds only valid secret references.

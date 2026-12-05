@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,7 +61,7 @@ db:
 `), 0o600)
 
 	cfg := Config{HTTP: HTTP{Timeout: 30 * time.Second}} // defaults
-	if err := config.Load(path, &cfg); err != nil {
+	if err := config.Load(context.Background(), path, &cfg); err != nil {
 		fmt.Println(err)
 		return
 	}

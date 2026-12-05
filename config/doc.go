@@ -6,7 +6,7 @@
 // and loads in this order:
 //
 //	cfg := Config{HTTP: HTTP{Addr: ":8080", Timeout: 30 * time.Second}} // defaults
-//	if err := config.Load("waft.yaml", &cfg); err != nil {               // file
+//	if err := config.Load(ctx, "waft.yaml", &cfg); err != nil {          // file
 //		return err
 //	}
 //	env := config.Env{                                                   // overrides

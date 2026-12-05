@@ -17,12 +17,12 @@ type Config struct {
 	} `yaml:"db"`
 }
 
-func load() (Config, error) {
+func load(ctx context.Context) (Config, error) {
 	var cfg Config
 	cfg.HTTP.Addr = ":8080" // 1. defaults
 	cfg.HTTP.Timeout = 30 * time.Second
 
-	if err := config.Load("waft.yaml", &cfg); err != nil { // 2. file
+	if err := config.Load(ctx, "waft.yaml", &cfg); err != nil { // 2. file
 		return cfg, err
 	}
 	env := config.Env{ // 3. environment, mapped by hand
@@ -57,11 +57,12 @@ func (c Config) Validate() error {
 
 ## What it does
 
-- **Strict YAML.** `Load` and `Decode` reject unknown keys, duplicate keys, wrong types and multiple documents, listing every problem with its line number (`line 3: field adress not found in type main.HTTP`). Errors never quote values from the file. Files are limited to 4 MiB.
+- **Strict YAML.** `Load` and `Decode` reject unknown keys, duplicate keys, wrong types (including fractions such as `8080.5` for integer fields) and multiple documents, listing every problem with its line number (`line 3: field adress not found in type main.HTTP`). Errors are rebuilt from the decoder's messages and never quote values from the file; mapping keys are shown only when they look like identifiers.
+- **Bounded, cancellable reads.** `Load` takes a `context.Context`, reads only regular files (no directories, FIFOs or devices) and limits them to 4 MiB.
 - **Explicit environment overrides.** `Env` maps variable names to field pointers: `*string`, `*int`, `*bool`, `*time.Duration`, `*[]string` (comma-separated), `*SecretRef`, `*Sensitive`. The map is the documentation of the variables a program reads. Mapping mistakes (nil or unsupported pointers) fail even when the variable is unset. Errors never include variable values.
 - **Validation.** Types implement `Validator`. `Errors` collects problems with exact paths; `Nest` prefixes the problems of a part (`http` + `addr` gives `http.addr`, `origins` + `[2]` gives `origins[2]`).
 - **Secret references.** `SecretRef` accepts only `env://NAME`, `file:///absolute/clean/path` and `vault://path#key`. A literal secret fails to load, and the error does not repeat it. Resolving references belongs to the `secrets` module.
-- **Redacted output.** `Sensitive` prints, logs and encodes as `[redacted]`; `Describe` renders the effective configuration as YAML.
+- **Redacted output.** `Sensitive` prints (with every `fmt` verb), logs and encodes (YAML, JSON, text) as `[redacted]`; an invalid `SecretRef` likewise shows only `[invalid secret reference]`. `Describe` renders the effective configuration as YAML.
 
 ## Non-goals
 

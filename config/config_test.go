@@ -18,6 +18,30 @@ type testConfig struct {
 	DB   testDB   `yaml:"db"`
 }
 
+// testShapes has the shapes that the fractions check walks.
+type testShapes struct {
+	Ports      []int             `yaml:"ports"`
+	Limits     map[string]uint16 `yaml:"limits"`
+	Retries    *int              `yaml:"retries"`
+	Nested     testNested        `yaml:"nested"`
+	Ratio      float64           `yaml:"ratio"`
+	Any        any               `yaml:"any"`
+	Ref        SecretRef         `yaml:"ref"`
+	Skipped    int               `yaml:"-"`
+	When       time.Time         `yaml:"when"`
+	Plain      int
+	testInline `yaml:",inline"`
+	Rest       map[string]int `yaml:",inline"`
+}
+
+type testNested struct {
+	Weight int `yaml:"weight"`
+}
+
+type testInline struct {
+	N int `yaml:"inline_n"`
+}
+
 type testHTTP struct {
 	Addr    string        `yaml:"addr"`
 	Port    int           `yaml:"port"`
@@ -78,7 +102,7 @@ db:
   password: vault://kv/db#password
 `)
 	cfg := testConfig{HTTP: testHTTP{Port: 8080, Timeout: time.Minute}} // defaults
-	if err := Load(path, &cfg); err != nil {
+	if err := Load(t.Context(), path, &cfg); err != nil {
 		t.Fatal(err)
 	}
 	want := testConfig{
@@ -108,14 +132,35 @@ func TestDecodeErrors(t *testing.T) {
 		{name: "secret literal", yaml: "db:\n  password: hunter2\n", want: []string{"line 2: invalid secret reference"}, notWant: "hunter2"},
 		{name: "secret not scalar", yaml: "db:\n  password: [a]\n", want: []string{"line 2: secret reference must be a string"}},
 		{name: "two documents", yaml: "name: a\n---\nname: b\n", want: []string{"only one YAML document"}},
-		{name: "syntax", yaml: "name: [\n", want: []string{"yaml:"}},
+		{name: "syntax", yaml: "name: [\n", want: []string{"line 1: invalid YAML syntax"}},
+		{name: "fraction port", yaml: "http:\n  port: 8080.9\n", want: []string{"line 2: cannot unmarshal !!float with a fractional part into int"}, notWant: "8080"},
+		{name: "fraction into int list", yaml: "ports: [1, 2.5]\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "fraction into map", yaml: "limits:\n  a: 0.5\n", want: []string{"line 2: cannot unmarshal !!float with a fractional part into uint16"}},
+		{name: "fraction into pointer", yaml: "retries: 1.5\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "fraction through alias", yaml: "x: &n 1.5\nhttp:\n  port: *n\n", want: []string{"line 1: field x not found", "line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "fraction through merge", yaml: "extra: &e {weight: 2.5}\nnested:\n  <<: *e\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "fraction through merge list", yaml: "extra: &e {weight: 2.5}\nnested:\n  <<: [*e]\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "fraction into inline", yaml: "inline_n: 3.25\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "fraction into inline map", yaml: "other: 3.25\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "unknown anchor", yaml: "db:\n  password: *hunter2\n", want: []string{"unknown anchor referenced"}, notWant: "hunter2"},
+		{name: "backtick value", yaml: "http:\n  port: '`s3cr3t'\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "s3cr3t"},
+		{name: "backticks and quotes", yaml: "http:\n  port: \"a`b'c`d into x\"\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "`"},
+		{name: "custom tag", yaml: "http:\n  port: !s3cr3t x\n", want: []string{"line 2: cannot unmarshal value into int"}, notWant: "s3cr3t"},
+		{name: "odd key withheld", yaml: "\"s3cr3t value\": 1\n", want: []string{"line 1: field (name withheld) not found"}, notWant: "s3cr3t"},
+		{name: "odd duplicate key withheld", yaml: "\"s3 cr3t\": 1\n\"s3 cr3t\": 2\n", want: []string{"line 2: duplicate mapping key, first defined at line 1"}, notWant: "cr3t"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var cfg testConfig
-			err := Decode([]byte(tt.yaml), &cfg)
+			var dst any = &testConfig{}
+			if strings.HasPrefix(tt.name, "fraction into") || strings.Contains(tt.name, "merge") {
+				dst = &testShapes{}
+			}
+			err := Decode([]byte(tt.yaml), dst)
 			if err == nil {
 				t.Fatal("Decode succeeded")
+			}
+			if de := (*DecodeError)(nil); !errors.As(err, &de) {
+				t.Errorf("error %T is not a *DecodeError", err)
 			}
 			for _, w := range tt.want {
 				if !strings.Contains(err.Error(), w) {
@@ -148,14 +193,14 @@ func TestLoadErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var cfg testConfig
-			err := Load(tt.path, &cfg)
+			err := Load(t.Context(), tt.path, &cfg)
 			if err == nil || !strings.Contains(err.Error(), tt.want) || !strings.HasPrefix(err.Error(), "config: ") {
 				t.Errorf("Load = %v, want %q", err, tt.want)
 			}
 		})
 	}
 	var de *DecodeError
-	if err := Load(tests[2].path, &testConfig{}); !errors.As(err, &de) || len(de.Problems) != 1 {
+	if err := Load(t.Context(), tests[2].path, &testConfig{}); !errors.As(err, &de) || len(de.Problems) != 1 {
 		t.Errorf("Load error %v is not a DecodeError with one problem", err)
 	}
 }

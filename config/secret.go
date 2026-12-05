@@ -1,10 +1,13 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"path"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -29,9 +32,10 @@ var ErrInvalidSecretRef = errors.New("invalid secret reference: want env://NAME,
 // literal secret cannot be loaded by mistake. Resolving a reference is the
 // job of a secrets store, not of this package.
 //
-// String, LogValue and YAML encoding show the reference itself, which is
-// safe to log. A SecretRef created by conversion from an invalid string
-// prints as "[invalid secret reference]" so that it cannot leak.
+// Formatting with any fmt verb, LogValue, and YAML, JSON and text encoding
+// show the reference itself, which is safe to log. A SecretRef created by
+// conversion from an invalid string shows as "[invalid secret reference]"
+// so that it cannot leak.
 type SecretRef string
 
 // ParseSecretRef checks that s is a valid reference and returns it. The
@@ -92,14 +96,24 @@ func (r SecretRef) String() string {
 // LogValue implements [slog.LogValuer] and logs the same text as String.
 func (r SecretRef) LogValue() slog.Value { return slog.StringValue(r.String()) }
 
+// Format implements [fmt.Formatter] so that every verb, including %#v and
+// %d, prints the same text as String: %q quotes it, others print it as is.
+func (r SecretRef) Format(f fmt.State, verb rune) { formatSafe(f, verb, r.String()) }
+
 // MarshalYAML encodes the same text as String.
 func (r SecretRef) MarshalYAML() (any, error) { return r.String(), nil }
+
+// MarshalJSON encodes the same text as String as a JSON string.
+func (r SecretRef) MarshalJSON() ([]byte, error) { return json.Marshal(r.String()) }
+
+// MarshalText returns the same text as String.
+func (r SecretRef) MarshalText() ([]byte, error) { return []byte(r.String()), nil }
 
 // UnmarshalYAML decodes a reference from a YAML string and rejects anything
 // that is not a valid reference, reporting the line but not the text.
 func (r *SecretRef) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.ScalarNode {
-		return lineError(node, "secret reference must be a string")
+		return lineError(node, errSecretNotString)
 	}
 	ref, err := ParseSecretRef(node.Value)
 	if err != nil {
@@ -110,8 +124,9 @@ func (r *SecretRef) UnmarshalYAML(node *yaml.Node) error {
 }
 
 // Sensitive is a string that must never be printed, such as a user name or
-// an internal host name. String, GoString, LogValue and YAML encoding all
-// give [Redacted]; call [Sensitive.Reveal] to use the value.
+// an internal host name. Formatting with any fmt verb, LogValue, and YAML,
+// JSON and text encoding all give [Redacted]; call [Sensitive.Reveal] to
+// use the value.
 //
 // Secrets (passwords, tokens, keys) do not belong in configuration at all:
 // use a [SecretRef] for them.
@@ -132,8 +147,24 @@ func (s Sensitive) LogValue() slog.Value { return slog.StringValue(Redacted) }
 // MarshalYAML encodes [Redacted], so [Describe] never shows the value.
 func (s Sensitive) MarshalYAML() (any, error) { return Redacted, nil }
 
+// Format implements [fmt.Formatter] so that every verb, including %d and
+// %x, prints [Redacted]: %q quotes it, others print it as is.
+func (s Sensitive) Format(f fmt.State, verb rune) { formatSafe(f, verb, Redacted) }
+
 // MarshalJSON encodes [Redacted] as a JSON string.
 func (s Sensitive) MarshalJSON() ([]byte, error) { return []byte(`"` + Redacted + `"`), nil }
+
+// MarshalText returns [Redacted].
+func (s Sensitive) MarshalText() ([]byte, error) { return []byte(Redacted), nil }
+
+// formatSafe writes text for any verb, quoted for %q. It ignores width and
+// flags so that no other formatting path can reach the underlying value.
+func formatSafe(f fmt.State, verb rune, text string) {
+	if verb == 'q' {
+		text = strconv.Quote(text)
+	}
+	_, _ = io.WriteString(f, text)
+}
 
 // lineError returns an error that yaml.v3 collects with the other decoding
 // problems instead of stopping at the first one.

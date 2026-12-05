@@ -61,7 +61,7 @@ func (e *Errors) Addf(path, format string, args ...any) {
 }
 
 // Nest records the problems in err under prefix. If err holds field errors
-// (an [*Errors] or a [FieldError]), each path becomes prefix.path, or
+// (an [*Errors], a [FieldError] or a [*FieldError], possibly wrapped), each path becomes prefix.path, or
 // prefix[i] when the path starts with "[". Any other error is recorded with
 // path prefix. A nil err records nothing, so the result of a part's
 // Validate can be passed directly:
@@ -73,11 +73,14 @@ func (e *Errors) Nest(prefix string, err error) {
 	}
 	var many *Errors
 	var one FieldError
+	var onePtr *FieldError
 	switch {
-	case errors.As(err, &many):
+	case errors.As(err, &many) && many != nil:
 		for _, fe := range many.list {
 			e.Add(joinPath(prefix, fe.Path), fe.Message)
 		}
+	case errors.As(err, &onePtr) && onePtr != nil:
+		e.Add(joinPath(prefix, onePtr.Path), onePtr.Message)
 	case errors.As(err, &one):
 		e.Add(joinPath(prefix, one.Path), one.Message)
 	default:
