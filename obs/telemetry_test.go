@@ -74,6 +74,7 @@ func TestSetupInvalid(t *testing.T) {
 		{"port only", Config{ServiceName: "s", Endpoint: "http://:4318"}},
 		{"user info", Config{ServiceName: "s", Endpoint: "https://user:pass@collector:4318"}},
 		{"query", Config{ServiceName: "s", Endpoint: "https://collector:4318?api_key=x"}},
+		{"empty query", Config{ServiceName: "s", Endpoint: "https://collector:4318?"}},
 		{"fragment", Config{ServiceName: "s", Endpoint: "https://collector:4318#x"}},
 	}
 	for _, tt := range tests {

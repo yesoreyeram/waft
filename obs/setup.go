@@ -209,7 +209,7 @@ func otlpURLs(endpoint string) (traces, metrics string, err error) {
 	}
 	// The OTLP exporters drop user info, query and fragment, so a credential
 	// put there would silently not be sent. Authentication goes in Headers.
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", "", fmt.Errorf("%w: endpoint must not contain user info, a query or a fragment; put credentials in Config.Headers", ErrInvalidConfig)
 	}
 	return u.JoinPath("v1", "traces").String(), u.JoinPath("v1", "metrics").String(), nil

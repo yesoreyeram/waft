@@ -12,3 +12,4 @@ All notable changes to this module are documented here. The format follows [Keep
 - `Setup` building tracer and meter providers with a service resource, samplers and OTLP/HTTP exporters; `Providers` with `Tracer`, `Meter`, `ForceFlush`, `Shutdown` and an opt-in `SetGlobal`.
 - `StartSpan`, `End`, `RecordError` and `SetResultStatus`.
 - `DependencyMetrics` for request, error and duration metrics of outside dependencies.
+- `FuzzOTLPURLs` fuzz test for the endpoint parser; `Setup` rejects endpoints with user info, a query (including an empty `?`) or a fragment.
