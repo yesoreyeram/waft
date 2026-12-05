@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -68,6 +69,11 @@ func TestSetupInvalid(t *testing.T) {
 		{"bad scheme", Config{ServiceName: "s", Endpoint: "ftp://collector:4318"}},
 		{"no host", Config{ServiceName: "s", Endpoint: "http://"}},
 		{"unparsable", Config{ServiceName: "s", Endpoint: "http://user:sec%ret@host"}},
+		{"NaN ratio", Config{ServiceName: "s", Sampler: SamplerParentRatio, SampleRatio: math.NaN()}},
+		{"port only", Config{ServiceName: "s", Endpoint: "http://:4318"}},
+		{"user info", Config{ServiceName: "s", Endpoint: "https://user:pass@collector:4318"}},
+		{"query", Config{ServiceName: "s", Endpoint: "https://collector:4318?api_key=x"}},
+		{"fragment", Config{ServiceName: "s", Endpoint: "https://collector:4318#x"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

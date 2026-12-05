@@ -11,7 +11,8 @@ type attrsKey struct{}
 
 // WithAttrs returns a copy of ctx that carries attrs in addition to the
 // attributes already in ctx. An attribute replaces an earlier one with the
-// same key. Loggers built with [NewLogger] or wrapped with
+// same non-empty key; attributes with an empty key, such as unnamed groups,
+// are always kept. Loggers built with [NewLogger] or wrapped with
 // [NewContextHandler] add these attributes to every record logged with the
 // returned context.
 //
@@ -23,14 +24,20 @@ func WithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
 	}
 	old := AttrsFrom(ctx)
 	merged := make([]slog.Attr, 0, len(old)+len(attrs))
+	// sameKey reports whether a later attribute replaces a. Attributes with
+	// an empty key (such as slog.Group("", ...), whose fields are inlined)
+	// are never replaced.
+	sameKey := func(a slog.Attr) func(slog.Attr) bool {
+		return func(n slog.Attr) bool { return a.Key != "" && n.Key == a.Key }
+	}
 	for _, a := range old {
-		if !slices.ContainsFunc(attrs, func(n slog.Attr) bool { return n.Key == a.Key }) {
+		if !slices.ContainsFunc(attrs, sameKey(a)) {
 			merged = append(merged, a)
 		}
 	}
 	for i, a := range attrs {
 		// Keep only the last of duplicate keys within attrs.
-		if !slices.ContainsFunc(attrs[i+1:], func(n slog.Attr) bool { return n.Key == a.Key }) {
+		if !slices.ContainsFunc(attrs[i+1:], sameKey(a)) {
 			merged = append(merged, a)
 		}
 	}

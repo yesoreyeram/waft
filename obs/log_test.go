@@ -84,6 +84,22 @@ func TestWithAttrs(t *testing.T) {
 	}
 }
 
+func TestWithAttrsKeepsUnnamedGroups(t *testing.T) {
+	ctx := WithAttrs(context.Background(),
+		slog.Group("", slog.String("a", "1")),
+		slog.Group("", slog.String("b", "2")))
+	ctx = WithAttrs(ctx, slog.Group("", slog.String("c", "3")))
+	got := AttrsFrom(ctx)
+	if len(got) != 3 {
+		t.Fatalf("got %d attrs, want 3: %v", len(got), got)
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if k := got[i].Value.Group()[0].Key; k != want {
+			t.Errorf("attr %d holds %q, want %q", i, k, want)
+		}
+	}
+}
+
 func TestWithAttrsDoesNotModifyParent(t *testing.T) {
 	parent := WithRunID(context.Background(), "r1")
 	_ = WithNodeID(parent, "n1")

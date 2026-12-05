@@ -180,7 +180,7 @@ func (cfg Config) sampler() (sdktrace.Sampler, error) {
 	case SamplerNever:
 		return sdktrace.NeverSample(), nil
 	case SamplerParentRatio:
-		if cfg.SampleRatio < 0 || cfg.SampleRatio > 1 {
+		if !(cfg.SampleRatio >= 0 && cfg.SampleRatio <= 1) { // also rejects NaN
 			return nil, fmt.Errorf("%w: sample ratio %v is outside [0, 1]", ErrInvalidConfig, cfg.SampleRatio)
 		}
 		return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(cfg.SampleRatio)), nil
@@ -204,8 +204,13 @@ func (cfg Config) resourceAttrs() []attribute.KeyValue {
 // error never includes the endpoint itself, which may carry credentials.
 func otlpURLs(endpoint string) (traces, metrics string, err error) {
 	u, err := url.Parse(endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", "", fmt.Errorf("%w: endpoint must be an http or https URL with a host", ErrInvalidConfig)
+	}
+	// The OTLP exporters drop user info, query and fragment, so a credential
+	// put there would silently not be sent. Authentication goes in Headers.
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", fmt.Errorf("%w: endpoint must not contain user info, a query or a fragment; put credentials in Config.Headers", ErrInvalidConfig)
 	}
 	return u.JoinPath("v1", "traces").String(), u.JoinPath("v1", "metrics").String(), nil
 }
