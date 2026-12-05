@@ -5,7 +5,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 step="${1:-all}"
-mapfile -t modules < <(scripts/modules.sh)
+# Capture the list first so a failure in modules.sh stops the script
+# (process substitution would hide it).
+module_list="$(scripts/modules.sh)"
+mapfile -t modules <<<"$module_list"
+if [[ ${#modules[@]} -eq 0 || -z "${modules[0]}" ]]; then
+  echo "no modules found in go.work"; exit 1
+fi
 
 run_fmt() {
   local out
@@ -23,12 +29,11 @@ each() {
 }
 
 run_tidy() {
+  # go mod tidy ignores go.work; sibling modules resolve through the local
+  # replace directives that ADR 0001 requires.
   for m in "${modules[@]}"; do
-    (cd "$m" && cp go.mod /tmp/go.mod.bak && { [[ -f go.sum ]] && cp go.sum /tmp/go.sum.bak || rm -f /tmp/go.sum.bak; }
-     go mod tidy
-     if ! cmp -s go.mod /tmp/go.mod.bak || { [[ -f /tmp/go.sum.bak ]] && ! cmp -s go.sum /tmp/go.sum.bak; }; then
-       echo "go mod tidy changed $m; run it and commit"; exit 1
-     fi)
+    echo "==> $m: go mod tidy -diff"
+    (cd "$m" && go mod tidy -diff)
   done
 }
 

@@ -27,6 +27,7 @@ Thank you for helping. This guide is short on purpose: read it fully before your
 
 - One Go module per library, listed in `go.work`, module path `github.com/yesoreyeram/waft/<name>`, `go 1.27`.
 - Declare the module's layer in `layers.json`. A module may import only lower layers (and a submodule its parent). `scripts/check.sh layers` enforces this.
+- A module that imports a sibling module adds `replace github.com/yesoreyeram/waft/<sibling> => ../<sibling>` to its `go.mod`, so `go mod tidy` works before the sibling is released (ADR 0001).
 - Each module has `README.md` (purpose, non-goals, example), `CHANGELOG.md` and `LICENSE`.
 
 ## Definition of done for a module change
