@@ -152,14 +152,16 @@ func (c *FakeClock) moveTo(t time.Time) {
 	if t.Before(c.now) {
 		return
 	}
-	for len(c.timers) > 0 && !c.timers[0].when.After(t) {
-		next := c.timers[0]
-		// slices.Delete clears the freed slot, so a fired timer is not
-		// kept alive by the backing array.
-		c.timers = slices.Delete(c.timers, 0, 1)
-		c.now = next.when
-		next.fire(c.now)
+	// Fire the due prefix in order, then remove it in one step. fire only
+	// sends on a buffered channel, so it cannot change c.timers. slices.Delete
+	// clears the freed slots, so fired timers are not kept alive.
+	due := 0
+	for due < len(c.timers) && !c.timers[due].when.After(t) {
+		c.now = c.timers[due].when
+		c.timers[due].fire(c.now)
+		due++
 	}
+	c.timers = slices.Delete(c.timers, 0, due)
 	c.now = t
 	c.notify()
 }

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -904,5 +906,57 @@ func BenchmarkReplayLongCassette(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestReplayStatusAndTransferEncoding(t *testing.T) {
+	next := funcTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			Status: "599 Network Connect Timeout Error", StatusCode: 599,
+			Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+			TransferEncoding: []string{"chunked"},
+			Header:           http.Header{}, Body: http.NoBody, Request: r,
+		}, nil
+	})
+	path := filepath.Join(t.TempDir(), "c.json")
+	rec, err := New(Options{Path: path, Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := do(t, rec, "GET", "http://x", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := do(t, play, "GET", "http://x", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != "599 Network Connect Timeout Error" {
+		t.Errorf("Status = %q, want the recorded reason phrase", resp.Status)
+	}
+	if !slices.Equal(resp.TransferEncoding, []string{"chunked"}) {
+		t.Errorf("TransferEncoding = %v, want [chunked]", resp.TransferEncoding)
+	}
+	// Older cassettes without the fields still replay with defaults.
+	legacy := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":404}}]}`)
+	old, err := New(Options{Path: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, _, err := do(t, old, "GET", "http://x/a", "", nil); err != nil || resp.Status != "404 Not Found" || resp.TransferEncoding != nil {
+		t.Errorf("legacy: status %q, transfer encoding %v, err %v", resp.Status, resp.TransferEncoding, err)
+	}
+}
+
+func TestReadBodyMaxInt64Limit(t *testing.T) {
+	data, err := readBody(context.Background(), io.NopCloser(strings.NewReader("hello")), math.MaxInt64)
+	if err != nil || string(data) != "hello" {
+		t.Errorf("readBody with MaxInt64 limit = %q, %v; want the whole body", data, err)
 	}
 }

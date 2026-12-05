@@ -29,9 +29,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -277,13 +279,15 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 			BodySHA256: hash(body),
 		},
 		Response: Response{
-			StatusCode:    resp.StatusCode,
-			Proto:         resp.Proto,
-			ProtoMajor:    resp.ProtoMajor,
-			ProtoMinor:    resp.ProtoMinor,
-			Uncompressed:  resp.Uncompressed,
-			Header:        t.redactHeader(resp.Header),
-			ContentLength: &contentLength,
+			Status:           resp.Status,
+			StatusCode:       resp.StatusCode,
+			TransferEncoding: slices.Clone(resp.TransferEncoding),
+			Proto:            resp.Proto,
+			ProtoMajor:       resp.ProtoMajor,
+			ProtoMinor:       resp.ProtoMinor,
+			Uncompressed:     resp.Uncompressed,
+			Header:           t.redactHeader(resp.Header),
+			ContentLength:    &contentLength,
 		},
 	}
 	if len(resp.Trailer) > 0 {
@@ -335,18 +339,23 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			return nil, err
 		}
 		t.pending[key] = queue[1:]
+		status := in.Response.Status
+		if status == "" { // a cassette recorded before Status was kept
+			status = fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode))
+		}
 		return &http.Response{
-			Status:        fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode)),
-			StatusCode:    in.Response.StatusCode,
-			Proto:         proto,
-			ProtoMajor:    major,
-			ProtoMinor:    minor,
-			Header:        in.Response.Header.Clone(),
-			Trailer:       in.Response.Trailer.Clone(),
-			Body:          io.NopCloser(bytes.NewReader(respBody)),
-			ContentLength: contentLength,
-			Uncompressed:  in.Response.Uncompressed,
-			Request:       req,
+			Status:           status,
+			StatusCode:       in.Response.StatusCode,
+			TransferEncoding: slices.Clone(in.Response.TransferEncoding),
+			Proto:            proto,
+			ProtoMajor:       major,
+			ProtoMinor:       minor,
+			Header:           in.Response.Header.Clone(),
+			Trailer:          in.Response.Trailer.Clone(),
+			Body:             io.NopCloser(bytes.NewReader(respBody)),
+			ContentLength:    contentLength,
+			Uncompressed:     in.Response.Uncompressed,
+			Request:          req,
 		}, nil
 	}
 	return nil, fmt.Errorf("cassette: no unused interaction in %s for %s %s with body sha256 %s; re-record the cassette",
@@ -400,7 +409,14 @@ type Request struct {
 
 // Response is a recorded HTTP response.
 type Response struct {
-	StatusCode int `json:"status_code"`
+	// Status is the status line text, for example "200 OK", including any
+	// non-standard reason phrase. If it is absent, replay builds it from
+	// StatusCode.
+	Status     string `json:"status,omitempty"`
+	StatusCode int    `json:"status_code"`
+	// TransferEncoding is [http.Response.TransferEncoding], for example
+	// ["chunked"].
+	TransferEncoding []string `json:"transfer_encoding,omitempty"`
 	// Proto, ProtoMajor and ProtoMinor are the protocol of the response,
 	// for example "HTTP/2.0", 2 and 0. If Proto is absent, replay uses
 	// HTTP/1.1.
@@ -474,7 +490,13 @@ func readBody(ctx context.Context, r io.ReadCloser, limit int64) ([]byte, error)
 	defer closeBody()
 	stop := context.AfterFunc(ctx, closeBody)
 	defer stop()
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	// Read one byte past the limit to detect an oversized body, without
+	// overflowing when the limit is math.MaxInt64.
+	n := limit
+	if n < math.MaxInt64 {
+		n++
+	}
+	data, err := io.ReadAll(io.LimitReader(r, n))
 	// Check the context whatever the read returned: a body closed by
 	// cancellation may report io.EOF, and its data is then truncated.
 	if ctxErr := ctx.Err(); ctxErr != nil {

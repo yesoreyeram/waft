@@ -315,3 +315,22 @@ func TestFakeClockDropsFiredAndStoppedTimers(t *testing.T) {
 		}
 	}
 }
+
+func TestFakeClockFiresManyTimersInOrder(t *testing.T) {
+	c := NewFakeClock(time.Unix(0, 0))
+	const n = 1000
+	timers := make([]Timer, n)
+	for i := range timers {
+		timers[i] = c.NewTimer(time.Duration(n-i) * time.Millisecond) // scheduled in reverse
+	}
+	c.Advance(time.Hour)
+	for i := range timers {
+		got := <-timers[i].C()
+		if want := time.Unix(0, 0).Add(time.Duration(n-i) * time.Millisecond); !got.Equal(want) {
+			t.Fatalf("timer %d fired at %v, want %v", i, got, want)
+		}
+	}
+	if c.Timers() != 0 {
+		t.Errorf("Timers() = %d after all fired", c.Timers())
+	}
+}
