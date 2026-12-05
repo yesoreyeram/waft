@@ -1,0 +1,103 @@
+package golden
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// recorder is a testing.TB that records failures instead of failing the
+// real test.
+type recorder struct {
+	testing.TB
+	errors []string
+}
+
+func (r *recorder) Helper() {}
+func (r *recorder) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+// inTempDir runs the test with a fresh working directory.
+func inTempDir(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+}
+
+func TestAssert(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string // content of testdata/out.golden; "" means missing
+		got     string
+		wantErr string
+	}{
+		{name: "equal", file: "a\nb\n", got: "a\nb\n"},
+		{name: "differs", file: "a\nb\nc\n", got: "a\nB\nc\n", wantErr: `first difference at line 2 (want 4 lines, got 4 lines)`},
+		{name: "shorter", file: "a\nb", got: "a", wantErr: `+ got:  <end of file>`},
+		{name: "first line", file: "x", got: "y", wantErr: `- want: "x"`},
+		{name: "missing", got: "a", wantErr: "does not exist; run the test with -update"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inTempDir(t)
+			if tt.file != "" {
+				if err := os.MkdirAll("testdata", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(Path("out"), []byte(tt.file), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &recorder{TB: t}
+			Assert(r, "out", []byte(tt.got))
+			if tt.wantErr == "" {
+				if len(r.errors) != 0 {
+					t.Errorf("errors = %q", r.errors)
+				}
+				return
+			}
+			if len(r.errors) != 1 || !strings.Contains(r.errors[0], tt.wantErr) {
+				t.Errorf("errors = %q, want one containing %q", r.errors, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestAssertUpdate(t *testing.T) {
+	inTempDir(t)
+	if err := assert("nested/out", []byte("new"), true); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join("testdata", "nested", "out.golden"))
+	if err != nil || string(data) != "new" {
+		t.Fatalf("golden file = %q, %v", data, err)
+	}
+	if err := assert("nested/out", []byte("new"), false); err != nil {
+		t.Errorf("compare after update: %v", err)
+	}
+}
+
+func TestAssertUpdateError(t *testing.T) {
+	inTempDir(t)
+	if err := os.WriteFile("testdata", nil, 0o644); err != nil { // a file, not a directory
+		t.Fatal(err)
+	}
+	if err := assert("out", []byte("x"), true); err == nil {
+		t.Error("update under a file succeeded")
+	}
+	if err := assert("out", []byte("x"), false); err == nil || strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("read under a file: %v", err)
+	}
+}
+
+func TestAssertRejectsBadNames(t *testing.T) {
+	for _, name := range []string{"", "../escape", "/abs/path", "a/../../b"} {
+		t.Run(name, func(t *testing.T) {
+			if err := assert(name, nil, true); err == nil || !strings.Contains(err.Error(), "invalid name") {
+				t.Errorf("assert(%q) = %v", name, err)
+			}
+		})
+	}
+}

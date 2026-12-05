@@ -1,0 +1,263 @@
+package testkit
+
+import (
+	"context"
+	"sort"
+	"sync"
+	"time"
+)
+
+// Clock tells the time and waits. Code that retries, times out or caches
+// takes a Clock so tests can replace the real clock with a [FakeClock].
+//
+// Consumers are encouraged to declare the smaller interface they need (for
+// example only Now) and accept any value that implements it.
+type Clock interface {
+	// Now returns the current time.
+	Now() time.Time
+	// NewTimer returns a timer that sends the current time on its channel
+	// once d has elapsed.
+	NewTimer(d time.Duration) Timer
+	// After is shorthand for NewTimer(d).C().
+	After(d time.Duration) <-chan time.Time
+	// Sleep waits for d to elapse or for ctx to be done, whichever comes
+	// first. It returns ctx.Err() if ctx ended the wait, and nil otherwise.
+	Sleep(ctx context.Context, d time.Duration) error
+}
+
+// Timer is a single event created by [Clock.NewTimer]. Its semantics match
+// [time.Timer]: the channel has a buffer of one and Stop and Reset report
+// whether the timer was active.
+type Timer interface {
+	// C returns the channel on which the time is delivered.
+	C() <-chan time.Time
+	// Stop prevents the timer from firing. It returns false if the timer
+	// had already fired or been stopped.
+	Stop() bool
+	// Reset changes the timer to fire after d. It returns true if the timer
+	// was active.
+	Reset(d time.Duration) bool
+}
+
+// RealClock is a [Clock] backed by the time package. The zero value is ready
+// to use.
+type RealClock struct{}
+
+// Now returns [time.Now].
+func (RealClock) Now() time.Time { return time.Now() }
+
+// NewTimer returns a [Timer] backed by [time.NewTimer].
+func (RealClock) NewTimer(d time.Duration) Timer { return realTimer{time.NewTimer(d)} }
+
+// After returns [time.After].
+func (RealClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// Sleep waits for d or until ctx is done.
+func (c RealClock) Sleep(ctx context.Context, d time.Duration) error {
+	return sleep(ctx, c, d)
+}
+
+type realTimer struct{ t *time.Timer }
+
+func (r realTimer) C() <-chan time.Time        { return r.t.C }
+func (r realTimer) Stop() bool                 { return r.t.Stop() }
+func (r realTimer) Reset(d time.Duration) bool { return r.t.Reset(d) }
+
+// sleep implements Clock.Sleep on top of NewTimer for both clocks.
+func sleep(ctx context.Context, c Clock, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	t := c.NewTimer(d)
+	select {
+	case <-t.C():
+		return nil
+	case <-ctx.Done():
+		t.Stop()
+		return ctx.Err()
+	}
+}
+
+// FakeClock is a [Clock] whose time moves only when the test calls
+// [FakeClock.Advance] or [FakeClock.Set]. Timers fire in deadline order (ties
+// in creation order) during those calls, so tests are deterministic.
+//
+// A FakeClock is safe for concurrent use. Create one with [NewFakeClock].
+type FakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	seq     uint64
+	timers  []*fakeTimer
+	changed chan struct{} // closed and replaced whenever timers change
+}
+
+// NewFakeClock returns a FakeClock set to start.
+func NewFakeClock(start time.Time) *FakeClock {
+	return &FakeClock{now: start, changed: make(chan struct{})}
+}
+
+// Now returns the fake current time.
+func (c *FakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// NewTimer returns a timer that fires once the fake time reaches Now()+d.
+// A timer with d <= 0 fires immediately.
+func (c *FakeClock) NewTimer(d time.Duration) Timer {
+	t := &fakeTimer{clock: c, ch: make(chan time.Time, 1)}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.schedule(t, d)
+	return t
+}
+
+// After is shorthand for NewTimer(d).C().
+func (c *FakeClock) After(d time.Duration) <-chan time.Time { return c.NewTimer(d).C() }
+
+// Sleep blocks until the fake time has advanced by d or ctx is done.
+func (c *FakeClock) Sleep(ctx context.Context, d time.Duration) error {
+	return sleep(ctx, c, d)
+}
+
+// Advance moves the fake time forward by d and fires, in order, every timer
+// whose deadline is reached. A negative d is treated as zero.
+func (c *FakeClock) Advance(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.mu.Lock()
+	target := c.now.Add(d)
+	c.mu.Unlock()
+	c.Set(target)
+}
+
+// Set moves the fake time to t and fires, in order, every timer whose
+// deadline is reached. Setting a time before Now() is ignored, because time
+// never goes backwards.
+func (c *FakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t.Before(c.now) {
+		return
+	}
+	for len(c.timers) > 0 && !c.timers[0].when.After(t) {
+		next := c.timers[0]
+		c.timers = c.timers[1:]
+		c.now = next.when
+		next.fire(c.now)
+	}
+	c.now = t
+	c.notify()
+}
+
+// Timers returns the number of timers that are waiting to fire. Tests use it
+// to know that the code under test has started to wait.
+func (c *FakeClock) Timers() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.timers)
+}
+
+// WaitForTimers blocks until at least n timers are waiting to fire, or until
+// ctx is done. It lets a test advance the clock only after the goroutine
+// under test has called Sleep, After or NewTimer.
+func (c *FakeClock) WaitForTimers(ctx context.Context, n int) error {
+	for {
+		c.mu.Lock()
+		count, changed := len(c.timers), c.changed
+		c.mu.Unlock()
+		if count >= n {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// schedule adds t to the pending timers, or fires it at once if d <= 0.
+// The caller holds c.mu.
+func (c *FakeClock) schedule(t *fakeTimer, d time.Duration) {
+	if d <= 0 {
+		t.fire(c.now)
+		return
+	}
+	c.seq++
+	t.when, t.seq = c.now.Add(d), c.seq
+	i := sort.Search(len(c.timers), func(i int) bool {
+		o := c.timers[i]
+		return o.when.After(t.when) || (o.when.Equal(t.when) && o.seq > t.seq)
+	})
+	c.timers = append(c.timers, nil)
+	copy(c.timers[i+1:], c.timers[i:])
+	c.timers[i] = t
+	c.notify()
+}
+
+// remove deletes t from the pending timers and reports whether it was
+// there. The caller holds c.mu.
+func (c *FakeClock) remove(t *fakeTimer) bool {
+	for i, o := range c.timers {
+		if o == t {
+			c.timers = append(c.timers[:i], c.timers[i+1:]...)
+			c.notify()
+			return true
+		}
+	}
+	return false
+}
+
+// notify wakes WaitForTimers callers. The caller holds c.mu.
+func (c *FakeClock) notify() {
+	close(c.changed)
+	c.changed = make(chan struct{})
+}
+
+type fakeTimer struct {
+	clock *FakeClock
+	ch    chan time.Time
+	when  time.Time
+	seq   uint64
+}
+
+func (t *fakeTimer) C() <-chan time.Time { return t.ch }
+
+func (t *fakeTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	t.drain()
+	return t.clock.remove(t)
+}
+
+func (t *fakeTimer) Reset(d time.Duration) bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	active := t.clock.remove(t)
+	t.drain()
+	t.clock.schedule(t, d)
+	return active
+}
+
+// drain discards an undelivered value so that, like [time.Timer] since
+// Go 1.23, no stale time is received after Stop or Reset.
+func (t *fakeTimer) drain() {
+	select {
+	case <-t.ch:
+	default:
+	}
+}
+
+// fire delivers now without blocking; the channel has a buffer of one.
+func (t *fakeTimer) fire(now time.Time) {
+	select {
+	case t.ch <- now:
+	default:
+	}
+}

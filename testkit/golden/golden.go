@@ -1,0 +1,107 @@
+// Package golden compares test output with golden files kept under
+// testdata, and rewrites them when asked.
+//
+// [Assert] reads testdata/<name>.golden and fails the test if it differs from
+// the output. To rewrite golden files, a test binary defines an -update flag
+// bound to [Update], once, in its TestMain:
+//
+//	func TestMain(m *testing.M) {
+//		flag.BoolVar(&golden.Update, "update", false, "rewrite golden files")
+//		flag.Parse()
+//		os.Exit(m.Run())
+//	}
+//
+// and then runs:
+//
+//	go test ./... -run TestRender -update
+//
+// The flag lives in the test binary, not in this package, so importing
+// golden never registers flags or has other side effects.
+package golden
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Update makes [Assert] write the output to the golden file instead of
+// comparing. Bind it to a flag in the test binary, as shown in the package
+// documentation. It is the only package-level variable in testkit and only
+// the test binary's flag parsing should set it.
+var Update bool
+
+// Dir is the directory, relative to the package under test, that holds
+// golden files.
+const Dir = "testdata"
+
+// Assert compares got with the golden file testdata/<name>.golden and
+// reports a difference with t.Errorf. If [Update] is true it writes got to
+// the file instead. name may contain slashes to use subdirectories, but it
+// must be a relative path that stays inside testdata.
+func Assert(t testing.TB, name string, got []byte) {
+	t.Helper()
+	if err := assert(name, got, Update); err != nil {
+		t.Errorf("golden: %v", err)
+	}
+}
+
+// Path returns the golden file path used for name.
+func Path(name string) string {
+	return filepath.Join(Dir, filepath.FromSlash(name)+".golden")
+}
+
+func assert(name string, got []byte, update bool) error {
+	if name == "" || !filepath.IsLocal(filepath.FromSlash(name)) {
+		return fmt.Errorf("invalid name %q: want a relative path inside %s", name, Dir)
+	}
+	path := Path(name)
+	if update {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, got, 0o644)
+	}
+	want, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s does not exist; run the test with -update to create it", path)
+	}
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(got, want) {
+		return nil
+	}
+	return fmt.Errorf("%s differs from the output (run with -update to accept it):\n%s", path, diff(want, got))
+}
+
+// diff describes the first line where want and got differ, with the line
+// before it for context.
+func diff(want, got []byte) string {
+	w := strings.Split(string(want), "\n")
+	g := strings.Split(string(got), "\n")
+	i := 0
+	for i < len(w) && i < len(g) && w[i] == g[i] {
+		i++
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "first difference at line %d (want %d lines, got %d lines)\n", i+1, len(w), len(g))
+	if i > 0 {
+		fmt.Fprintf(&b, "    %q\n", w[i-1])
+	}
+	fmt.Fprintf(&b, "  - want: %s\n", lineAt(w, i))
+	fmt.Fprintf(&b, "  + got:  %s", lineAt(g, i))
+	return b.String()
+}
+
+func lineAt(lines []string, i int) string {
+	if i >= len(lines) {
+		return "<end of file>"
+	}
+	return fmt.Sprintf("%q", lines[i])
+}

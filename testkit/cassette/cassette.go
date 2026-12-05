@@ -1,0 +1,388 @@
+// Package cassette records real HTTP interactions to a JSON file (a
+// cassette) and replays them in later test runs, so tests of HTTP clients
+// are fast, deterministic and work offline.
+//
+// A [Transport] is an [http.RoundTripper]. In [Record] mode it forwards each
+// request to a real transport and keeps the request and response; [Transport.Save]
+// writes them to the cassette. In [Replay] mode it never touches the network:
+// it answers each request with the first unused recorded interaction that has
+// the same method, URL and request body hash, and returns an error if there
+// is none.
+//
+// Credentials never reach the cassette. The values of the headers
+// Authorization, Proxy-Authorization, Cookie, Set-Cookie and X-Api-Key, and
+// of any header named in [Options.RedactHeaders], are replaced with
+// [Redacted] before anything is written. Request and response bodies, and
+// URL query parameters, are written as they are: keep secrets out of them in
+// recorded tests.
+package cassette
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+// Redacted replaces the value of every sensitive header in a cassette.
+const Redacted = "[redacted]"
+
+// DefaultMaxBodyBytes is the largest request or response body a Transport
+// reads when [Options.MaxBodyBytes] is zero.
+const DefaultMaxBodyBytes = 10 << 20
+
+// maxCassetteBytes bounds the size of a cassette file read in Replay mode.
+const maxCassetteBytes = 256 << 20
+
+// formatVersion is written to every cassette so the format can evolve.
+const formatVersion = 1
+
+// defaultRedactHeaders are always redacted, whatever the options say.
+func defaultRedactHeaders() []string {
+	return []string{"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key"}
+}
+
+// Mode selects whether a [Transport] records or replays.
+type Mode int
+
+const (
+	// Replay serves responses from the cassette and never uses the network.
+	Replay Mode = iota
+	// Record forwards requests to a real transport and records them.
+	Record
+)
+
+// String returns "replay" or "record".
+func (m Mode) String() string {
+	switch m {
+	case Replay:
+		return "replay"
+	case Record:
+		return "record"
+	default:
+		return fmt.Sprintf("Mode(%d)", int(m))
+	}
+}
+
+// Options configure a [Transport].
+type Options struct {
+	// Path is the cassette file, for example "testdata/github.json".
+	Path string
+	// Mode is Replay (the default) or Record.
+	Mode Mode
+	// Transport handles requests in Record mode. If nil,
+	// [http.DefaultTransport] is used. It is not used in Replay mode.
+	Transport http.RoundTripper
+	// RedactHeaders lists extra header names (case-insensitive) whose
+	// values are replaced with [Redacted]. The default sensitive headers
+	// are always redacted.
+	RedactHeaders []string
+	// MaxBodyBytes bounds each request and response body. Zero means
+	// [DefaultMaxBodyBytes]. A larger body is an error.
+	MaxBodyBytes int64
+}
+
+// Transport is an [http.RoundTripper] that records or replays HTTP
+// interactions. It is safe for concurrent use. Create one with [New].
+type Transport struct {
+	path    string
+	mode    Mode
+	next    http.RoundTripper
+	redact  map[string]bool // canonical header names
+	maxBody int64
+
+	mu           sync.Mutex
+	interactions []Interaction
+	used         []bool // Replay mode: interactions already served
+}
+
+// New returns a Transport for opts. In Replay mode it reads the cassette
+// at opts.Path and fails if it is missing or invalid.
+func New(opts Options) (*Transport, error) {
+	if opts.Path == "" {
+		return nil, errors.New("cassette: path is required")
+	}
+	t := &Transport{
+		path:    opts.Path,
+		mode:    opts.Mode,
+		next:    opts.Transport,
+		redact:  make(map[string]bool),
+		maxBody: opts.MaxBodyBytes,
+	}
+	if t.next == nil {
+		t.next = http.DefaultTransport
+	}
+	if t.maxBody <= 0 {
+		t.maxBody = DefaultMaxBodyBytes
+	}
+	for _, h := range append(defaultRedactHeaders(), opts.RedactHeaders...) {
+		t.redact[http.CanonicalHeaderKey(h)] = true
+	}
+	switch opts.Mode {
+	case Record:
+	case Replay:
+		data, err := readFile(opts.Path, maxCassetteBytes)
+		if err != nil {
+			return nil, fmt.Errorf("cassette: read %s: %w", opts.Path, err)
+		}
+		c, err := Parse(data)
+		if err != nil {
+			return nil, fmt.Errorf("cassette: %s: %w", opts.Path, err)
+		}
+		t.interactions = c.Interactions
+		t.used = make([]bool, len(c.Interactions))
+	default:
+		return nil, fmt.Errorf("cassette: unknown mode %d", int(opts.Mode))
+	}
+	return t, nil
+}
+
+// RoundTrip records or replays req, depending on the mode.
+func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := readBody(req.Body, t.maxBody)
+	if err != nil {
+		return nil, fmt.Errorf("cassette: request body: %w", err)
+	}
+	if t.mode == Replay {
+		return t.replay(req, body)
+	}
+	return t.record(req, body)
+}
+
+// Save writes the recorded interactions to the cassette file, creating its
+// directory if needed. It does nothing in Replay mode. Call it when the test
+// ends, for example with t.Cleanup.
+func (t *Transport) Save() error {
+	if t.mode != Record {
+		return nil
+	}
+	t.mu.Lock()
+	c := Cassette{Version: formatVersion, Interactions: t.interactions}
+	data, err := json.MarshalIndent(c, "", "  ")
+	t.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("cassette: encode: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
+		return fmt.Errorf("cassette: %w", err)
+	}
+	if err := os.WriteFile(t.path, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("cassette: %w", err)
+	}
+	return nil
+}
+
+func (t *Transport) record(req *http.Request, body []byte) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	if req.Body != nil {
+		out.Body = io.NopCloser(bytes.NewReader(body))
+		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	}
+	resp, err := t.next.RoundTrip(out)
+	if err != nil {
+		return nil, err
+	}
+	respBody, err := readBody(resp.Body, t.maxBody)
+	resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("cassette: response body: %w", err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+
+	in := Interaction{
+		Request: Request{
+			Method:     req.Method,
+			URL:        req.URL.String(),
+			Header:     t.redactHeader(req.Header),
+			BodySHA256: hash(body),
+		},
+		Response: Response{
+			StatusCode: resp.StatusCode,
+			Header:     t.redactHeader(resp.Header),
+		},
+	}
+	in.Request.Body, in.Request.BodyEncoding = encodeBody(body)
+	in.Response.Body, in.Response.BodyEncoding = encodeBody(respBody)
+
+	t.mu.Lock()
+	t.interactions = append(t.interactions, in)
+	t.mu.Unlock()
+	return resp, nil
+}
+
+func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, error) {
+	method, url, sum := req.Method, req.URL.String(), hash(body)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, in := range t.interactions {
+		if t.used[i] || in.Request.Method != method || in.Request.URL != url || in.Request.BodySHA256 != sum {
+			continue
+		}
+		respBody, err := decodeBody(in.Response.Body, in.Response.BodyEncoding)
+		if err != nil {
+			return nil, fmt.Errorf("cassette: interaction %d: %w", i, err)
+		}
+		t.used[i] = true
+		return &http.Response{
+			Status:        fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode)),
+			StatusCode:    in.Response.StatusCode,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        in.Response.Header.Clone(),
+			Body:          io.NopCloser(bytes.NewReader(respBody)),
+			ContentLength: int64(len(respBody)),
+			Request:       req,
+		}, nil
+	}
+	return nil, fmt.Errorf("cassette: no unused interaction in %s for %s %s with body sha256 %s; re-record the cassette",
+		t.path, method, url, sum)
+}
+
+// redactHeader returns a copy of h with sensitive values replaced.
+func (t *Transport) redactHeader(h http.Header) http.Header {
+	out := h.Clone()
+	for name, values := range out {
+		if t.redact[http.CanonicalHeaderKey(name)] {
+			for i := range values {
+				values[i] = Redacted
+			}
+		}
+	}
+	return out
+}
+
+// Cassette is the content of a cassette file.
+type Cassette struct {
+	// Version is the file format version, currently 1.
+	Version int `json:"version"`
+	// Interactions are in the order they were recorded.
+	Interactions []Interaction `json:"interactions"`
+}
+
+// Interaction is one recorded request and its response.
+type Interaction struct {
+	Request  Request  `json:"request"`
+	Response Response `json:"response"`
+}
+
+// Request is a recorded HTTP request.
+type Request struct {
+	Method string      `json:"method"`
+	URL    string      `json:"url"`
+	Header http.Header `json:"header,omitempty"`
+	// Body is the request body, as text or base64 (see BodyEncoding).
+	Body string `json:"body,omitempty"`
+	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
+	BodyEncoding string `json:"body_encoding,omitempty"`
+	// BodySHA256 is the hex SHA-256 of the body, used to match requests.
+	BodySHA256 string `json:"body_sha256"`
+}
+
+// Response is a recorded HTTP response.
+type Response struct {
+	StatusCode int         `json:"status_code"`
+	Header     http.Header `json:"header,omitempty"`
+	// Body is the response body, as text or base64 (see BodyEncoding).
+	Body string `json:"body,omitempty"`
+	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
+	BodyEncoding string `json:"body_encoding,omitempty"`
+}
+
+// Parse decodes and checks a cassette file. Unknown fields, an unsupported
+// version, invalid status codes and undecodable bodies are errors.
+func Parse(data []byte) (*Cassette, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var c Cassette
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if dec.More() {
+		return nil, errors.New("decode: unexpected data after the cassette")
+	}
+	if c.Version != formatVersion {
+		return nil, fmt.Errorf("unsupported version %d, want %d", c.Version, formatVersion)
+	}
+	for i, in := range c.Interactions {
+		if in.Request.Method == "" || in.Request.URL == "" {
+			return nil, fmt.Errorf("interaction %d: request method and url are required", i)
+		}
+		if in.Response.StatusCode < 100 || in.Response.StatusCode > 999 {
+			return nil, fmt.Errorf("interaction %d: invalid status code %d", i, in.Response.StatusCode)
+		}
+		for _, b := range []struct{ body, enc string }{
+			{in.Request.Body, in.Request.BodyEncoding},
+			{in.Response.Body, in.Response.BodyEncoding},
+		} {
+			if _, err := decodeBody(b.body, b.enc); err != nil {
+				return nil, fmt.Errorf("interaction %d: %w", i, err)
+			}
+		}
+	}
+	return &c, nil
+}
+
+// readBody reads all of r, failing if it is longer than limit. A nil r is
+// an empty body.
+func readBody(r io.ReadCloser, limit int64) ([]byte, error) {
+	if r == nil || r == http.NoBody {
+		return nil, nil
+	}
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("body is larger than %d bytes", limit)
+	}
+	return data, nil
+}
+
+// readFile reads the file at path, failing if it is larger than limit.
+func readFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return readBody(f, limit)
+}
+
+func hash(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// encodeBody stores UTF-8 text as is and anything else as base64.
+func encodeBody(b []byte) (body, encoding string) {
+	if utf8.Valid(b) {
+		return string(b), ""
+	}
+	return base64.StdEncoding.EncodeToString(b), "base64"
+}
+
+func decodeBody(body, encoding string) ([]byte, error) {
+	switch strings.ToLower(encoding) {
+	case "":
+		return []byte(body), nil
+	case "base64":
+		b, err := base64.StdEncoding.DecodeString(body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid base64 body: %w", err)
+		}
+		return b, nil
+	default:
+		return nil, fmt.Errorf("unknown body encoding %q", encoding)
+	}
+}
