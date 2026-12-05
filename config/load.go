@@ -25,7 +25,10 @@ const MaxFileBytes = 4 << 20
 // file keep their current values. See [Decode] for the decoding rules.
 //
 // path must name a regular file of at most [MaxFileBytes]; directories,
-// FIFOs and devices are rejected. Load stops when ctx is done.
+// FIFOs and devices are rejected. Load stops when ctx is done, and never
+// reports success once it is: it returns ctx.Err(), with dst unchanged if
+// ctx was done before decoding into dst began, and possibly updated if it
+// was done while or after dst was decoded.
 func Load(ctx context.Context, path string, dst any) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -37,7 +40,10 @@ func Load(ctx context.Context, path string, dst any) error {
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	if err := Decode(data, dst); err != nil {
+	if err := decode(ctx, data, dst); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return fmt.Errorf("config: %w", err)
+		}
 		return fmt.Errorf("config: %s: %w", path, err)
 	}
 	return nil
@@ -72,6 +78,12 @@ func Load(ctx context.Context, path string, dst any) error {
 // Errors are a [*DecodeError] that never gives the offending values, which
 // might be sensitive. Empty input leaves dst unchanged.
 func Decode(data []byte, dst any) error {
+	return decode(context.Background(), data, dst)
+}
+
+// decode is [Decode], checking ctx between its stages: it returns
+// ctx.Err() once ctx is done, before dst is touched when it can.
+func decode(ctx context.Context, data []byte, dst any) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return errors.New("config: Decode needs a non-nil pointer")
@@ -93,6 +105,9 @@ func Decode(data []byte, dst any) error {
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return &DecodeError{Problems: []string{"only one YAML document is allowed"}}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := preflight(&root); err != nil {
 		return err
 	}
@@ -101,7 +116,13 @@ func Decode(data []byte, dst any) error {
 	if len(c.problems) > 0 {
 		return &DecodeError{Problems: c.problems}
 	}
-	return decodeOnce(data, dst)
+	if err := ctx.Err(); err != nil { // the last point where dst is unchanged
+		return err
+	}
+	if err := decodeOnce(data, dst); err != nil {
+		return err
+	}
+	return ctx.Err() // done while decoding: never report success
 }
 
 // errRejected is the problem reported when decoding fails after the check
