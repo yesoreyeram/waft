@@ -1,0 +1,76 @@
+# redact
+
+Removes secrets and personal data from log records, HTTP headers, URLs and
+error messages before anything leaves the process. Standard library only.
+
+- **Key rules** mark key names as sensitive (`password`, `token`,
+  `authorization`, `api_key`, `cookie`, ...). The whole value under a matching
+  key is replaced: slog attributes and groups, HTTP headers, URL query and
+  fragment parameters.
+- **Pattern rules** find sensitive values in free text: bearer tokens, JWTs,
+  well-known API key shapes, PEM private keys, URL passwords,
+  `password=...` style assignments, email addresses and card numbers (with a
+  Luhn check to avoid false positives).
+- Every rule carries a **class** (`secret`, `pii`); `WithClasses` keeps only
+  some classes.
+- Redacted text becomes `[redacted]`, or with `WithHashKey` a keyed
+  HMAC-SHA256 digest such as `[redacted:1a2b3c4d]`, so equal values can be
+  correlated without being exposed.
+- A `Redactor` is immutable and safe for concurrent use. There is no global
+  state.
+
+## Example
+
+```go
+r, err := redact.New(redact.DefaultRules())
+if err != nil {
+	return err
+}
+
+// Logs: wrap any slog.Handler.
+log := slog.New(redact.NewHandler(slog.NewJSONHandler(os.Stdout, nil), r))
+log.Info("calling api", "api_key", key, "user", "alice@example.com")
+// {"level":"INFO","msg":"calling api","api_key":"[redacted]","user":"[redacted]"}
+
+// Headers, URLs and errors.
+safeHeaders := r.Header(req.Header)             // redacted copy
+safeURL := r.URL(req.URL)                       // userinfo password and sensitive params masked
+safeErr := r.Error(err)                         // "dial postgres://app:[redacted]@db/app: timeout"
+text := r.String("Authorization: Bearer eyJ...") // "Authorization: Bearer [redacted]"
+```
+
+Add your own rules:
+
+```go
+rules := redact.DefaultRules()
+rules.Keys = append(rules.Keys, redact.KeyRule{Name: "ssn", Class: redact.ClassPII})
+rules.Patterns = append(rules.Patterns, redact.PatternRule{
+	Name:   "internal-ticket",
+	Class:  redact.ClassSecret,
+	Regexp: regexp.MustCompile(`TKT-(\d+)`), // only the first group is replaced
+})
+r, err := redact.New(rules)
+```
+
+## Cost
+
+Text with nothing to redact costs a few hundred nanoseconds per string: each
+default pattern has a cheap prefilter that skips its regular expression when a
+required literal is missing. Run `go test -bench=. ./...` for numbers on your
+machine.
+
+## Non-goals
+
+- **Detecting every secret.** Patterns are a safety net; keep secrets out of
+  logs in the first place.
+- **Redacting arbitrary structs.** Values of kind `slog.KindAny` are checked
+  through their `%+v` text and masked as a whole if it contains a match.
+  Implement `slog.LogValuer` to control what a type logs.
+- **URL paths.** Tokens embedded in paths are not removed.
+- **Reversible masking or tokenisation.** Hashes are one-way and truncated to
+  32 bits; they are for correlation, not lookup.
+- **Encrypting or storing secrets.** See the `secrets` module.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

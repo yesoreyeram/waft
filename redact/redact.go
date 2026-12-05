@@ -1,0 +1,242 @@
+package redact
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// Mask replaces redacted text when no hash key is configured.
+const Mask = "[redacted]"
+
+// maskPrefix starts every replacement, hashed or not. Text that already
+// starts with it is never redacted again.
+const maskPrefix = "[redacted"
+
+// Class is a classification tag carried by every rule.
+type Class string
+
+// Classes used by [DefaultRules].
+const (
+	// ClassSecret marks credentials: passwords, tokens, keys, cookies.
+	ClassSecret Class = "secret"
+	// ClassPII marks personal data: email addresses, card numbers.
+	ClassPII Class = "pii"
+)
+
+// KeyRule marks a key name as sensitive. The value stored under a matching
+// key is replaced as a whole.
+//
+// Matching ignores case and the separators '-', '_', '.' and ' ', and a key
+// matches when it equals Name or ends with it. The rule "token" therefore
+// matches "Token", "access_token" and "X-Auth-Token", but not "max_tokens".
+type KeyRule struct {
+	// Name is the key name to match. It must not be empty.
+	Name string
+	// Class classifies the rule.
+	Class Class
+}
+
+// PatternRule finds sensitive values inside free text.
+//
+// If Regexp has a capturing group, only the text of the first group is
+// replaced, which keeps context such as "Bearer " or "password=". Otherwise
+// the whole match is replaced.
+type PatternRule struct {
+	// Name identifies the rule, for example "jwt".
+	Name string
+	// Class classifies the rule.
+	Class Class
+	// Regexp finds candidate values. It must not be nil.
+	Regexp *regexp.Regexp
+	// Check, if set, receives the text that would be replaced and reports
+	// whether it really is sensitive. Use it to cut false positives, for
+	// example with a checksum.
+	Check func(text string) bool
+	// Prefilter, if set, is called with the whole input before Regexp runs.
+	// If it returns false the rule is skipped. It must return true for every
+	// input Regexp could match; its purpose is to make the common case,
+	// text with nothing to redact, cheap. A typical prefilter looks for a
+	// literal the regexp requires.
+	Prefilter func(s string) bool
+}
+
+// Rules is the set of rules a [Redactor] applies. Start from [DefaultRules]
+// and append your own, or build a set from scratch.
+type Rules struct {
+	// Keys are the sensitive key names.
+	Keys []KeyRule
+	// Patterns are applied to text in order.
+	Patterns []PatternRule
+}
+
+// Option configures a [Redactor].
+type Option func(*options)
+
+type options struct {
+	hashKey    []byte
+	hashSet    bool
+	classes    []Class
+	classesSet bool
+}
+
+// WithHashKey replaces redacted text with "[redacted:" followed by the first
+// 8 hex digits of HMAC-SHA256(key, text) and "]". Equal values produce equal
+// output, so they can be correlated without being exposed. Keep the key
+// secret: anyone who has it can test guesses against the output. The key
+// must not be empty; it is copied.
+func WithHashKey(key []byte) Option {
+	return func(o *options) {
+		o.hashKey = slices.Clone(key)
+		o.hashSet = true
+	}
+}
+
+// WithClasses keeps only the rules whose Class is one of classes. Without
+// this option every rule applies.
+func WithClasses(classes ...Class) Option {
+	return func(o *options) {
+		o.classes = slices.Clone(classes)
+		o.classesSet = true
+	}
+}
+
+// Redactor applies a fixed set of rules. Build it with [New]. It is
+// immutable and safe for concurrent use.
+type Redactor struct {
+	keys     []string // normalised key names
+	patterns []PatternRule
+	hashKey  []byte
+}
+
+// New builds a Redactor from rules. It returns an error if a key rule has an
+// empty name, a pattern rule has no Regexp, the hash key is empty or no
+// class is given to [WithClasses]. The rules are copied, so later changes to
+// them do not affect the Redactor.
+func New(rules Rules, opts ...Option) (*Redactor, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.hashSet && len(o.hashKey) == 0 {
+		return nil, errors.New("redact: hash key is empty")
+	}
+	if o.classesSet && len(o.classes) == 0 {
+		return nil, errors.New("redact: WithClasses needs at least one class")
+	}
+	keep := func(c Class) bool { return !o.classesSet || slices.Contains(o.classes, c) }
+
+	r := &Redactor{hashKey: o.hashKey}
+	for i, k := range rules.Keys {
+		name := string(normalize(nil, k.Name))
+		if name == "" {
+			return nil, fmt.Errorf("redact: key rule %d has an empty name", i)
+		}
+		if keep(k.Class) {
+			r.keys = append(r.keys, name)
+		}
+	}
+	for i, p := range rules.Patterns {
+		if p.Regexp == nil {
+			return nil, fmt.Errorf("redact: pattern rule %d (%q) has no regexp", i, p.Name)
+		}
+		if keep(p.Class) {
+			r.patterns = append(r.patterns, p)
+		}
+	}
+	return r, nil
+}
+
+// String returns s with every pattern match replaced.
+func (r *Redactor) String(s string) string {
+	for i := range r.patterns {
+		s = r.replace(&r.patterns[i], s)
+	}
+	return s
+}
+
+// Error returns the redacted message of err, or "" if err is nil.
+func (r *Redactor) Error(err error) string {
+	if err == nil {
+		return ""
+	}
+	return r.String(err.Error())
+}
+
+// SensitiveKey reports whether key matches one of the key rules.
+func (r *Redactor) SensitiveKey(key string) bool {
+	var buf [64]byte
+	n := normalize(buf[:0], key)
+	for _, k := range r.keys {
+		if len(n) >= len(k) && string(n[len(n)-len(k):]) == k {
+			return true
+		}
+	}
+	return false
+}
+
+// replace applies one pattern rule to s.
+func (r *Redactor) replace(p *PatternRule, s string) string {
+	if p.Prefilter != nil && !p.Prefilter(s) {
+		return s
+	}
+	matches := p.Regexp.FindAllStringSubmatchIndex(s, -1)
+	if matches == nil {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if len(m) >= 4 {
+			start, end = m[2], m[3]
+		}
+		if start < 0 || start == end {
+			continue
+		}
+		text := s[start:end]
+		if strings.HasPrefix(text, maskPrefix) || (p.Check != nil && !p.Check(text)) {
+			continue
+		}
+		b.WriteString(s[last:start])
+		b.WriteString(r.mask(text))
+		last = end
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// mask returns the replacement for a sensitive value.
+func (r *Redactor) mask(value string) string {
+	if r.hashKey == nil {
+		return Mask
+	}
+	h := hmac.New(sha256.New, r.hashKey)
+	h.Write([]byte(value))
+	sum := h.Sum(nil)
+	return maskPrefix + ":" + hex.EncodeToString(sum[:4]) + "]"
+}
+
+// normalize appends key to dst in ASCII lower case, without the separators
+// '-', '_', '.' and ' '.
+func normalize(dst []byte, key string) []byte {
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		switch {
+		case c == '-' || c == '_' || c == '.' || c == ' ':
+			continue
+		case 'A' <= c && c <= 'Z':
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}

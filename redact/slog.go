@@ -1,0 +1,126 @@
+package redact
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+)
+
+// Attr returns a redacted copy of a; a itself is not changed. It resolves
+// [slog.LogValuer] values first. Then:
+//
+//   - if the key is sensitive, the whole value (a group included) is
+//     replaced with the mask;
+//   - strings are redacted with [Redactor.String];
+//   - groups are redacted attribute by attribute;
+//   - errors are replaced with their redacted message if it contains a
+//     pattern match;
+//   - other values of kind [slog.KindAny] are formatted with %+v and replaced
+//     with the mask as a whole if that text contains a pattern match.
+//     Implement [slog.LogValuer] to control how a type is logged.
+//
+// Numbers, booleans, times and durations are kept unless their key is
+// sensitive.
+func (r *Redactor) Attr(a slog.Attr) slog.Attr {
+	v := a.Value.Resolve()
+	if r.SensitiveKey(a.Key) {
+		return slog.String(a.Key, r.mask(v.String()))
+	}
+	return slog.Attr{Key: a.Key, Value: r.value(v)}
+}
+
+// value redacts a resolved value whose key is not sensitive.
+func (r *Redactor) value(v slog.Value) slog.Value {
+	switch v.Kind() {
+	case slog.KindString:
+		s := v.String()
+		if red := r.String(s); red != s {
+			return slog.StringValue(red)
+		}
+	case slog.KindGroup:
+		group := v.Group()
+		out := make([]slog.Attr, len(group))
+		for i, a := range group {
+			out[i] = r.Attr(a)
+		}
+		return slog.GroupValue(out...)
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok {
+			s := err.Error()
+			if red := r.String(s); red != s {
+				return slog.StringValue(red)
+			}
+			return v
+		}
+		s := fmt.Sprintf("%+v", v.Any())
+		if r.String(s) != s {
+			return slog.StringValue(r.mask(s))
+		}
+	}
+	return v
+}
+
+// Handler is a [slog.Handler] that redacts the message and attributes of
+// every record before passing it to the next handler. Build it with
+// [NewHandler]. Records and attributes passed to it are not changed.
+type Handler struct {
+	next slog.Handler
+	r    *Redactor
+	// maskAll is set inside a group whose name is a sensitive key: every
+	// attribute in it is replaced with the mask.
+	maskAll bool
+}
+
+// NewHandler returns a Handler that redacts records with r and passes them
+// to next. It panics if next or r is nil.
+func NewHandler(next slog.Handler, r *Redactor) *Handler {
+	if next == nil || r == nil {
+		panic("redact: NewHandler needs a non-nil handler and redactor")
+	}
+	return &Handler{next: next, r: r}
+}
+
+// Enabled reports whether the next handler handles records at level.
+func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+// Handle redacts the message and attributes of rec into a new record and
+// passes it to the next handler.
+func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
+	out := slog.NewRecord(rec.Time, rec.Level, h.r.String(rec.Message), rec.PC)
+	rec.Attrs(func(a slog.Attr) bool {
+		out.AddAttrs(h.attr(a))
+		return true
+	})
+	return h.next.Handle(ctx, out)
+}
+
+// WithAttrs returns a Handler whose next handler has the redacted attrs.
+func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	out := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		out[i] = h.attr(a)
+	}
+	return &Handler{next: h.next.WithAttrs(out), r: h.r, maskAll: h.maskAll}
+}
+
+// WithGroup returns a Handler that opens group name on the next handler. If
+// name is a sensitive key, every attribute added to the group is masked.
+func (h *Handler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	return &Handler{
+		next:    h.next.WithGroup(name),
+		r:       h.r,
+		maskAll: h.maskAll || h.r.SensitiveKey(name),
+	}
+}
+
+func (h *Handler) attr(a slog.Attr) slog.Attr {
+	if h.maskAll {
+		return slog.String(a.Key, h.r.mask(a.Value.Resolve().String()))
+	}
+	return h.r.Attr(a)
+}

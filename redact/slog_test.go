@@ -1,0 +1,192 @@
+package redact
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+)
+
+// secretValuer logs itself as a group that contains a secret.
+type secretValuer struct{ token string }
+
+func (s secretValuer) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("token", s.token), slog.String("user", "bob"))
+}
+
+// emailValuer logs itself as a plain string with an email address.
+type emailValuer struct{}
+
+func (emailValuer) LogValue() slog.Value { return slog.StringValue("owner alice@example.com") }
+
+type user struct {
+	Name  string
+	Email string
+}
+
+func TestAttr(t *testing.T) {
+	r := newDefault(t)
+	tests := []struct {
+		name string
+		in   slog.Attr
+		want string // slog.Value.String() of the result
+	}{
+		{"sensitive key", slog.String("password", "hunter2"), "[redacted]"},
+		{"sensitive int", slog.Int("pin_token", 1234), "[redacted]"},
+		{"sensitive group", slog.Group("credentials", slog.String("user", "bob")), "[redacted]"},
+		{"string pattern", slog.String("msg", "mail alice@example.com"), "mail [redacted]"},
+		{"string plain", slog.String("msg", "hello"), "hello"},
+		{"int", slog.Int("n", 3), "3"},
+		{"duration", slog.Duration("d", time.Second), "1s"},
+		{"nested group", slog.Group("req", slog.String("authorization", "Basic x"), slog.Int("n", 1)), "[authorization=[redacted] n=1]"},
+		{"log valuer group", slog.Any("auth", secretValuer{token: "t"}), "[token=[redacted] user=bob]"},
+		{"log valuer string", slog.Any("v", emailValuer{}), "owner [redacted]"},
+		{"error with secret", slog.Any("err", errors.New("bad password=x")), "bad password=[redacted]"},
+		{"error plain", slog.Any("err", errors.New("boom")), "boom"},
+		{"any with secret", slog.Any("u", user{Name: "a", Email: "a@b.io"}), "[redacted]"},
+		{"any plain", slog.Any("u", user{Name: "a"}), "{a }"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := r.Attr(tt.in)
+			if got.Key != tt.in.Key {
+				t.Errorf("key = %q, want %q", got.Key, tt.in.Key)
+			}
+			if s := got.Value.String(); s != tt.want {
+				t.Errorf("value = %q, want %q", s, tt.want)
+			}
+		})
+	}
+}
+
+func TestAttrDoesNotMutateGroup(t *testing.T) {
+	r := newDefault(t)
+	inner := []slog.Attr{slog.String("token", "abc"), slog.String("email", "a@b.io")}
+	a := slog.Attr{Key: "g", Value: slog.GroupValue(inner...)}
+	_ = r.Attr(a)
+	if inner[0].Value.String() != "abc" || a.Value.Group()[0].Value.String() != "abc" {
+		t.Error("Attr changed the caller's group")
+	}
+}
+
+func newJSONLogger(t *testing.T, r *Redactor) (*slog.Logger, *bytes.Buffer) {
+	t.Helper()
+	var buf bytes.Buffer
+	h := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})
+	return slog.New(NewHandler(h, r)), &buf
+}
+
+func decode(t *testing.T, buf *bytes.Buffer) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+		t.Fatalf("bad log line %q: %v", buf.String(), err)
+	}
+	buf.Reset()
+	return m
+}
+
+func TestHandler(t *testing.T) {
+	r := newDefault(t)
+	log, buf := newJSONLogger(t, r)
+
+	log.Info("login by alice@example.com",
+		"password", "hunter2",
+		"auth", secretValuer{token: "t"},
+		slog.Group("req", "url", "https://x.io/?q=1", "header", "Bearer "+testGitHub),
+		"count", 3,
+	)
+	got := decode(t, buf)
+	if got["msg"] != "login by [redacted]" {
+		t.Errorf("msg = %v", got["msg"])
+	}
+	if got["password"] != "[redacted]" {
+		t.Errorf("password = %v", got["password"])
+	}
+	if auth := got["auth"].(map[string]any); auth["token"] != "[redacted]" || auth["user"] != "bob" {
+		t.Errorf("auth = %v", auth)
+	}
+	if req := got["req"].(map[string]any); req["header"] != "Bearer [redacted]" || req["url"] != "https://x.io/?q=1" {
+		t.Errorf("req = %v", req)
+	}
+	if got["count"] != 3.0 {
+		t.Errorf("count = %v", got["count"])
+	}
+	if strings.Contains(buf.String(), "hunter2") {
+		t.Error("secret leaked")
+	}
+}
+
+func TestHandlerWithAttrsAndGroups(t *testing.T) {
+	r := newDefault(t)
+	log, buf := newJSONLogger(t, r)
+
+	log.With("api_key", "k1", "svc", "s").WithGroup("").WithGroup("db").With("dsn", "postgres://u:p@h/db").Info("ok", "rows", 2)
+	got := decode(t, buf)
+	if got["api_key"] != "[redacted]" || got["svc"] != "s" {
+		t.Errorf("with attrs = %v", got)
+	}
+	db := got["db"].(map[string]any)
+	if db["dsn"] != "postgres://u:[redacted]@h/db" || db["rows"] != 2.0 {
+		t.Errorf("db group = %v", db)
+	}
+
+	log.WithGroup("credentials").With("user", "bob").Info("ok", "id", 7)
+	got = decode(t, buf)
+	creds := got["credentials"].(map[string]any)
+	if creds["user"] != "[redacted]" || creds["id"] != "[redacted]" {
+		t.Errorf("sensitive group = %v", creds)
+	}
+}
+
+func TestHandlerEnabled(t *testing.T) {
+	r := newDefault(t)
+	h := NewHandler(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelWarn}), r)
+	if h.Enabled(context.Background(), slog.LevelInfo) {
+		t.Error("info enabled")
+	}
+	if !h.Enabled(context.Background(), slog.LevelError) {
+		t.Error("error disabled")
+	}
+}
+
+func TestHandlerDoesNotMutateRecord(t *testing.T) {
+	r := newDefault(t)
+	h := NewHandler(slog.NewTextHandler(&bytes.Buffer{}, nil), r)
+	rec := slog.NewRecord(time.Now(), slog.LevelInfo, "mail a@b.io", 0)
+	rec.AddAttrs(slog.String("token", "abc"))
+	if err := h.Handle(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Message != "mail a@b.io" {
+		t.Errorf("message changed: %q", rec.Message)
+	}
+	rec.Attrs(func(a slog.Attr) bool {
+		if a.Value.String() != "abc" {
+			t.Errorf("attr changed: %v", a)
+		}
+		return true
+	})
+}
+
+func TestNewHandlerPanics(t *testing.T) {
+	r := newDefault(t)
+	next := slog.NewTextHandler(&bytes.Buffer{}, nil)
+	for name, f := range map[string]func(){
+		"nil handler":  func() { NewHandler(nil, r) },
+		"nil redactor": func() { NewHandler(next, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("no panic")
+				}
+			}()
+			f()
+		})
+	}
+}
