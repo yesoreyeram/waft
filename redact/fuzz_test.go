@@ -8,8 +8,9 @@ import (
 )
 
 // plantedLines hold the marker "hunter2" in a value: plain, quoted, with
-// escaped quotes, unterminated and behind something that looks like a mask.
-// FuzzString checks that the marker never survives.
+// escaped quotes, unterminated, behind something that looks like a mask
+// and behind punctuation. FuzzString checks that the marker never
+// survives.
 var plantedLines = []string{
 	`password=hunter2`,
 	`password=[redacted]hunter2`,
@@ -32,8 +33,81 @@ var plantedLines = []string{
 	`postgres://[redacted]:hunter2@db/x`,
 	`postgres://[redacted:0123abcd]:hunter2@db/x`,
 	`postgres://x[redacted]:hunter2@db/x`,
+	// Punctuation in unquoted values (review round 7).
+	`password=alpha,hunter2`,
+	`password=,hunter2`,
+	`password=alpha;hunter2`,
+	`token=;hunter2`,
+	`secret=alpha&hunter2`,
+	`api_key=&hunter2`,
+	`passwd=alpha}hunter2`,
+	`token=}hunter2`,
+	`password=a)hunter2`,
+	`password=]hunter2`,
+	`{"password":hunter2,"id":1}`,
+	`?token=abc&x=1&hunter2`,
 }
 
+// fuzzSamples are texts that default rules match: the test secrets, the
+// planted lines and the inputs of past review findings.
+func fuzzSamples() []string {
+	return append([]string{
+		testJWT, testAWS, testGitHub, testGitPAT, testGitLab, testSlack, testStripe,
+		testGoogle, testSK, testPEM, testCard, "alice@example.com",
+		"Bearer abcdefgh12345678",
+		// A card behind an assignment or a bearer token (review round 7).
+		"password=4111 1111 1111 1111",
+		"Bearer 41111111 11111111",
+	}, plantedLines...)
+}
+
+// isolatedSecrets returns, for each sample, the texts that each default
+// rule replaces in the sample on its own. It fails if a default rule
+// matches no sample.
+func isolatedSecrets(t testing.TB, samples []string) [][]string {
+	t.Helper()
+	out := make([][]string, len(samples))
+	for _, p := range DefaultRules().Patterns {
+		single, err := New(Rules{Patterns: []PatternRule{p}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		used := false
+		for i, s := range samples {
+			found, _ := single.matches(s)
+			for _, sp := range found {
+				out[i] = append(out[i], s[sp[0]:sp[1]])
+				used = true
+			}
+		}
+		if !used {
+			t.Fatalf("rule %q matches no fuzz sample", p.Name)
+		}
+	}
+	return out
+}
+
+// unmasked returns s with every mask replaced by a NUL byte, so that text
+// inside a hashed mask cannot be taken for a secret.
+func unmasked(s string) string {
+	spans := maskSpans(s)
+	if len(spans) == 0 {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, sp := range spans {
+		b.WriteString(s[last:sp[0]])
+		b.WriteByte(0)
+		last = sp[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// FuzzString checks, among other properties, that a secret that a default
+// rule matches in a sample on its own never survives when the sample is
+// embedded in random text next to a sample of another rule.
 func FuzzString(f *testing.F) {
 	f.Add("", "", uint8(0))
 	f.Add("password=", " tail", uint8(1))
@@ -57,7 +131,16 @@ func FuzzString(f *testing.F) {
 	f.Add("abc", "def", uint8(18))
 	f.Add("postgres://[redacted]:", "hunter2@db/x", uint8(19))
 	f.Add("postgres://[redacted:0123abcd]:", "hunter2@db/x", uint8(20))
-	secrets := []string{testJWT, testAWS, testGitHub, testGitPAT, testGitLab, testSlack, testStripe, testGoogle, testSK, testPEM, testCard, "alice@example.com"}
+	// Review round 7.
+	f.Add("password=alpha", ",hunter2", uint8(21))
+	f.Add("password=", ",hunter2", uint8(22))
+	f.Add("password=", "4111 1111 1111 1111", uint8(23))
+	f.Add("Bearer 41111111", " 11111111", uint8(24))
+	f.Add("x secret=a", "}hunter2;b&c)d]e", uint8(25))
+	f.Add(`{"password":`, `hunter2,"id":1}`, uint8(26))
+
+	samples := fuzzSamples()
+	secrets := isolatedSecrets(f, samples)
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
 	unfiltered := newUnfiltered(f)
@@ -99,46 +182,64 @@ func FuzzString(f *testing.F) {
 				t.Fatalf("custom rules not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
 			}
 		}
-		// Chunks are aligned from the start of the text, and a mask is
-		// longer than the chunk it replaced, so idempotence is only
-		// guaranteed for text that holds no mask to begin with.
-		if !strings.Contains(before+after, maskPrefix) {
-			for _, rd := range []*Redactor{chunks, chunksHashed} {
-				once := rd.String(before + after)
-				if twice := rd.String(once); twice != once {
-					t.Fatalf(".{3} not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
-				}
+		// Chunks shift when a mask replaces one, but String runs the rules
+		// until the result is stable, so even this rule is idempotent.
+		for _, rd := range []*Redactor{chunks, chunksHashed} {
+			once := rd.String(before + after)
+			if twice := rd.String(once); twice != once {
+				t.Fatalf(".{3} not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
 			}
 		}
+
+		// Two samples, usually of different rules, in random text.
+		i, j := int(pick)%len(samples), (int(pick)*7+3)%len(samples)
+		sep := " "
+		if pick&0x80 != 0 {
+			sep = "\n"
+		}
+		in := before + sep + samples[i] + " " + samples[j] + sep + after
 		for _, rd := range []*Redactor{r, hashed} {
 			once := rd.String(before + after)
 			if twice := rd.String(once); twice != once {
 				t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
 			}
 
-			secret := secrets[int(pick)%len(secrets)]
-			got := rd.String(before + " " + secret + " " + after)
-			if strings.Contains(got, secret) {
-				t.Fatalf("secret %q survived in %q", secret, got)
+			got := rd.String(in)
+			visible := unmasked(got)
+			for _, k := range []int{i, j} {
+				// Text that one sample hides may be plain text in the
+				// other, such as "password=" in "Bearer password=x".
+				other := unmasked(rd.String(samples[i+j-k]))
+				for _, secret := range secrets[k] {
+					if strings.Contains(before, secret) || strings.Contains(after, secret) ||
+						strings.Contains(other, secret) {
+						continue
+					}
+					if strings.Contains(visible, secret) {
+						t.Fatalf("secret %q of sample %q survived in %q: %q", secret, samples[k], in, got)
+					}
+				}
+			}
+			if !strings.Contains(before, "hunter2") && !strings.Contains(after, "hunter2") &&
+				strings.Contains(got, "hunter2") {
+				t.Fatalf("planted secret survived in %q: %q", in, got)
+			}
+			if again := rd.String(got); again != got {
+				t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", in, got, again)
 			}
 
 			// Redacted output with a secret glued to masks on both sides
 			// is redacted again: the masks do not shield the secret.
-			if !strings.Contains(once, secret) {
+			for _, secret := range secrets[i] {
+				if strings.Contains(once, secret) {
+					continue
+				}
 				for _, m := range []string{Mask, rd.mask("x")} {
-					in := once + "\n" + m + secret + m + "\n"
-					if got := rd.String(in); strings.Contains(got, secret) {
+					in := once + "\n" + m + samples[i] + m + "\n"
+					if got := unmasked(rd.String(in)); strings.Contains(got, secret) {
 						t.Fatalf("secret next to a mask survived in %q: %q", in, got)
 					}
 				}
-			}
-
-			if strings.Contains(before, "hunter2") || strings.Contains(after, "hunter2") {
-				continue
-			}
-			in := before + "\n" + plantedLines[int(pick)%len(plantedLines)] + "\n" + after
-			if got := rd.String(in); strings.Contains(got, "hunter2") {
-				t.Fatalf("planted secret survived in %q: %q", in, got)
 			}
 		}
 	})
@@ -163,6 +264,9 @@ func FuzzURL(f *testing.F) {
 	f.Add("https://x.io/?alice%40example.com=1")
 	f.Add("https://%5Bredacted%5D:hunter2@db/x")
 	f.Add("https://%5Bredacted:0123abcd%5D@db/x?[redacted]=" + testJWT)
+	// Review round 7.
+	f.Add("https://x.io/?token=alpha,hunter2&q=1")
+	f.Add("https://x.io/?q=password%3D%2Chunter2")
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
 

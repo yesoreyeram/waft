@@ -110,7 +110,7 @@ func TestString(t *testing.T) {
 		{"url at in fragment", "https://u:pw@h#x@y", "https://u:[redacted]@h#x@y"},
 		{"url mask in user", "a://[redacted:0123abcd]x@h", "a://[redacted:0123abcd]x@h"},
 		{"url two on a line", "a://u:p@h b://v:q@i", "a://u:[redacted]@h b://v:[redacted]@i"},
-		{"bearer assignment", "Bearer password=hunter2", "Bearer [redacted][redacted]"},
+		{"bearer assignment", "Bearer password=hunter2", "Bearer [redacted]"},
 		{"bearer assignment quoted", `Bearer password="hunter 2"`, `Bearer [redacted]"[redacted]"`},
 		{"assignment bearer value", "access_token: Bearer abcdefgh12345678", "access_token: [redacted]"},
 		{"assignment", "password=hunter2 user=bob", "password=[redacted] user=bob"},
@@ -176,8 +176,8 @@ func TestCustomRulesIdempotent(t *testing.T) {
 			}
 		}
 	}
-	// A fixed-width rule replaces adjacent chunks with adjacent masks. A
-	// match that spans two masks lies only in masks, so it is skipped.
+	// A fixed-width rule: the chunks shift when one is masked, but String
+	// runs the rules until the result is stable.
 	for _, opts := range [][]Option{nil, {WithHashKey([]byte("k"))}} {
 		r, err := New(Rules{Patterns: []PatternRule{{Name: "three", Regexp: regexp.MustCompile(`.{3}`)}}}, opts...)
 		if err != nil {
@@ -446,37 +446,6 @@ func TestConcurrentUse(t *testing.T) {
 		})
 	}
 	wg.Wait()
-}
-
-func TestProtected(t *testing.T) {
-	masks := [][2]int{{2, 5}, {10, 20}, {30, 31}}
-	for _, tt := range []struct {
-		start, end int
-		want       bool
-	}{
-		{0, 1, false},   // before every mask
-		{2, 5, true},    // a whole mask
-		{3, 4, true},    // inside a mask
-		{2, 7, false},   // from a mask's start beyond it
-		{4, 6, true},    // from inside a mask beyond it
-		{1, 4, true},    // ends inside a mask
-		{1, 5, false},   // ends at a mask's end
-		{6, 9, false},   // between masks
-		{8, 12, true},   // ends inside the second mask
-		{0, 31, false},  // across all masks
-		{31, 32, false}, // after every mask
-		{10, 20, true},  // the second mask
-		{19, 22, true},  // from the last byte of a mask
-		{20, 30, false}, // touches the masks on both sides
-		{30, 31, true},  // the last mask
-	} {
-		if got := protected(masks, tt.start, tt.end); got != tt.want {
-			t.Errorf("protected(%d, %d) = %v, want %v", tt.start, tt.end, got, tt.want)
-		}
-	}
-	if protected(nil, 0, 1) {
-		t.Error("protected with no masks = true")
-	}
 }
 
 func TestMaskSpansMergesAdjacent(t *testing.T) {

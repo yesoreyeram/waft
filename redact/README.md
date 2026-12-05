@@ -16,11 +16,19 @@ error messages before anything leaves the process. Standard library only.
 - Redacted text becomes `[redacted]`, or with `WithHashKey` a keyed
   HMAC-SHA256 digest such as `[redacted:1a2b3c4d]`, so equal values can be
   correlated without being exposed.
-- Redaction is idempotent: text inside an existing mask, or inside a run of
-  adjacent masks, is never redacted again, even by custom patterns that match
-  it, while text glued to a mask (`[redacted]hunter2`) still is. A URL whose
-  user name is already a mask (`postgres://[redacted]:hunter2@db`) still has
-  its password masked.
+- Every pattern finds its matches in the original text, so one rule's mask
+  never hides another rule's match (`password=4111 1111 1111 1111` is masked
+  whole). Overlapping and adjacent matches become one mask.
+- An unquoted `key=value` value ends only at whitespace: `password=a,b;c`
+  masks `a,b;c`. In `{"password":x,"id":1}` the rest of the object is masked
+  too; this fails closed. Quoted values run to the closing quote.
+- Redaction is idempotent, whatever the rules: text inside an existing mask,
+  or inside a run of adjacent masks, is never redacted again, while text glued
+  to a mask (`[redacted]hunter2`) still is. A URL whose user name is already a
+  mask (`postgres://[redacted]:hunter2@db`) still has its password masked.
+- The slog traversal is bounded (100 levels, 10,000 attributes and
+  `LogValue` calls per record or call); a self-referential `LogValuer` is
+  masked rather than recursing forever.
 - URLs fail closed: a query or fragment parameter that is not validly
   percent-encoded is masked, since it cannot be checked. Fragments are decoded
   as paths, so a `+` stays a `+`. Userinfo passwords are always masked when

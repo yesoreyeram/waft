@@ -21,9 +21,27 @@ All notable changes to this module are documented here. The format follows
   are passed through unchanged, even under a sensitive key.
 - `WithHashKey` for keyed HMAC-SHA256 masks and `WithClasses` to keep only
   some classes of rules.
-- Idempotent redaction (linear in the number of existing masks): text wholly
-  inside an existing mask, or a run of adjacent masks, is not redacted again,
-  also by custom patterns, and a match is never allowed to cut a mask in two.
+- Every pattern rule finds its matches in the original text, not in text that
+  an earlier rule has rewritten, so rule order does not matter: a card number
+  behind `password=` or `Bearer ` is masked whole. Overlapping and adjacent
+  matches are merged into one mask, hashed over the merged original text.
+  A rule with a capturing group is searched again from the start of each
+  value it replaces, so `password= token='a b'` masks both values. The rules
+  run again on the result until it is stable, so redaction is idempotent for
+  any rules, custom ones included. Text wholly inside an existing mask, or a
+  run of adjacent masks, is not redacted again, and a match that overlaps
+  part of a mask is widened to the whole mask, never cutting it in two.
+  Pathological input that would need too many passes, or a search costing
+  more than a fixed multiple of its length, is masked as a whole.
+- An unquoted `assignment` value ends only at whitespace or the end of the
+  text: punctuation such as `,` `;` `&` `}` `)` `]` is part of the value, even
+  at its start. A quoted value runs to its closing quote, honouring backslash
+  escapes.
+- `Attr` and `Handler` bound their traversal: one budget per top-level call
+  (`Attr`, `Handle`, `WithAttrs`) caps nested groups and `LogValue` calls at
+  100 levels and 10,000 visits in all, and values past it are masked. A
+  `LogValuer` that returns a group holding itself no longer recurses without
+  end.
 - `URL` fails closed: a query or fragment parameter whose key or value is not
   validly percent-encoded is masked (the whole parameter if the key is
   malformed). Fragment parameters are decoded as paths, keeping `+`. Userinfo

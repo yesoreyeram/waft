@@ -90,15 +90,16 @@ type KeyRule struct {
 // took part in the match is replaced, which keeps context such as "Bearer "
 // or "password=". Otherwise the whole match is replaced.
 //
-// Masks already in the input are protected, so redacting twice gives the
-// same result as redacting once. Adjacent masks count as one run. A match
-// that lies wholly inside a run, such as "redacted" in "[redacted]" or
-// "d][r" in "[redacted][redacted]", is not replaced, nor is one that starts
-// or ends partway into a run, such as "d]x" in "[redacted]x": replacing it
-// would cut a mask in two. A match that starts at a run's start and extends
-// beyond it, such as "[redacted]hunter2", is replaced. A rule that matches
-// arbitrary text in fixed-width chunks, such as `.{3}`, is idempotent only
-// on text that holds no mask to begin with: the chunks after a mask shift.
+// Every rule runs on the original input; see [Redactor.String] for how
+// matches are combined.
+//
+// Masks already in the input are protected, and redacting twice gives the
+// same result as redacting once, whatever the rules. Adjacent masks count
+// as one run. A match that lies wholly inside a run, such as "redacted" in
+// "[redacted]" or "d][r" in "[redacted][redacted]", is ignored. A match
+// that overlaps part of a run, such as "[redacted]hunter2" or "d]x" in
+// "[redacted]x", is widened to the whole run, so a mask is never cut in
+// two.
 type PatternRule struct {
 	// Name identifies the rule, for example "jwt".
 	Name string
@@ -123,7 +124,8 @@ type PatternRule struct {
 type Rules struct {
 	// Keys are the sensitive key names.
 	Keys []KeyRule
-	// Patterns are applied to text in order.
+	// Patterns find sensitive values in text. Each runs on the original
+	// text, so their order does not matter.
 	Patterns []PatternRule
 }
 
@@ -215,11 +217,198 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 }
 
 // String returns s with every pattern match replaced.
+//
+// Every rule finds its matches in s itself, not in text that another rule
+// has already changed, so the order of the rules does not matter and one
+// rule's replacement never hides a match of another. A rule with a
+// capturing group is also searched again from the start of each text it
+// replaces, so a value that holds another match of the same rule, as in
+// "password= token='a b'", is found too; for that search the start of the
+// replaced text counts as the start of the text for ^, \A and \b.
+// Overlapping and adjacent matches are merged, and each merged range of s
+// is replaced with one mask. With [WithHashKey], the hash is over the
+// original text of the merged range.
+//
+// Replacing text can change what the rules see: a mask in place of a line
+// break, for example, lets a quoted value run on. So the rules run again on
+// the result, and every new match is mapped back to s and merged, until
+// nothing changes. The result is therefore idempotent: redacting it again
+// changes nothing. If that takes more than a few passes, or the repeated
+// searches would cost more than a fixed multiple of the length of s, the
+// whole of s is replaced with one mask.
 func (r *Redactor) String(s string) string {
-	for i := range r.patterns {
-		s = r.replace(&r.patterns[i], s)
+	var covered [][2]int // merged ranges of s to mask, sorted and disjoint
+	t := s               // s with covered masked
+	var segs []segment   // the masks in t that replace ranges of s
+	for pass := 0; ; pass++ {
+		found, ok := r.matches(t)
+		if !ok {
+			return r.mask(s)
+		}
+		grew := false
+		for _, m := range found {
+			start, end := toOriginal(segs, m[0], m[1])
+			if !contains(covered, start, end) {
+				covered = append(covered, [2]int{start, end})
+				grew = true
+			}
+		}
+		if !grew {
+			return t
+		}
+		if pass == maxPasses-1 {
+			return r.mask(s)
+		}
+		covered = merge(covered)
+		t, segs = r.render(s, covered)
 	}
-	return s
+}
+
+// maxPasses bounds the passes of [Redactor.String]. One pass finds the
+// matches and one more confirms that the result is stable; more are needed
+// only when a mask changes what a rule sees.
+const maxPasses = 8
+
+// segment records that the text t[t0:t1] is the mask for s[s0:s1].
+type segment struct{ t0, t1, s0, s1 int }
+
+// render returns s with each range in covered, which must be sorted,
+// disjoint and not adjacent, replaced with its mask, and the segments that
+// map those masks back to s.
+func (r *Redactor) render(s string, covered [][2]int) (string, []segment) {
+	var b strings.Builder
+	segs := make([]segment, 0, len(covered))
+	last := 0
+	for _, c := range covered {
+		b.WriteString(s[last:c[0]])
+		t0 := b.Len()
+		b.WriteString(r.mask(s[c[0]:c[1]]))
+		segs = append(segs, segment{t0, b.Len(), c[0], c[1]})
+		last = c[1]
+	}
+	b.WriteString(s[last:])
+	return b.String(), segs
+}
+
+// toOriginal maps the range [start, end) of the rendered text back to s: a
+// position inside a mask maps to the whole range the mask replaced.
+func toOriginal(segs []segment, start, end int) (int, int) {
+	// The last segment starting at or before start, and before end.
+	if i := sort.Search(len(segs), func(i int) bool { return segs[i].t0 > start }) - 1; i >= 0 {
+		if g := segs[i]; start < g.t1 {
+			start = g.s0
+		} else {
+			start -= g.t1 - g.s1
+		}
+	}
+	if i := sort.Search(len(segs), func(i int) bool { return segs[i].t0 >= end }) - 1; i >= 0 {
+		if g := segs[i]; end <= g.t1 {
+			end = g.s1
+		} else {
+			end -= g.t1 - g.s1
+		}
+	}
+	return start, end
+}
+
+// contains reports whether [start, end) lies inside one of the merged
+// ranges in covered.
+func contains(covered [][2]int, start, end int) bool {
+	i := sort.Search(len(covered), func(i int) bool { return covered[i][0] > start }) - 1
+	return i >= 0 && end <= covered[i][1]
+}
+
+// merge sorts ranges and joins those that overlap or touch.
+func merge(ranges [][2]int) [][2]int {
+	slices.SortFunc(ranges, func(a, b [2]int) int { return a[0] - b[0] })
+	out := ranges[:0]
+	for _, c := range ranges {
+		if k := len(out) - 1; k >= 0 && c[0] <= out[k][1] {
+			out[k][1] = max(out[k][1], c[1])
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// matches returns the [start, end) ranges of t that the pattern rules
+// replace, in no particular order. A match that is empty, fails its rule's
+// Check or lies wholly inside a run of masks already in t (see maskSpans)
+// is left out; a match that overlaps part of a run is widened to the whole
+// run, so a mask is never cut in two. It reports false if searching again
+// inside replaced values would cost more than a fixed multiple of len(t).
+func (r *Redactor) matches(t string) ([][2]int, bool) {
+	var spans, masks [][2]int
+	masksFound := false
+	add := func(p *PatternRule, m []int) {
+		start, end := target(m)
+		if start == end {
+			return
+		}
+		if !masksFound {
+			masks, masksFound = maskSpans(t), true
+		}
+		i, j := maskAt(masks, start), maskAt(masks, end-1)
+		if i >= 0 && i == j {
+			return // wholly inside a run of masks
+		}
+		if p.Check != nil && !p.Check(t[start:end]) {
+			return
+		}
+		if i >= 0 {
+			start = masks[i][0]
+		}
+		if j >= 0 {
+			end = masks[j][1]
+		}
+		spans = append(spans, [2]int{start, end})
+	}
+	work, limit := 0, 8*len(t)+4096
+	for k := range r.patterns {
+		p := &r.patterns[k]
+		if p.Prefilter != nil && !p.Prefilter(t) {
+			continue
+		}
+		for _, m := range p.Regexp.FindAllStringSubmatchIndex(t, -1) {
+			add(p, m)
+			// Search again from the start of the replaced text, for
+			// matches of the same rule that begin inside it.
+			for outer := m[1]; ; {
+				pos, _ := target(m)
+				if pos <= m[0] || pos >= outer {
+					break
+				}
+				if work > limit {
+					return nil, false
+				}
+				m = p.Regexp.FindStringSubmatchIndex(t[pos:])
+				if m == nil {
+					work += len(t) - pos
+					break
+				}
+				for g := range m {
+					if m[g] >= 0 {
+						m[g] += pos
+					}
+				}
+				work += m[1] - pos
+				add(p, m)
+			}
+		}
+	}
+	return spans, true
+}
+
+// target returns the range a match replaces: the first capturing group
+// that took part in the match, or else the whole match.
+func target(m []int) (int, int) {
+	for g := 2; g < len(m); g += 2 {
+		if m[g] >= 0 {
+			return m[g], m[g+1]
+		}
+	}
+	return m[0], m[1]
 }
 
 // Error returns the redacted message of err, or "" if err is nil. If the
@@ -267,59 +456,6 @@ func (r *Redactor) SensitiveKey(key string) bool {
 		}
 	}
 	return false
-}
-
-// replace applies one pattern rule to s.
-func (r *Redactor) replace(p *PatternRule, s string) string {
-	if p.Prefilter != nil && !p.Prefilter(s) {
-		return s
-	}
-	matches := p.Regexp.FindAllStringSubmatchIndex(s, -1)
-	if matches == nil {
-		return s
-	}
-	masks := maskSpans(s)
-	var b strings.Builder
-	last := 0
-	for _, m := range matches {
-		start, end := m[0], m[1]
-		for g := 2; g < len(m); g += 2 {
-			if m[g] >= 0 {
-				start, end = m[g], m[g+1]
-				break
-			}
-		}
-		if start < 0 || start == end {
-			continue
-		}
-		text := s[start:end]
-		if protected(masks, start, end) || (p.Check != nil && !p.Check(text)) {
-			continue
-		}
-		b.WriteString(s[last:start])
-		b.WriteString(r.mask(text))
-		last = end
-	}
-	if last == 0 {
-		return s
-	}
-	b.WriteString(s[last:])
-	return b.String()
-}
-
-// protected reports whether the range [start, end) of a match must be left
-// as it is. masks are the sorted, disjoint mask runs of the text (see
-// maskSpans). A range is protected if it lies wholly inside a run, or if it
-// starts or ends inside one: replacing it would cut a mask in two, and the
-// rule matched the text only together with part of a mask. A range that
-// starts at a run's start and extends beyond the run, such as
-// "[redacted]hunter2", is not protected.
-func protected(masks [][2]int, start, end int) bool {
-	if i := maskAt(masks, start); i >= 0 && (start > masks[i][0] || end <= masks[i][1]) {
-		return true
-	}
-	i := maskAt(masks, end-1)
-	return i >= 0 && end < masks[i][1]
 }
 
 // maskAt returns the index of the run in masks that holds position pos, or

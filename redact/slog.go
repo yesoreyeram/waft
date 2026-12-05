@@ -28,22 +28,64 @@ import (
 // Numbers, booleans, times and durations are kept unless their key is
 // sensitive. The zero Attr and empty groups, which handlers omit, are
 // passed on unchanged, even under a sensitive key: they hold no data.
+//
+// The traversal is bounded, so a LogValuer that returns itself, or very
+// deep or wide groups, cannot make it run without end. Each call has one
+// budget, shared by every nested group and LogValue call: at most
+// 100 levels of groups and LogValuers on any path, and at most
+// 10,000 attributes and LogValue calls in all. An attribute reached
+// after the budget runs out keeps its key, and its value is replaced with
+// the mask.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
+	b := budget{left: maxVisits}
+	return r.attr(a, &b, 0)
+}
+
+// maxDepth is the deepest level of nested groups and LogValuer calls that
+// [Redactor.Attr] and [Handler] look into. A value below it is masked.
+const maxDepth = 100
+
+// maxVisits is the number of attributes and LogValue calls that one call
+// to [Redactor.Attr], or one [Handler.Handle] or [Handler.WithAttrs] call,
+// visits. Values reached after that are masked.
+const maxVisits = 10_000
+
+// budget bounds one traversal: one is made per top-level call (Attr,
+// Handle, WithAttrs) and passed to every recursive step.
+type budget struct {
+	left int // attributes and LogValue calls still allowed
+}
+
+// take uses up one visit, or reports false if none is left.
+func (b *budget) take() bool {
+	if b.left <= 0 {
+		return false
+	}
+	b.left--
+	return true
+}
+
+// attr redacts a at the given depth, using up budget b.
+func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	v := resolve(a.Value)
+	if depth > maxDepth || !b.take() {
+		return slog.String(a.Key, Mask)
+	}
+	v, depth := resolve(a.Value, b, depth)
 	if isEmptyGroup(v) {
 		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
 	}
 	if r.SensitiveKey(a.Key) {
 		return slog.String(a.Key, r.mask(text(v.String)))
 	}
-	return slog.Attr{Key: a.Key, Value: r.value(v)}
+	return slog.Attr{Key: a.Key, Value: r.value(v, b, depth)}
 }
 
-// value redacts a resolved value whose key is not sensitive.
-func (r *Redactor) value(v slog.Value) slog.Value {
+// value redacts a resolved value whose key is not sensitive, found at the
+// given depth, using up budget b.
+func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 	switch v.Kind() {
 	case slog.KindString:
 		s := v.String()
@@ -54,7 +96,7 @@ func (r *Redactor) value(v slog.Value) slog.Value {
 		group := v.Group()
 		out := make([]slog.Attr, len(group))
 		for i, a := range group {
-			out[i] = r.Attr(a)
+			out[i] = r.attr(a, b, depth+1)
 		}
 		return slog.GroupValue(out...)
 	case slog.KindAny:
@@ -79,6 +121,9 @@ func (r *Redactor) value(v slog.Value) slog.Value {
 // Handler is a [slog.Handler] that redacts the message and attributes of
 // every record before passing it to the next handler. Build it with
 // [NewHandler]. Records and attributes passed to it are not changed.
+// Attributes are redacted as by [Redactor.Attr], except that all the
+// attributes of one record, or of one WithAttrs call, share one traversal
+// budget.
 type Handler struct {
 	next slog.Handler
 	r    *Redactor
@@ -105,8 +150,9 @@ func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
 // passes it to the next handler.
 func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
 	out := slog.NewRecord(rec.Time, rec.Level, h.r.String(rec.Message), rec.PC)
+	b := budget{left: maxVisits}
 	rec.Attrs(func(a slog.Attr) bool {
-		out.AddAttrs(h.attr(a))
+		out.AddAttrs(h.attr(a, &b))
 		return true
 	})
 	return h.next.Handle(ctx, out)
@@ -115,8 +161,9 @@ func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
 // WithAttrs returns a Handler whose next handler has the redacted attrs.
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	out := make([]slog.Attr, len(attrs))
+	b := budget{left: maxVisits}
 	for i, a := range attrs {
-		out[i] = h.attr(a)
+		out[i] = h.attr(a, &b)
 	}
 	return &Handler{next: h.next.WithAttrs(out), r: h.r, maskAll: h.maskAll}
 }
@@ -134,34 +181,39 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 	}
 }
 
-func (h *Handler) attr(a slog.Attr) slog.Attr {
+// attr redacts a top-level attribute of a record or WithAttrs call, using
+// up budget b.
+func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
+	if !h.maskAll {
+		return h.r.attr(a, b, 0)
+	}
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	if h.maskAll {
-		v := resolve(a.Value)
-		if isEmptyGroup(v) {
-			return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
-		}
-		return slog.String(a.Key, h.r.mask(text(v.String)))
+	if !b.take() {
+		return slog.String(a.Key, Mask)
 	}
-	return h.r.Attr(a)
+	v, _ := resolve(a.Value, b, 0)
+	if isEmptyGroup(v) {
+		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+	}
+	return slog.String(a.Key, h.r.mask(text(v.String)))
 }
 
-// resolve is like [slog.Value.Resolve], but a LogValue method that panics,
-// or a chain of more than 100 LogValuers, gives [Mask] instead of an error
-// value that holds the panic and a stack trace.
-func resolve(v slog.Value) slog.Value {
-	for range 100 {
-		if v.Kind() != slog.KindLogValuer {
-			return v
+// resolve is like [slog.Value.Resolve], but it counts each LogValue call
+// as one level of depth and one visit of budget b, and gives [Mask] once
+// maxDepth or the budget is reached, or if a LogValue method panics,
+// instead of an error value that holds the panic and a stack trace. It
+// returns the depth after the calls.
+func resolve(v slog.Value, b *budget, depth int) (slog.Value, int) {
+	for v.Kind() == slog.KindLogValuer {
+		depth++
+		if depth > maxDepth || !b.take() {
+			return slog.StringValue(Mask), depth
 		}
 		v = guard(v.LogValuer().LogValue, slog.StringValue(Mask))
 	}
-	if v.Kind() == slog.KindLogValuer {
-		return slog.StringValue(Mask)
-	}
-	return v
+	return v, depth
 }
 
 // isEmptyGroup reports whether the resolved value v is a group with no

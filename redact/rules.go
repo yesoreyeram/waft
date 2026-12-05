@@ -13,7 +13,9 @@ import (
 // privatekey, credential, credentials, cookie, signature and sessionid are
 // [ClassSecret]; email is [ClassPII].
 //
-// Pattern rules, applied in this order:
+// Pattern rules. Each finds its matches in the original text, so a match
+// is found even where it overlaps another rule's match; overlapping and
+// adjacent matches are replaced with one mask (see [Redactor.String]):
 //
 //   - "private-key": PEM private key blocks ([ClassSecret]).
 //   - "url-credentials": the password in scheme://user:password@host
@@ -23,14 +25,16 @@ import (
 //     such as "[redacted]" or "[redacted:0123abcd]", does not hide the
 //     password after it.
 //   - "assignment": the value in password=..., "token": "...", api_key: ...
-//     and similar, on the same line as the key ([ClassSecret]). Quotes
-//     around a value are kept. A quoted value may contain backslash-escaped
-//     quotes; one that is not closed is replaced up to the end of the line.
-//     An unquoted value that starts with "Bearer " is replaced together
-//     with the token after it.
+//     and similar, on the same line as the key ([ClassSecret]). A quoted
+//     value runs to its closing quote, honouring backslash escapes; the
+//     quotes are kept, and a value that is not closed is replaced up to the
+//     end of the line. An unquoted value ends only at whitespace or the end
+//     of the text: punctuation such as ',', ';', '&', '}', ')' or ']' is
+//     part of it, even at its start. In {"password":x,"id":1} the rest of
+//     the object is therefore replaced too; this fails closed. An unquoted
+//     value that starts with "Bearer " is replaced together with the token
+//     after it.
 //   - "bearer": the token after "Bearer " on the same line ([ClassSecret]).
-//     It runs after "assignment", so in "Bearer password=..." the value is
-//     masked by "assignment" before "bearer" masks the rest.
 //   - "jwt": JSON Web Tokens ([ClassSecret]).
 //   - "api-key": well-known key shapes from AWS, GitHub, GitLab, Slack,
 //     Stripe, Google and "sk-" style keys ([ClassSecret]).
@@ -80,7 +84,7 @@ func DefaultRules() Rules {
 				Name:  "assignment",
 				Class: ClassSecret,
 				Regexp: regexp.MustCompile(`(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)` +
-					`["']?[ \t]*[=:][ \t]*(?:"((?:[^"\\\n]|\\.)*\\?)"?|'((?:[^'\\\n]|\\.)*\\?)'?|((?:bearer[ \t]+)?[^\s"',;&}]+))`),
+					`["']?[ \t]*[=:][ \t]*(?:"((?:[^"\\\n]|\\.)*\\?)"?|'((?:[^'\\\n]|\\.)*\\?)'?|((?:bearer[ \t]+)?\S+))`),
 				Prefilter: containsAnyFold("pass", "secret", "token", "key"),
 			},
 			{
