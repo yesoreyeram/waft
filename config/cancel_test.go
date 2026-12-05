@@ -115,3 +115,35 @@ func TestDecodeStopsBeforeTouchingDst(t *testing.T) {
 		t.Errorf("dst.Name = %q, want it unchanged", dst.Name)
 	}
 }
+
+type (
+	selfPtr *selfPtr
+	ptrA    *ptrB
+	ptrB    *ptrA
+	inlineP struct {
+		P selfPtr `yaml:",inline"`
+	}
+	fieldP struct {
+		P selfPtr `yaml:"p"`
+	}
+)
+
+// TestDecodeRejectsPointerCycles checks that pointer types that point to
+// themselves are rejected before decoding instead of looping forever.
+func TestDecodeRejectsPointerCycles(t *testing.T) {
+	for name, dst := range map[string]any{
+		"self":   new(selfPtr),
+		"mutual": new(ptrA),
+		"inline": &inlineP{},
+		"field":  &fieldP{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, in := range []string{"", "null\n", "p: null\n"} {
+				err := Decode([]byte(in), dst)
+				if err == nil || !strings.Contains(err.Error(), "to itself") {
+					t.Errorf("Decode(%q) = %v, want a pointer cycle error", in, err)
+				}
+			}
+		})
+	}
+}

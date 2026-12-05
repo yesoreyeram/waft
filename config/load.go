@@ -228,7 +228,9 @@ func hasHook(t reflect.Type) bool {
 // compare by identity (pointers), by decoded value (1 and 1.0) or by type
 // (a named string type never matches a mapping's own keys).
 //
-// It also rejects pointers to yaml.Node, which yaml.v3 decodes as a struct
+// It also rejects pointer types that point to themselves, such as
+// type P *P, whose pointers never end (see [deref]), and pointers to
+// yaml.Node, which yaml.v3 decodes as a struct
 // rather than as the raw subtree it stores in a yaml.Node.
 func checkType(t reflect.Type, done map[reflect.Type]bool) error {
 	if done[t] || t == nodeType || hasHook(t) {
@@ -240,6 +242,9 @@ func checkType(t reflect.Type, done map[reflect.Type]bool) error {
 		if t.Elem() == nodeType {
 			return fmt.Errorf("config: %s is not supported: use yaml.Node", t)
 		}
+		if _, ok := deref(t); !ok {
+			return fmt.Errorf("config: %s is not supported: it is a pointer to itself", t)
+		}
 		return checkType(t.Elem(), done)
 	case reflect.Slice, reflect.Array:
 		return checkType(t.Elem(), done)
@@ -250,7 +255,7 @@ func checkType(t reflect.Type, done map[reflect.Type]bool) error {
 		return checkType(t.Elem(), done)
 	case reflect.Struct:
 		if inlineCycle(t, map[reflect.Type]int{}) {
-			return fmt.Errorf("config: %s is not supported: it inlines itself", t)
+			return fmt.Errorf("config: %s is not supported: it inlines itself or a pointer to itself", t)
 		}
 		for i := range t.NumField() {
 			if _, _, ok := fieldKey(t.Field(i)); ok {
@@ -438,9 +443,7 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 		}
 		return
 	}
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+	t, _ = deref(t) // checkType rejected pointer cycles
 	// An alias decodes as its anchor does, so each node is checked once
 	// for each type, however many aliases repeat it. Merged mappings
 	// depend on the keys already seen. Preflight rejected cycles.
@@ -627,9 +630,9 @@ func inlineCycle(t reflect.Type, state map[reflect.Type]int) bool {
 		if !ok || !inline {
 			continue
 		}
-		ft := t.Field(i).Type
-		for ft.Kind() == reflect.Pointer {
-			ft = ft.Elem()
+		ft, ok := deref(t.Field(i).Type)
+		if !ok {
+			return true // a pointer to itself: following it never ends either
 		}
 		if ft.Kind() == reflect.Struct && !reflect.PointerTo(ft).Implements(unmarshalerType) && inlineCycle(ft, state) {
 			return true
@@ -639,14 +642,36 @@ func inlineCycle(t reflect.Type, state map[reflect.Type]int) bool {
 	return false
 }
 
+// deref returns the type t points to through any number of pointers, and
+// false if the pointers never end: Go allows pointer types that point to
+// themselves, directly (type P *P) or through others (type A *B; type
+// B *A), and t.Elem() of such a type is a pointer again forever.
+func deref(t reflect.Type) (reflect.Type, bool) {
+	if t.Kind() == reflect.Pointer && t.Elem().Kind() != reflect.Pointer {
+		return t.Elem(), true // the common case, without allocating
+	}
+	var seen map[reflect.Type]bool
+	for t.Kind() == reflect.Pointer {
+		if seen[t] {
+			return nil, false
+		}
+		if seen == nil {
+			seen = map[reflect.Type]bool{}
+		}
+		seen[t] = true
+		t = t.Elem()
+	}
+	return t, true
+}
+
 func fieldType(t reflect.Type, key string, withMap bool) reflect.Type {
 	var rest reflect.Type
 	for i := range t.NumField() {
 		f := t.Field(i)
 		name, inline, ok := fieldKey(f)
 		ft := f.Type
-		for inline && ft.Kind() == reflect.Pointer {
-			ft = ft.Elem()
+		if inline {
+			ft, _ = deref(ft) // checkType rejected pointer cycles
 		}
 		switch {
 		case !ok:
