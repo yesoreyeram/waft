@@ -2161,3 +2161,31 @@ func TestJSONCellsStoredCanonical(t *testing.T) {
 		t.Errorf("Size = %d, want %d", f.Size(), size)
 	}
 }
+
+// TestConcatDisjointFieldsWithEmptyFrames checks that each frame's columns
+// are cleared after use, empty frames included, so no value lands in a
+// field the frame does not have.
+func TestConcatDisjointFieldsWithEmptyFrames(t *testing.T) {
+	def := func(name string) []frame.FieldDef {
+		return []frame.FieldDef{{Name: name, Type: frame.Type{Kind: frame.Int64}}}
+	}
+	a := build(t, def("a"), [][]any{{int64(1)}})
+	b := build(t, def("b"), nil)
+	c := build(t, def("c"), [][]any{{int64(3)}})
+	out, err := frame.Concat(a, b, a.Slice(0, 0), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]any
+	for r := range out.Len() {
+		var row []any
+		for _, f := range out.Fields() {
+			row = append(row, f.Value(r))
+		}
+		got = append(got, row)
+	}
+	want := [][]any{{int64(1), nil, nil}, {nil, nil, int64(3)}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rows = %v, want %v", got, want)
+	}
+}

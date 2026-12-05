@@ -253,7 +253,7 @@ func (b *Builder) appendValue(f *Field, v any) {
 	case [][]byte:
 		f.values = append(s, slices.Clone(v.([]byte))) // the caller may reuse its buffer
 	case []json.RawMessage:
-		f.values = append(s, canonicalJSON(v.(pendingJSON).raw)) // a new slice: the caller may reuse its buffer
+		f.values = append(s, canonicalJSON(v.(pendingJSON).raw, v.(pendingJSON).size)) // a new slice: the caller may reuse its buffer
 	}
 }
 
@@ -440,7 +440,7 @@ type pendingJSON struct {
 	size int
 }
 
-// canonicalLen returns len(canonicalJSON(raw)) for valid JSON raw, without
+// canonicalLen returns the length of canonicalJSON(raw) for valid JSON raw, without
 // allocating: whitespace outside strings is dropped, and <, >, & (one byte)
 // and U+2028, U+2029 (three bytes) become six-byte \u escapes.
 func canonicalLen(raw []byte) int {
@@ -484,15 +484,46 @@ func canonicalLen(raw []byte) int {
 // form of a value (indented or not, escaped or not) has the same canonical
 // form, so [Frame.Size] and stats.bytes do not depend on how a frame was
 // written. It never changes the JSON value, and canonicalJSON of a
-// canonical value returns the same bytes. The result is a new slice.
-func canonicalJSON(raw []byte) json.RawMessage {
-	var compact bytes.Buffer
-	compact.Grow(len(raw))
-	if err := json.Compact(&compact, raw); err != nil {
-		panic("frame: canonicalJSON of invalid JSON") // callers check json.Valid first
+// canonical value returns the same bytes.
+//
+// size must be canonicalLen(raw). The result is a new slice of exactly that
+// length, written in one pass: no temporary buffer the size of raw is
+// allocated, however much whitespace raw holds.
+func canonicalJSON(raw []byte, size int) json.RawMessage {
+	const hex = "0123456789abcdef"
+	out := make([]byte, 0, size)
+	inString, escaped := false, false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case !inString:
+			switch c {
+			case ' ', '\t', '\n', '\r':
+				continue
+			case '"':
+				inString = true
+			}
+			out = append(out, c)
+		case escaped:
+			escaped = false
+			out = append(out, c)
+		case c == '\\':
+			escaped = true
+			out = append(out, c)
+		case c == '"':
+			inString = false
+			out = append(out, c)
+		case c == '<' || c == '>' || c == '&':
+			out = append(out, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xF])
+		case c == 0xE2 && i+2 < len(raw) && raw[i+1] == 0x80 && (raw[i+2] == 0xA8 || raw[i+2] == 0xA9):
+			out = append(out, '\\', 'u', '2', '0', '2', hex[raw[i+2]&0xF])
+			i += 2
+		default:
+			out = append(out, c)
+		}
 	}
-	var out bytes.Buffer
-	out.Grow(compact.Len())
-	json.HTMLEscape(&out, compact.Bytes())
-	return out.Bytes()
+	if len(out) != size {
+		panic("frame: canonicalJSON size mismatch") // callers pass canonicalLen(raw)
+	}
+	return out
 }

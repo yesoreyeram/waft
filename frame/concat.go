@@ -113,7 +113,9 @@ func appendFrames(b *Builder, frames []*Frame, defs []FieldDef, index map[string
 	row := make([]any, len(defs))
 	cols := make([]*Field, len(defs)) // per output field, the input field (nil when absent)
 	for _, fr := range frames {
-		clear(cols)
+		if fr.Len() == 0 {
+			continue // nothing to copy: do not touch the merged schema
+		}
 		for _, fd := range fr.fields {
 			cols[index[fd.name]] = fd
 		}
@@ -128,6 +130,11 @@ func appendFrames(b *Builder, frames []*Frame, defs []FieldDef, index map[string
 			if err := b.AppendRow(row...); err != nil {
 				return err
 			}
+		}
+		// Unset only what this frame set, so a frame costs its own fields,
+		// not the whole merged schema.
+		for _, fd := range fr.fields {
+			cols[index[fd.name]] = nil
 		}
 	}
 	return nil
