@@ -49,8 +49,9 @@ func Diff(got, want *frame.Frame) error {
 	if got.Len() != want.Len() {
 		return fmt.Errorf("rows: got %d, want %d", got.Len(), want.Len())
 	}
+	wantFields := want.Fields() // Fields copies the slice: call it once
 	for i, gf := range got.Fields() {
-		wf := want.Fields()[i]
+		wf := wantFields[i]
 		for r := range got.Len() {
 			if g, w := gf.Value(r), wf.Value(r); !valueEqual(g, w) {
 				return fmt.Errorf("field %q row %d: got %v, want %v", gf.Name(), r, g, w)

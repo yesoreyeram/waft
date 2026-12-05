@@ -2,6 +2,7 @@ package frametest_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -105,5 +106,36 @@ func TestDiffJSONAfterWireRoundTrip(t *testing.T) {
 		if frametest.Diff(a, b) == nil {
 			t.Errorf("Diff(%s, %s) = nil", pair[0], pair[1])
 		}
+	}
+}
+
+// TestDiffCopiesFieldsOnce checks that Diff does not copy the field slice
+// once per field, which made wide frames quadratic.
+func TestDiffCopiesFieldsOnce(t *testing.T) {
+	const n = 2000
+	defs := make([]frame.FieldDef, n)
+	row := make([]any, n)
+	for i := range defs {
+		defs[i] = frame.FieldDef{Name: fmt.Sprintf("f%d", i), Type: frame.Type{Kind: frame.Bool}}
+		row[i] = true
+	}
+	b, err := frame.NewBuilder(defs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AppendRow(row...); err != nil {
+		t.Fatal(err)
+	}
+	f, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diffErr error
+	allocs := testing.AllocsPerRun(5, func() { diffErr = frametest.Diff(f, f) })
+	if diffErr != nil {
+		t.Fatal(diffErr)
+	}
+	if allocs > 100 {
+		t.Errorf("Diff of %d fields made %v allocations, want a fixed few", n, allocs)
 	}
 }
