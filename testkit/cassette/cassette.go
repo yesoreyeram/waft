@@ -325,6 +325,11 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 		if proto == "" { // recorded before the protocol was kept
 			proto, major, minor = "HTTP/1.1", 1, 1
 		}
+		// The request may have been cancelled while it waited for the lock;
+		// a cancelled request must leave the interaction for a later one.
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
 		t.used[i] = true
 		return &http.Response{
 			Status:        fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode)),
@@ -449,7 +454,8 @@ func Parse(data []byte) (*Cassette, error) {
 
 // readBody reads all of r and closes it once, failing if it is longer than
 // limit. A nil r is an empty body. Cancelling ctx closes r, which unblocks a
-// read that is waiting for data, and the read then fails with ctx.Err().
+// read that is waiting for data; once ctx is cancelled the read fails with
+// ctx.Err(), even if the body reported a clean end.
 func readBody(ctx context.Context, r io.ReadCloser, limit int64) ([]byte, error) {
 	if r == nil || r == http.NoBody {
 		return nil, nil
@@ -460,10 +466,12 @@ func readBody(ctx context.Context, r io.ReadCloser, limit int64) ([]byte, error)
 	stop := context.AfterFunc(ctx, closeBody)
 	defer stop()
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	// Check the context whatever the read returned: a body closed by
+	// cancellation may report io.EOF, and its data is then truncated.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
 		return nil, err
 	}
 	if int64(len(data)) > limit {

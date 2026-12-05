@@ -779,3 +779,68 @@ func TestReplayProtoAndUncompressed(t *testing.T) {
 			resp.Proto, resp.ProtoMajor, resp.ProtoMinor, resp.Uncompressed)
 	}
 }
+
+func TestReplayCancelledWhileWaitingKeepsInteraction(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://x/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	play.mu.Lock() // another replay holds the lock
+	done := make(chan error, 1)
+	go func() {
+		_, err := play.RoundTrip(req)
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	play.mu.Unlock()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("request cancelled while waiting: err = %v, want context.Canceled", err)
+	}
+	if _, body, err := do(t, play, "GET", "http://x/a", "", nil); err != nil || body != "ok" {
+		t.Errorf("interaction not available after a cancelled request: %q, %v", body, err)
+	}
+}
+
+// eofOnCloseBody blocks reads until it is closed, then reports io.EOF, like
+// a body that treats a cancelled stream as a clean end.
+type eofOnCloseBody struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (b *eofOnCloseBody) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *eofOnCloseBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestReadBodyCancelledWithEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	body := &eofOnCloseBody{closed: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, err := readBody(ctx, body, 1<<20)
+		done <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled (a truncated body must not count as read)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("readBody blocked after the context was cancelled")
+	}
+}
