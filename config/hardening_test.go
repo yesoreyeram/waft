@@ -106,8 +106,8 @@ func TestDecodeCustomTypeErrorsNeverQuoteInput(t *testing.T) {
 
 func TestDecodeSensitive(t *testing.T) {
 	var cfg testConfig
-	if err := Decode([]byte("db:\n  user: 1234\n"), &cfg); err != nil || cfg.DB.User.Reveal() != "1234" {
-		t.Errorf("Decode(number) = %v, user %q", err, cfg.DB.User.Reveal())
+	if err := Decode([]byte("db:\n  user: \"1234\"\n"), &cfg); err != nil || cfg.DB.User.Reveal() != "1234" {
+		t.Errorf("Decode(quoted number) = %v, user %q", err, cfg.DB.User.Reveal())
 	}
 	// As for a string field, null keeps the current value.
 	if err := Decode([]byte("db:\n  user: ~\n"), &cfg); err != nil || cfg.DB.User.Reveal() != "1234" {
@@ -119,27 +119,24 @@ func TestDecodeSensitive(t *testing.T) {
 	}
 }
 
+// Sensitive is not comparable, so it cannot be a map key; SecretRef can.
 func TestSecretMapKeysEncodeSafely(t *testing.T) {
 	user := NewSensitive("private-host")
 	ref, err := ParseSecretRef("env://X")
 	if err != nil {
 		t.Fatal(err)
 	}
-	j, err := json.Marshal(map[Sensitive]int{user: 1})
-	if err != nil || string(j) != `{"[redacted]":1}` {
-		t.Errorf("json(map[Sensitive]) = %s, %v", j, err)
-	}
-	j, err = json.Marshal(map[SecretRef]int{ref: 1, {}: 2})
+	j, err := json.Marshal(map[SecretRef]int{ref: 1, {}: 2})
 	if err != nil || string(j) != `{"":2,"env://X":1}` {
 		t.Errorf("json(map[SecretRef]) = %s, %v", j, err)
 	}
 	var buf strings.Builder
-	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "users", map[Sensitive]int{user: 1}, "refs", map[SecretRef]int{ref: 1})
-	if got := buf.String(); strings.Contains(got, "private-host") || !strings.Contains(got, `"users":{"[redacted]":1}`) || !strings.Contains(got, `"refs":{"env://X":1}`) {
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "users", map[string]Sensitive{"a": user}, "refs", map[SecretRef]int{ref: 1})
+	if got := buf.String(); strings.Contains(got, "private-host") || !strings.Contains(got, `"users":{"a":"[redacted]"}`) || !strings.Contains(got, `"refs":{"env://X":1}`) {
 		t.Errorf("JSON log = %s", got)
 	}
-	out, err := Describe(map[Sensitive]SecretRef{user: ref})
-	if err != nil || out != "'[redacted]': env://X\n" {
+	out, err := Describe(map[SecretRef]Sensitive{ref: user})
+	if err != nil || out != "env://X: '[redacted]'\n" {
 		t.Errorf("Describe = %q, %v", out, err)
 	}
 }

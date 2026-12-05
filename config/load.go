@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"reflect"
 	"regexp"
@@ -251,6 +250,8 @@ func safeKey(s string) bool {
 
 var (
 	durationType        = reflect.TypeFor[time.Duration]()
+	stringType          = reflect.TypeFor[string]()
+	anyType             = reflect.TypeFor[any]()
 	unmarshalerType     = reflect.TypeFor[yaml.Unmarshaler]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
@@ -278,7 +279,7 @@ type visit struct {
 // check walks the node tree n alongside the destination type t, maps keys
 // to fields as yaml.v3 does, and skips types that decode themselves. seen
 // is nil, or the keys already set when n is merged into another mapping.
-func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
+func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 	n = resolve(n)
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -310,11 +311,8 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 			c.check(child, t, nil)
 		}
 	case yaml.ScalarNode:
-		if isInteger(t) && n.ShortTag() == "!!float" {
-			var f float64
-			if n.Decode(&f) == nil && !math.IsInf(f, 0) && !math.IsNaN(f) && f != math.Trunc(f) {
-				c.problems = append(c.problems, fmt.Sprintf("line %d: cannot unmarshal !!float with a fractional part into %s", n.Line, t))
-			}
+		if isInteger(t) && n.ShortTag() == "!!float" && hasFraction(n.Value) {
+			c.problems = append(c.problems, fmt.Sprintf("line %d: cannot unmarshal !!float with a fractional part into %s", n.Line, t))
 		}
 	case yaml.SequenceNode:
 		if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
@@ -331,19 +329,28 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 // of type t. As in yaml.v3, keys written in a mapping win over merged ones,
 // and earlier mappings of a merge sequence win over later ones, so values
 // that a key in seen shadows are skipped.
-func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
+//
+// Keys are compared as yaml.v3 compares them: the mapping's own keys
+// decoded as any, so "1" and 1 differ, and merged keys decoded into the
+// key type of the destination (string for a struct).
+func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[any]bool) {
+	keyType := stringType
+	if t.Kind() == reflect.Map {
+		keyType = t.Key()
+	}
 	var merge *yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		k, v := resolve(n.Content[i]), n.Content[i+1]
-		if k.ShortTag() == "!!merge" {
-			merge = v // yaml.v3 uses the last one
+		if isMerge(n.Content[i]) {
+			merge = n.Content[i+1] // yaml.v3 uses the last one
 			continue
 		}
+		k, v := resolve(n.Content[i]), n.Content[i+1]
 		if seen != nil {
-			if seen[k.Value] {
-				continue
+			id, ok := decodeKey(k, keyType)
+			if !ok || seen[id] {
+				continue // yaml.v3 skips both
 			}
-			seen[k.Value] = true
+			seen[id] = true
 		}
 		switch t.Kind() {
 		case reflect.Map:
@@ -359,9 +366,11 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 		return
 	}
 	if seen == nil {
-		seen = map[string]bool{}
+		seen = map[any]bool{}
 		for i := 0; i < len(n.Content); i += 2 {
-			seen[resolve(n.Content[i]).Value] = true
+			if id, ok := decodeKey(resolve(n.Content[i]), anyType); ok {
+				seen[id] = true
+			}
 		}
 	}
 	merge = resolve(merge)
@@ -372,6 +381,56 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 	for _, m := range items {
 		c.check(m, t, seen)
 	}
+}
+
+// isMerge reports whether key n is a merge key "<<", as yaml.v3 decides.
+func isMerge(n *yaml.Node) bool {
+	return n.Kind == yaml.ScalarNode && n.Value == "<<" && (n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
+}
+
+// decodeKey decodes scalar key k into a value of type t, the identity
+// yaml.v3 gives the key when it applies merges. It fails for keys that
+// yaml.v3 cannot use as merge keys either: other nodes, which decode to
+// unhashable maps and slices, and scalars that do not decode into t.
+func decodeKey(k *yaml.Node, t reflect.Type) (any, bool) {
+	if k.Kind != yaml.ScalarNode {
+		return nil, false
+	}
+	v := reflect.New(t)
+	if k.Decode(v.Interface()) != nil {
+		return nil, false
+	}
+	id := v.Elem().Interface()
+	if id != nil && !reflect.TypeOf(id).Comparable() {
+		return nil, false
+	}
+	return id, true
+}
+
+// decimalRE matches the decimal numbers that yaml.v3 reads as floats, once
+// underscores are removed: sign, whole digits, fraction digits, exponent.
+var decimalRE = regexp.MustCompile(`^[-+]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([-+]?[0-9]+))?$`)
+
+// hasFraction reports whether the decimal number text has a non-zero
+// fractional part. It reads the digits instead of converting to float64,
+// which would round 8080.0000000000000001 to 8080. Text that is not a
+// decimal number, such as .inf or 0x10, has no fractional part.
+func hasFraction(text string) bool {
+	m := decimalRE.FindStringSubmatch(strings.ReplaceAll(text, "_", ""))
+	if m == nil {
+		return false
+	}
+	whole, digits := m[1], m[1]+m[2]
+	last := strings.LastIndexFunc(digits, func(r rune) bool { return r != '0' })
+	if last < 0 {
+		return false // zero
+	}
+	// A missing exponent parses as 0. Out of range, ParseInt returns the
+	// largest 32-bit exponent of the same sign, which gives the same answer.
+	exp, _ := strconv.ParseInt(m[3], 10, 32)
+	// The decimal point sits after len(whole)+exp digits: the number has a
+	// fraction if a non-zero digit comes after it.
+	return int64(last) >= int64(len(whole))+exp
 }
 
 // resolve follows an alias to the node it refers to, which is never an

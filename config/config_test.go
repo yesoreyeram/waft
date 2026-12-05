@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -110,7 +111,7 @@ db:
 		HTTP: testHTTP{Addr: "localhost", Port: 8080, Timeout: 5 * time.Second, Origins: []string{"https://a", "https://b"}},
 		DB:   testDB{User: NewSensitive("admin"), Password: mustRef("vault://kv/db#password")},
 	}
-	if fmt.Sprint(cfg.HTTP) != fmt.Sprint(want.HTTP) || cfg.Name != want.Name || cfg.DB != want.DB {
+	if fmt.Sprint(cfg.HTTP) != fmt.Sprint(want.HTTP) || cfg.Name != want.Name || !reflect.DeepEqual(cfg.DB, want.DB) {
 		t.Errorf("cfg = %+v, want %+v", cfg, want)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -456,7 +457,7 @@ func TestSensitive(t *testing.T) {
 		t.Errorf("Reveal = %q", s.Reveal())
 	}
 	var u Sensitive
-	if err := u.UnmarshalText([]byte("admin")); err != nil || u != s {
+	if err := u.UnmarshalText([]byte("admin")); err != nil || u.Reveal() != s.Reveal() {
 		t.Errorf("UnmarshalText = %v", err)
 	}
 }

@@ -95,9 +95,10 @@ func (r *SecretRef) UnmarshalText(text []byte) error {
 }
 
 // UnmarshalYAML decodes a reference from a YAML string and rejects anything
-// that is not a valid reference, reporting the line but not the text.
+// that is not a valid reference, or not a string (such as a value tagged
+// !!int), reporting the line but not the text.
 func (r *SecretRef) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind != yaml.ScalarNode {
+	if !isString(node) {
 		return lineError(node, errSecretNotString)
 	}
 	ref, err := ParseSecretRef(node.Value)
@@ -128,24 +129,44 @@ func validSecretRef(s string) bool {
 
 // Sensitive is a string that must never be printed, such as a user name or
 // an internal host name. Formatting with any fmt verb, LogValue, and YAML,
-// JSON and text encoding, including as a map key, all give [Redacted]; call
+// JSON and text encoding all give [Redacted]; call
 // [Sensitive.Reveal] to use the value. Create one with [NewSensitive], YAML
 // or text decoding, or [Env].
+//
+// The value is held behind a pointer, so that fmt and slog, which print the
+// unexported fields of a struct without calling their methods, show only
+// an address when a Sensitive is such a field. With a pointer, == would
+// compare identities rather than values, so Sensitive is made not
+// comparable: == does not compile and it cannot be a map key. Compare
+// values with
+// Reveal, or whole configurations with [reflect.DeepEqual], which follows
+// the pointer. The zero value is empty.
 //
 // Secrets (passwords, tokens, keys) do not belong in configuration at all:
 // use a [SecretRef] for them.
 type Sensitive struct {
-	value string
+	value *string // nil when empty; never written through, so copies are safe
+	_     [0]func()
 }
 
 // NewSensitive returns a Sensitive holding s.
-func NewSensitive(s string) Sensitive { return Sensitive{s} }
+func NewSensitive(s string) Sensitive {
+	if s == "" {
+		return Sensitive{}
+	}
+	return Sensitive{value: &s}
+}
 
 // Reveal returns the value. Do not log it.
-func (s Sensitive) Reveal() string { return s.value }
+func (s Sensitive) Reveal() string {
+	if s.value == nil {
+		return ""
+	}
+	return *s.value
+}
 
 // IsZero reports whether the value is empty.
-func (s Sensitive) IsZero() bool { return s.value == "" }
+func (s Sensitive) IsZero() bool { return s.Reveal() == "" }
 
 // String returns [Redacted].
 func (s Sensitive) String() string { return Redacted }
@@ -160,26 +181,34 @@ func (s Sensitive) LogValue() slog.Value { return slog.StringValue(Redacted) }
 // %x, prints [Redacted]: %q quotes it, others print it as is.
 func (s Sensitive) Format(f fmt.State, verb rune) { formatSafe(f, verb, Redacted) }
 
-// MarshalText returns [Redacted]. JSON and YAML encoding, including of map
-// keys, use it, so [Describe] never shows the value.
+// MarshalText returns [Redacted]. JSON and YAML encoding use it, so
+// [Describe] never shows the value.
 func (s Sensitive) MarshalText() ([]byte, error) { return []byte(Redacted), nil }
 
 // UnmarshalText sets the value to text.
 func (s *Sensitive) UnmarshalText(text []byte) error {
-	*s = Sensitive{string(text)}
+	*s = NewSensitive(string(text))
 	return nil
 }
 
-// UnmarshalYAML decodes the value from a YAML scalar, which is read as a
-// string, as for a string field. Other nodes are rejected without
-// repeating them.
+// UnmarshalYAML decodes the value from a YAML string. Other nodes,
+// including numbers and booleans such as 1234 (write "1234") and values
+// with other tags such as !!int, are rejected without repeating them.
+// As for a string field, null keeps the current value.
 func (s *Sensitive) UnmarshalYAML(node *yaml.Node) error {
 	var v string
-	if node.Kind != yaml.ScalarNode || node.Decode(&v) != nil {
+	if !isString(node) || node.Decode(&v) != nil {
 		return lineError(node, errSensitiveNotString)
 	}
-	*s = Sensitive{v}
+	*s = NewSensitive(v)
 	return nil
+}
+
+// isString reports whether node is a YAML string: a scalar that resolves
+// to the !!str tag, whether quoted, plain or tagged !!str. yaml.v3 never
+// passes null to UnmarshalYAML.
+func isString(node *yaml.Node) bool {
+	return node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str"
 }
 
 // formatSafe writes text for any verb, quoted for %q. It ignores width and

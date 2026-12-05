@@ -60,32 +60,53 @@ func (e *Errors) Addf(path, format string, args ...any) {
 	e.Add(path, fmt.Sprintf(format, args...))
 }
 
-// Nest records the problems in err under prefix. If err holds field errors
-// (an [*Errors], a [FieldError] or a [*FieldError], possibly wrapped), each path becomes prefix.path, or
-// prefix[i] when the path starts with "[". Any other error is recorded with
-// path prefix. A nil err records nothing, so the result of a part's
-// Validate can be passed directly:
+// Nest records the problems in err under prefix. Field errors (an
+// [*Errors], a [FieldError] or a [*FieldError]) keep their paths, each
+// becoming prefix.path, or prefix[i] when the path starts with "[". Nest
+// looks for them through wrapped errors and every error of a join (such as
+// [errors.Join] or fmt.Errorf with several %w), so each problem is
+// recorded; the text of a wrapper around field errors is dropped. Any
+// other error is recorded with path prefix. A nil err records nothing, so
+// the result of a part's Validate can be passed directly:
 //
 //	errs.Nest("http", c.HTTP.Validate())
 func (e *Errors) Nest(prefix string, err error) {
-	if err == nil {
+	if !hasFieldErrors(err) {
+		if err != nil {
+			e.Add(prefix, err.Error())
+		}
 		return
 	}
+	switch x := err.(type) {
+	case *Errors:
+		if x != nil {
+			for _, fe := range x.list {
+				e.Add(joinPath(prefix, fe.Path), fe.Message)
+			}
+		}
+	case *FieldError:
+		if x != nil {
+			e.Add(joinPath(prefix, x.Path), x.Message)
+		}
+	case FieldError:
+		e.Add(joinPath(prefix, x.Path), x.Message)
+	case interface{ Unwrap() []error }:
+		for _, inner := range x.Unwrap() {
+			e.Nest(prefix, inner)
+		}
+	case interface{ Unwrap() error }:
+		e.Nest(prefix, x.Unwrap())
+	default: // an error whose As method finds field errors
+		e.Add(prefix, err.Error())
+	}
+}
+
+// hasFieldErrors reports whether err is or wraps a field error.
+func hasFieldErrors(err error) bool {
 	var many *Errors
 	var one FieldError
 	var onePtr *FieldError
-	switch {
-	case errors.As(err, &many) && many != nil:
-		for _, fe := range many.list {
-			e.Add(joinPath(prefix, fe.Path), fe.Message)
-		}
-	case errors.As(err, &onePtr) && onePtr != nil:
-		e.Add(joinPath(prefix, onePtr.Path), onePtr.Message)
-	case errors.As(err, &one):
-		e.Add(joinPath(prefix, one.Path), one.Message)
-	default:
-		e.Add(prefix, err.Error())
-	}
+	return errors.As(err, &many) || errors.As(err, &one) || errors.As(err, &onePtr)
 }
 
 // Len returns the number of problems recorded.
