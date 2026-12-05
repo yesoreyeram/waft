@@ -16,9 +16,11 @@ import (
 //   - errors are replaced with their redacted message, a string, so the next
 //     handler never sees another form of the error (MarshalText, MarshalJSON
 //     or Format output);
-//   - other values of kind [slog.KindAny] are formatted with %+v and replaced
-//     with the mask as a whole if that text contains a pattern match.
-//     Implement [slog.LogValuer] to control how a type is logged.
+//   - other values of kind [slog.KindAny] are formatted with %+v and passed
+//     on as that string, replaced with the mask as a whole if it contains a
+//     pattern match; the value itself never reaches the next handler, so its
+//     MarshalJSON or MarshalText output cannot leak. Implement
+//     [slog.LogValuer] to control how a type is logged.
 //
 // Numbers, booleans, times and durations are kept unless their key is
 // sensitive.
@@ -52,10 +54,14 @@ func (r *Redactor) value(v slog.Value) slog.Value {
 			// MarshalText or MarshalJSON output.
 			return slog.StringValue(r.String(err.Error()))
 		}
+		// Pass on only the checked text, never the value itself: the next
+		// handler might log another form of it, such as its MarshalJSON or
+		// MarshalText output.
 		s := fmt.Sprintf("%+v", v.Any())
 		if r.String(s) != s {
 			return slog.StringValue(r.mask(s))
 		}
+		return slog.StringValue(s)
 	}
 	return v
 }

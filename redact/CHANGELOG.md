@@ -15,7 +15,9 @@ All notable changes to this module are documented here. The format follows
   numbers with a Luhn check).
 - `String`, `Error`, `SensitiveKey`, `Attr`, `Header` and `URL`.
 - `NewHandler`, a `slog.Handler` wrapper that redacts messages, attributes,
-  nested groups and `slog.LogValuer` values.
+  nested groups and `slog.LogValuer` values. Errors and other `slog.KindAny`
+  values reach the next handler only as their checked text, never as the
+  original value.
 - `WithHashKey` for keyed HMAC-SHA256 masks and `WithClasses` to keep only
   some classes of rules.
 - Idempotent redaction: text wholly inside an existing mask is not redacted

@@ -49,7 +49,7 @@ func TestAttr(t *testing.T) {
 		{"error with secret", slog.Any("err", errors.New("bad password=x")), "bad password=[redacted]"},
 		{"error plain", slog.Any("err", errors.New("boom")), "boom"},
 		{"any with secret", slog.Any("u", user{Name: "a", Email: "a@b.io"}), "[redacted]"},
-		{"any plain", slog.Any("u", user{Name: "a"}), "{a }"},
+		{"any plain", slog.Any("u", user{Name: "a"}), "{Name:a Email:}"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -192,6 +192,38 @@ func TestHandlerErrorRepresentation(t *testing.T) {
 	}
 	if v := r.Attr(slog.Any("err", leakyError{})).Value; v.Kind() != slog.KindString || v.String() != "boom" {
 		t.Errorf("Attr(error) = %v (%v), want string %q", v, v.Kind(), "boom")
+	}
+}
+
+// leakyValue prints cleanly but marshals to a secret, like a type whose
+// String method hides a field that its JSON or text encoding exposes.
+type leakyValue struct{}
+
+func (leakyValue) String() string               { return "ok" }
+func (leakyValue) MarshalJSON() ([]byte, error) { return []byte(`"password=hunter2"`), nil }
+func (leakyValue) MarshalText() ([]byte, error) { return []byte("password=hunter2"), nil }
+
+func TestHandlerAnyRepresentation(t *testing.T) {
+	r := newDefault(t)
+	for name, newHandler := range map[string]func(*bytes.Buffer) slog.Handler{
+		"text": func(b *bytes.Buffer) slog.Handler { return slog.NewTextHandler(b, nil) },
+		"json": func(b *bytes.Buffer) slog.Handler { return slog.NewJSONHandler(b, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log := slog.New(NewHandler(newHandler(&buf), r))
+			log.Info("x", "v", leakyValue{}, slog.Group("g", "v", leakyValue{}))
+			out := buf.String()
+			if strings.Contains(out, "hunter2") {
+				t.Errorf("secret leaked: %s", out)
+			}
+			if !strings.Contains(out, "ok") {
+				t.Errorf("unexpected output: %s", out)
+			}
+		})
+	}
+	if v := r.Attr(slog.Any("v", leakyValue{})).Value; v.Kind() != slog.KindString || v.String() != "ok" {
+		t.Errorf("Attr(any) = %v (%v), want string %q", v, v.Kind(), "ok")
 	}
 }
 

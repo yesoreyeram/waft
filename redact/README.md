@@ -19,9 +19,10 @@ error messages before anything leaves the process. Standard library only.
 - Redaction is idempotent: text inside an existing mask is never redacted
   again, even by custom patterns that match it, while text glued to a mask
   (`[redacted]hunter2`) still is.
-- The slog handler logs errors as their redacted `Error()` text, so the next
-  handler never sees another form of the error such as its `MarshalText`
-  output.
+- The slog handler logs errors as their redacted `Error()` text, and other
+  values of kind `slog.KindAny` as their checked `%+v` text, so the next
+  handler never sees another form of the value such as its `MarshalText` or
+  `MarshalJSON` output.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.
 
@@ -70,7 +71,8 @@ machine.
 - **Detecting every secret.** Patterns are a safety net; keep secrets out of
   logs in the first place.
 - **Redacting arbitrary structs.** Values of kind `slog.KindAny` are checked
-  through their `%+v` text and masked as a whole if it contains a match.
+  through their `%+v` text, passed on as that string, and masked as a whole
+  if it contains a match.
   Implement `slog.LogValuer` to control what a type logs.
 - **URL paths.** Tokens embedded in paths are not removed.
 - **Reversible masking or tokenisation.** Hashes are one-way and truncated to
