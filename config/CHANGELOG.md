@@ -24,3 +24,5 @@ All notable changes to this module are documented here. The format follows [Keep
 - Every node is checked once per destination type, however many aliases repeat it, and values for `any` are checked node by node. yaml.v3's own alias limit is reported as `document contains excessive aliasing`.
 - A differential fuzz test, `FuzzDecodeMatchesYAMLv3`, checks that `Decode` accepts what yaml.v3 with `KnownFields(true)` accepts, apart from the documented rules, and decodes the same values.
 - `Load` never reports success once its context is done: decoding checks the context before and after decoding into the destination, and returns `ctx.Err()` (the destination is unchanged if decoding into it had not begun).
+- A destination type that reaches itself through `,inline` fields (directly or through pointers) is an error before decoding instead of exhausting the stack; diamond-shaped inlining is still accepted.
+- `Load` returns the context's error whenever the context is done by the time decoding returns, also when an unmarshaler fails or panics after the cancellation, or the file is empty or holds only comments.

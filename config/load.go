@@ -81,9 +81,20 @@ func Decode(data []byte, dst any) error {
 	return decode(context.Background(), data, dst)
 }
 
-// decode is [Decode], checking ctx between its stages: it returns
-// ctx.Err() once ctx is done, before dst is touched when it can.
+// decode is [Decode], checking ctx between its stages. Whenever ctx is
+// done by the time it returns, it returns ctx.Err(), whatever the stages
+// found; it stops before dst is touched when it can.
 func decode(ctx context.Context, data []byte, dst any) error {
+	err := decodeStages(ctx, data, dst)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Whatever the stages returned, success, a problem or an error from
+		// an unmarshaler that saw the cancellation: a done context wins.
+		return ctxErr
+	}
+	return err
+}
+
+func decodeStages(ctx context.Context, data []byte, dst any) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return errors.New("config: Decode needs a non-nil pointer")
@@ -119,10 +130,7 @@ func decode(ctx context.Context, data []byte, dst any) error {
 	if err := ctx.Err(); err != nil { // the last point where dst is unchanged
 		return err
 	}
-	if err := decodeOnce(data, dst); err != nil {
-		return err
-	}
-	return ctx.Err() // done while decoding: never report success
+	return decodeOnce(data, dst)
 }
 
 // errRejected is the problem reported when decoding fails after the check
@@ -241,6 +249,9 @@ func checkType(t reflect.Type, done map[reflect.Type]bool) error {
 		}
 		return checkType(t.Elem(), done)
 	case reflect.Struct:
+		if inlineCycle(t, map[reflect.Type]int{}) {
+			return fmt.Errorf("config: %s is not supported: it inlines itself", t)
+		}
 		for i := range t.NumField() {
 			if _, _, ok := fieldKey(t.Field(i)); ok {
 				if err := checkType(t.Field(i).Type, done); err != nil {
@@ -598,6 +609,36 @@ func fieldKey(f reflect.StructField) (key string, inline, ok bool) {
 // structs inlined in it, except those that decode themselves, and failing
 // those, with withMap, the values of t's own inline map. Inline maps of
 // inlined structs take nothing.
+// inlineCycle reports whether struct t reaches itself through fields
+// tagged ,inline (directly or through pointers), the embeddings that
+// [fieldType] and yaml.v3 follow without a bound. state marks each struct
+// as on the current path (1) or finished without a cycle (2), so each is
+// walked once.
+func inlineCycle(t reflect.Type, state map[reflect.Type]int) bool {
+	switch state[t] {
+	case 1:
+		return true
+	case 2:
+		return false
+	}
+	state[t] = 1
+	for i := range t.NumField() {
+		_, inline, ok := fieldKey(t.Field(i))
+		if !ok || !inline {
+			continue
+		}
+		ft := t.Field(i).Type
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct && !reflect.PointerTo(ft).Implements(unmarshalerType) && inlineCycle(ft, state) {
+			return true
+		}
+	}
+	state[t] = 2
+	return false
+}
+
 func fieldType(t reflect.Type, key string, withMap bool) reflect.Type {
 	var rest reflect.Type
 	for i := range t.NumField() {
