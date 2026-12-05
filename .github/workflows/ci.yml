@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  STATICCHECK_VERSION: v0.8.2   # staticcheck 2026.2.2
+  GOVULNCHECK_VERSION: v1.10.0
+
+jobs:
+  lint:
+    name: fmt, vet, staticcheck, tidy, layers
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: "**/go.sum"
+      - run: go install honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}
+      - run: scripts/check.sh fmt
+      - run: scripts/check.sh vet
+      - run: scripts/check.sh staticcheck
+      - run: scripts/check.sh tidy
+      - run: scripts/check.sh layers
+
+  test:
+    name: test (race)
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: "**/go.sum"
+      - run: scripts/check.sh test
+
+  vuln:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: "**/go.sum"
+      - run: go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+      - run: scripts/check.sh vuln

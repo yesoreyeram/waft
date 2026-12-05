@@ -1,0 +1,51 @@
+{
+  "modules": {
+    "frame": 0,
+    "faults": 0,
+    "obs": 0,
+    "redact": 0,
+    "config": 0,
+    "testkit": 0,
+
+    "secrets": 1,
+    "secrets/vault": 1,
+    "netguard": 1,
+    "resilience": 1,
+    "audit": 1,
+
+    "httpx": 2,
+    "auth": 2,
+    "paginate": 2,
+    "extract": 2,
+    "extract/jq": 2,
+    "extract/jsonata": 2,
+    "extract/xml": 2,
+    "transform": 2,
+    "join": 2,
+    "sqlsource": 2,
+    "frame/arrow": 2,
+
+    "manifest": 3,
+    "discover": 3,
+    "connector": 3,
+    "registry": 3,
+
+    "workflow": 4,
+    "engine": 4,
+    "nodes": 4,
+    "policy": 4,
+    "actions": 4,
+    "semantic": 4,
+
+    "store": 5,
+    "store/sqlite": 5,
+    "store/postgres": 5,
+    "api": 5,
+    "mcp": 5,
+    "sdk-go": 5,
+    "cli": 5,
+    "server": 5,
+    "clients/grafana": 5
+  },
+  "tools": ["tools/layercheck"]
+}
