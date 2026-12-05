@@ -22,7 +22,13 @@ jobs:
     name: fmt, vet, staticcheck, tidy, layers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
@@ -38,7 +44,13 @@ jobs:
     name: test (race)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
@@ -49,7 +61,13 @@ jobs:
     name: govulncheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
