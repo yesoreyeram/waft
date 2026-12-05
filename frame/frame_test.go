@@ -1240,3 +1240,42 @@ func TestUnmarshalRejectsInvalidUTF8(t *testing.T) {
 		t.Errorf("error = %v, want ErrInvalid", err)
 	}
 }
+
+func TestBuildKeepsTruncation(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	for name, reset := range map[string]func(b *frame.Builder){
+		"status overwritten": func(b *frame.Builder) { b.Meta.Status = frame.StatusComplete },
+		"meta replaced":      func(b *frame.Builder) { b.Meta = frame.Meta{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, err := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxRows: 1}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AppendRow(int64(1)); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AppendRow(int64(2)); !errors.Is(err, frame.ErrTruncated) {
+				t.Fatalf("second row: err = %v, want ErrTruncated", err)
+			}
+			reset(b)
+			f, err := b.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := f.Meta()
+			if m.Status != frame.StatusTruncated {
+				t.Errorf("status = %v, want truncated after dropped rows", m.Status)
+			}
+			n := 0
+			for _, r := range m.Reasons {
+				if r.Code == frame.ReasonRowCap {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Errorf("row_cap reasons = %d, want 1: %+v", n, m.Reasons)
+			}
+		})
+	}
+}

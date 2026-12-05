@@ -55,12 +55,13 @@ type Builder struct {
 	capacity int
 	lenient  bool
 
-	fields    []*Field
-	rows      int
-	bytes     int64
-	truncated bool
-	widened   map[string]int // field name -> nulls received while declared non-nullable
-	built     bool
+	fields     []*Field
+	rows       int
+	bytes      int64
+	truncated  bool
+	truncation Reason         // why the builder truncated, kept apart from the public Meta
+	widened    map[string]int // field name -> nulls received while declared non-nullable
+	built      bool
 }
 
 // NewBuilder returns a builder for frames with the given fields.
@@ -205,8 +206,9 @@ func (b *Builder) AppendRow(vals ...any) error {
 
 func (b *Builder) truncate(code, msg string) error {
 	b.truncated = true
+	b.truncation = Reason{Code: code, Message: msg}
 	b.Meta.Status = Worse(b.Meta.Status, StatusTruncated)
-	b.Meta.Reasons = append(b.Meta.Reasons, Reason{Code: code, Message: msg})
+	b.Meta.Reasons = append(b.Meta.Reasons, b.truncation)
 	return ErrTruncated
 }
 
@@ -379,6 +381,16 @@ func (b *Builder) Build() (*Frame, error) {
 	b.built = true
 
 	meta := b.Meta.clone()
+	// Rows were dropped: the frame is truncated whatever the caller set
+	// in the public Meta afterwards.
+	if b.truncated {
+		meta.Status = Worse(meta.Status, StatusTruncated)
+		if !slices.ContainsFunc(meta.Reasons, func(r Reason) bool {
+			return r.Code == b.truncation.Code && r.Message == b.truncation.Message
+		}) {
+			meta.Reasons = append(meta.Reasons, b.truncation)
+		}
+	}
 	for _, f := range b.fields {
 		if n := b.widened[f.name]; n > 0 {
 			meta.Reasons = append(meta.Reasons, Reason{
