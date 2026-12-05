@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"os"
@@ -246,4 +247,47 @@ func TestFormatSpecialTypes(t *testing.T) {
 			t.Errorf("formatAny(%T) = %q, %v; want %q", in, got, cut, want)
 		}
 	}
+}
+
+// TestErrorBoundsSharedJoin checks that Error writes an errors.Join tree
+// under the traversal budget instead of expanding every shared branch.
+func TestErrorBoundsSharedJoin(t *testing.T) {
+	r := newDefault(t)
+	runBounded(t, func() {
+		got := r.Error(sharedJoin(60))
+		if !strings.Contains(got, Mask) || len(got) > 2*maxFormatLen {
+			t.Errorf("Error(sharedJoin(60)) is %d bytes, masked=%v", len(got), strings.Contains(got, Mask))
+		}
+	})
+	if got := r.Error(errors.Join(errors.New("a"), errors.New("b"))); got != "a\nb" {
+		t.Errorf("Error(Join(a, b)) = %q, want %q", got, "a\nb")
+	}
+}
+
+// TestNaNKeysHashDeterministically checks that a map whose keys compare
+// equal (NaNs) is masked rather than written in random iteration order,
+// so a hashed sensitive value is the same on every call.
+func TestNaNKeysHashDeterministically(t *testing.T) {
+	r := newDefault(t, WithHashKey([]byte("k")))
+	nan := math.NaN()
+	m := map[float64]string{nan: "a", math.Copysign(nan, -1): "b", 1: "c", 2: "d", 3: "e", 4: "f"}
+	m[nan] = "g" // NaN keys never overwrite: each is a new entry
+	first := r.Attr(slog.Any("password", m)).Value.String()
+	for range 200 {
+		if got := r.Attr(slog.Any("password", m)).Value.String(); got != first {
+			t.Fatalf("hash changed between calls: %q then %q", first, got)
+		}
+	}
+	if got := formatTest(m); !strings.Contains(got, Mask) {
+		t.Errorf("format(NaN-keyed map) = %q, want it masked", got)
+	}
+	if got := formatTest(map[float64]int{2: 1, 1: 2}); got != "map[1:2 2:1]" {
+		t.Errorf("format(map) = %q", got)
+	}
+}
+
+func formatTest(x any) string {
+	b := budget{left: maxVisits}
+	s, _ := formatAny(x, &b, 0)
+	return s
 }

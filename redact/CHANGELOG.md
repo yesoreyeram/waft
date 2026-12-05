@@ -85,3 +85,4 @@ All notable changes to this module are documented here. The format follows
   methods) are guarded in `Error`, `Attr` and `Handler`: a method
   that panics, as one may for a typed nil pointer, yields the mask, with no
   panic message or stack trace.
+- `Redactor.Error` writes the error with the bounded formatter, like logged errors, so an `errors.Join` tree with shared branches costs one visit per error instead of expanding every branch. A map whose distinct keys compare equal (NaN keys) is masked instead of being written in random iteration order, so hashes of sensitive values are deterministic.

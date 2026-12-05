@@ -411,14 +411,19 @@ func target(m []int) (int, int) {
 	return m[0], m[1]
 }
 
-// Error returns the redacted message of err, or "" if err is nil. If the
-// Error method panics, as it may for a typed nil pointer, Error returns
-// [Mask].
+// Error returns the redacted message of err, or "" if err is nil. The
+// message is written by the same bounded formatter as logged values: an
+// error made by errors.Join, whose Error method calls Error on every error
+// it holds, costs one visit per error, and parts past the traversal budget
+// are masked. If an Error method panics, as it may for a typed nil
+// pointer, its part is [Mask].
 func (r *Redactor) Error(err error) string {
 	if err == nil {
 		return ""
 	}
-	return r.String(text(err.Error))
+	b := budget{left: maxVisits}
+	s, _ := formatAny(err, &b, 0)
+	return r.String(s)
 }
 
 // guard returns f(), or fallback if f panics. Every call into code outside

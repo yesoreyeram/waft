@@ -435,6 +435,15 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 		entries = append(entries, entry{k, it.Value()})
 	}
 	slices.SortStableFunc(entries, func(a, b entry) int { return compareKeys(a.k, b.k, 0) })
+	// Distinct keys that compare equal (NaNs, or keys holding them) keep
+	// the map's random iteration order, so the text, and a hash of it,
+	// would change from call to call. Fail closed instead.
+	for i := 1; i < len(entries); i++ {
+		if compareKeys(entries[i-1].k, entries[i].k, 0) == 0 {
+			f.mask()
+			return
+		}
+	}
 	f.write("map[")
 	for i, e := range entries {
 		if i > 0 {
