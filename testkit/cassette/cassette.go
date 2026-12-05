@@ -406,7 +406,10 @@ type Request struct {
 	Body string `json:"body,omitempty"`
 	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
 	BodyEncoding string `json:"body_encoding,omitempty"`
-	// BodySHA256 is the hex SHA-256 of the body, used to match requests.
+	// BodySHA256 is the lowercase hex SHA-256 of the request body, used to
+	// match requests. Recording stores only this digest, not the body. In a
+	// hand-written cassette it may be left empty, and is then computed from
+	// Body; [Parse] rejects a digest that disagrees with a non-empty Body.
 	BodySHA256 string `json:"body_sha256"`
 }
 
@@ -446,7 +449,9 @@ type Response struct {
 }
 
 // Parse decodes and checks a cassette file. Unknown fields, an unsupported
-// version, invalid status codes and undecodable bodies are errors.
+// version, invalid status codes, undecodable bodies and request digests
+// that disagree with their body are errors. An empty request digest is
+// filled in from the request body (see [Request.BodySHA256]).
 func Parse(data []byte) (*Cassette, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -474,16 +479,39 @@ func Parse(data []byte) (*Cassette, error) {
 		if n := in.Response.ContentLength; n != nil && *n < -1 {
 			return nil, fmt.Errorf("interaction %d: invalid content length %d", i, *n)
 		}
-		for _, b := range []struct{ body, enc string }{
-			{in.Request.Body, in.Request.BodyEncoding},
-			{in.Response.Body, in.Response.BodyEncoding},
-		} {
-			if _, err := decodeBody(b.body, b.enc); err != nil {
-				return nil, fmt.Errorf("interaction %d: %w", i, err)
-			}
+		if _, err := decodeBody(in.Response.Body, in.Response.BodyEncoding); err != nil {
+			return nil, fmt.Errorf("interaction %d: %w", i, err)
 		}
+		reqBody, err := decodeBody(in.Request.Body, in.Request.BodyEncoding)
+		if err != nil {
+			return nil, fmt.Errorf("interaction %d: %w", i, err)
+		}
+		sum, err := requestDigest(in.Request.BodySHA256, reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("interaction %d: %w", i, err)
+		}
+		c.Interactions[i].Request.BodySHA256 = sum
 	}
 	return &c, nil
+}
+
+// requestDigest returns the digest replay matches a request body against.
+// The digest is derived data, so it may never disagree with a body the
+// cassette holds: an absent digest is computed from the body, and a given
+// one must be 64 lowercase hex digits and, when the body is not empty,
+// its SHA-256. With an empty body the digest stands alone: recording keeps
+// only the digest of a request body, never the body.
+func requestDigest(sum string, body []byte) (string, error) {
+	if sum == "" {
+		return hash(body), nil
+	}
+	if _, err := hex.DecodeString(sum); err != nil || len(sum) != 2*sha256.Size || strings.ToLower(sum) != sum {
+		return "", errors.New("request body_sha256 is not 64 lowercase hex digits")
+	}
+	if len(body) > 0 && sum != hash(body) {
+		return "", errors.New("request body_sha256 does not match the request body")
+	}
+	return sum, nil
 }
 
 // checkResponseMeta rejects response metadata that replay could not serve

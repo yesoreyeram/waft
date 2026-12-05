@@ -84,6 +84,11 @@ func assert(name string, got []byte, update bool) error {
 	// symlink can make it reach a file outside testdata.
 	rel := filepath.FromSlash(name) + ".golden"
 	if update {
+		// A file over the limit could never be compared: refuse it rather
+		// than replace a usable golden file with it.
+		if int64(len(got)) > MaxFileBytes {
+			return fmt.Errorf("output for %s is larger than %d bytes; not updating", path, int64(MaxFileBytes))
+		}
 		if err := os.MkdirAll(Dir, 0o755); err != nil {
 			return err
 		}

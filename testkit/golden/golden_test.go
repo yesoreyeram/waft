@@ -165,3 +165,15 @@ func TestAssertBoundsGoldenFileSize(t *testing.T) {
 		t.Errorf("assert = %v, want a size error", err)
 	}
 }
+
+func TestAssertUpdateRejectsOversizedOutput(t *testing.T) {
+	inTempDir(t)
+	r := &recorder{TB: t}
+	Assert(r, "out", []byte("valid"), Update(true))
+	if err := assert("out", make([]byte, MaxFileBytes+1), true); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("assert = %v, want a size error", err)
+	}
+	if data, err := os.ReadFile(Path("out")); err != nil || string(data) != "valid" {
+		t.Errorf("golden file = %q, %v; want it unchanged", data, err)
+	}
+}

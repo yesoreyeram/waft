@@ -208,6 +208,11 @@ func TestParse(t *testing.T) {
 		{"transfer encoding", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"transfer_encoding":["chunked"]}}]}`, ""},
 		{"bad transfer encoding", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"transfer_encoding":[""]}}]}`, "transfer encoding"},
 		{"base64", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"body":"!!","body_encoding":"base64"}}]}`, "invalid base64"},
+		{"digest of another body", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body":"changed","body_sha256":"` + hash(nil) + `"},"response":{"status_code":200}}]}`, "does not match the request body"},
+		{"digest matches body", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body":"hi","body_sha256":"` + hash([]byte("hi")) + `"},"response":{"status_code":200}}]}`, ""},
+		{"digest without body", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"` + hash([]byte("hi")) + `"},"response":{"status_code":200}}]}`, ""},
+		{"uppercase digest", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"` + strings.ToUpper(hash(nil)) + `"},"response":{"status_code":200}}]}`, "lowercase hex"},
+		{"short digest", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"abc"},"response":{"status_code":200}}]}`, "lowercase hex"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -971,5 +976,22 @@ func TestReadBodyMaxInt64Limit(t *testing.T) {
 	data, err := readBody(context.Background(), io.NopCloser(strings.NewReader("hello")), math.MaxInt64)
 	if err != nil || string(data) != "hello" {
 		t.Errorf("readBody with MaxInt64 limit = %q, %v; want the whole body", data, err)
+	}
+}
+
+// TestReplayDerivesRequestDigest checks that a hand-written interaction
+// without a digest matches its own body only, so replay never serves a
+// response recorded for a different request.
+func TestReplayDerivesRequestDigest(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x/a","body":"hi"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := do(t, play, "POST", "http://x/a", "", nil); err == nil {
+		t.Error("an empty body matched an interaction for body \"hi\"")
+	}
+	if _, got, err := do(t, play, "POST", "http://x/a", "hi", nil); err != nil || got != "ok" {
+		t.Errorf("replay = %q, %v", got, err)
 	}
 }
