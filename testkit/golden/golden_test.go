@@ -1,6 +1,7 @@
 package golden
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -175,5 +176,36 @@ func TestAssertUpdateRejectsOversizedOutput(t *testing.T) {
 	}
 	if data, err := os.ReadFile(Path("out")); err != nil || string(data) != "valid" {
 		t.Errorf("golden file = %q, %v; want it unchanged", data, err)
+	}
+}
+
+func TestDiffMatchesLineSplit(t *testing.T) {
+	cases := []struct{ want, got string }{
+		{"", "x"}, {"a\n", "a"}, {"a\nb\n", "a\nb\nc"}, {"same\n", "same\n\n"},
+		{"x\ny\nz", "x\nY\nz"}, {"\n\n\n", "\n\n"},
+	}
+	for _, c := range cases {
+		got := diff([]byte(c.want), []byte(c.got))
+		w, g := strings.Split(c.want, "\n"), strings.Split(c.got, "\n")
+		head := fmt.Sprintf("(want %d lines, got %d lines)", len(w), len(g))
+		if !strings.Contains(got, head) {
+			t.Errorf("diff(%q, %q) = %q, want it to contain %q", c.want, c.got, got, head)
+		}
+	}
+	if got := diff(nil, []byte("x")); !strings.Contains(got, "first difference at line 1 (want 1 lines, got 1 lines)") {
+		t.Errorf("diff(nil, x) = %q", got)
+	}
+}
+
+func TestDiffBoundsMemoryAndOutput(t *testing.T) {
+	want := bytes.Repeat([]byte("\n"), 1<<20)
+	got := append(bytes.Clone(want), 'x')
+	allocs := testing.AllocsPerRun(3, func() { _ = diff(want, got) })
+	if allocs > 50 {
+		t.Errorf("diff of 1M lines made %v allocations, want a few", allocs)
+	}
+	long := bytes.Repeat([]byte("a"), 10_000)
+	if d := diff(long, append(bytes.Clone(long), 'b')); len(d) > 2_000 || !strings.Contains(d, "(10000 bytes)") {
+		t.Errorf("diff of long lines is %d bytes: %.300q", len(d), d)
 	}
 }

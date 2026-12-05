@@ -145,25 +145,68 @@ func readFile(rel string) ([]byte, error) {
 // diff describes the first line where want and got differ, with the line
 // before it for context.
 func diff(want, got []byte) string {
-	w := strings.Split(string(want), "\n")
-	g := strings.Split(string(got), "\n")
-	i := 0
-	for i < len(w) && i < len(g) && w[i] == g[i] {
-		i++
+	// Lines are compared in place: splitting a large, newline-heavy file
+	// into strings would allocate far more than the file itself.
+	line, prev := 1, []byte(nil)
+	w, g := nonNil(want), nonNil(got) // empty text is one empty line
+	var wl, gl []byte
+	var wok, gok bool
+	for {
+		wl, w, wok = nextLine(w)
+		gl, g, gok = nextLine(g)
+		if !wok || !gok || !bytes.Equal(wl, gl) {
+			break
+		}
+		prev = wl
+		line++
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "first difference at line %d (want %d lines, got %d lines)\n", i+1, len(w), len(g))
-	if i > 0 {
-		fmt.Fprintf(&b, "    %q\n", w[i-1])
+	fmt.Fprintf(&b, "first difference at line %d (want %d lines, got %d lines)\n", line, countLines(want), countLines(got))
+	if line > 1 {
+		fmt.Fprintf(&b, "    %s\n", quoteLine(prev))
 	}
-	fmt.Fprintf(&b, "  - want: %s\n", lineAt(w, i))
-	fmt.Fprintf(&b, "  + got:  %s", lineAt(g, i))
+	fmt.Fprintf(&b, "  - want: %s\n", lineAt(wl, wok))
+	fmt.Fprintf(&b, "  + got:  %s", lineAt(gl, gok))
 	return b.String()
 }
 
-func lineAt(lines []string, i int) string {
-	if i >= len(lines) {
+// nextLine splits the first line off rest. ok is false past the last line;
+// like strings.Split, text without a final newline still ends in a line,
+// and "a\n" holds two lines, "a" and "".
+func nextLine(rest []byte) (line, tail []byte, ok bool) {
+	if rest == nil {
+		return nil, nil, false
+	}
+	if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+		return rest[:i], rest[i+1:], true
+	}
+	return rest, nil, true
+}
+
+// nonNil returns b, or an empty non-nil slice for nil: nextLine reads nil
+// as past the end.
+func nonNil(b []byte) []byte {
+	if b == nil {
+		return []byte{}
+	}
+	return b
+}
+
+func countLines(b []byte) int { return bytes.Count(b, []byte("\n")) + 1 }
+
+// maxShownLine bounds how much of one line a difference report quotes.
+const maxShownLine = 200
+
+func quoteLine(l []byte) string {
+	if len(l) > maxShownLine {
+		return fmt.Sprintf("%q... (%d bytes)", l[:maxShownLine], len(l))
+	}
+	return fmt.Sprintf("%q", l)
+}
+
+func lineAt(l []byte, ok bool) string {
+	if !ok {
 		return "<end of file>"
 	}
-	return fmt.Sprintf("%q", lines[i])
+	return quoteLine(l)
 }

@@ -476,6 +476,19 @@ func Parse(data []byte) (*Cassette, error) {
 		if err := checkResponseMeta(in.Response); err != nil {
 			return nil, fmt.Errorf("interaction %d: %w", i, err)
 		}
+		for _, h := range []struct {
+			what      string
+			h         http.Header
+			canonical bool
+		}{
+			{"request header", in.Request.Header, false},
+			{"response header", in.Response.Header, true},
+			{"response trailer", in.Response.Trailer, true},
+		} {
+			if err := checkHeader(h.h, h.canonical); err != nil {
+				return nil, fmt.Errorf("interaction %d: %s: %w", i, h.what, err)
+			}
+		}
 		if n := in.Response.ContentLength; n != nil && *n < -1 {
 			return nil, fmt.Errorf("interaction %d: invalid content length %d", i, *n)
 		}
@@ -512,6 +525,45 @@ func requestDigest(sum string, body []byte) (string, error) {
 		return "", errors.New("request body_sha256 does not match the request body")
 	}
 	return sum, nil
+}
+
+// checkHeader rejects header names that are not HTTP tokens and values
+// holding CR, LF or NUL, which no HTTP message can carry. With canonical,
+// names must also be in canonical form ([http.CanonicalHeaderKey]), as
+// net/http writes response headers: http.Header.Get and Values look up only
+// the canonical name, so a replayed "content-type" would read as absent.
+// Error messages never quote names or values, which may be secret.
+func checkHeader(h http.Header, canonical bool) error {
+	for name, values := range h {
+		if !isToken(name) {
+			return errors.New("invalid header name")
+		}
+		if canonical && http.CanonicalHeaderKey(name) != name {
+			return errors.New("header name is not in canonical form")
+		}
+		for _, v := range values {
+			if strings.ContainsAny(v, "\r\n\x00") {
+				return errors.New("header value holds CR, LF or NUL")
+			}
+		}
+	}
+	return nil
+}
+
+// isToken reports whether s is a non-empty HTTP token (RFC 9110, 5.6.2).
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0 {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // checkResponseMeta rejects response metadata that replay could not serve

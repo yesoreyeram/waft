@@ -212,6 +212,12 @@ func TestParse(t *testing.T) {
 		{"digest matches body", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body":"hi","body_sha256":"` + hash([]byte("hi")) + `"},"response":{"status_code":200}}]}`, ""},
 		{"digest without body", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"` + hash([]byte("hi")) + `"},"response":{"status_code":200}}]}`, ""},
 		{"uppercase digest", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"` + strings.ToUpper(hash(nil)) + `"},"response":{"status_code":200}}]}`, "lowercase hex"},
+		{"header", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","header":{"x-lower":["ok"]}},"response":{"status_code":200,"header":{"Content-Type":["text/plain"]},"trailer":{"X-Sum":["1"]}}}]}`, ""},
+		{"lowercase response header", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"content-type":["text/plain"]}}}]}`, "canonical form"},
+		{"lowercase trailer", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"trailer":{"x-sum":["1"]}}}]}`, "canonical form"},
+		{"bad header name", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","header":{"A B":["v"]}},"response":{"status_code":200}}]}`, "invalid header name"},
+		{"empty header name", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"":["v"]}}}]}`, "invalid header name"},
+		{"header value newline", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"X-A":["a\r\nX-B: b"]}}}]}`, "CR, LF or NUL"},
 		{"short digest", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"abc"},"response":{"status_code":200}}]}`, "lowercase hex"},
 	}
 	for _, tt := range tests {
