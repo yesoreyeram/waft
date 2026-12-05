@@ -3,6 +3,7 @@ go 1.27
 use (
 	./config
 	./faults
+	./frame
 	./obs
 	./tools/layercheck
 )
