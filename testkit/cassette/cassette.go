@@ -14,8 +14,9 @@
 // Authorization, Proxy-Authorization, Cookie, Set-Cookie and X-Api-Key, and
 // of any header named in [Options.RedactHeaders], are replaced with
 // [Redacted] before anything is written; the same applies to response
-// trailers, which are recorded and replayed too. Request and response bodies, and
-// URL query parameters, are written as they are: keep secrets out of them in
+// trailers, which are recorded and replayed too. Request and response
+// bodies, and URL query parameters, are written as they are, and the SHA-256
+// of each request body is written beside it: keep secrets out of them in
 // recorded tests.
 package cassette
 
@@ -295,6 +296,11 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	if len(resp.Trailer) > 0 {
 		in.Response.Trailer = t.redactHeader(resp.Trailer)
 	}
+	// Keep only what Parse accepts, so a saved cassette always replays.
+	// net/http never produces anything else; a custom transport might.
+	if err := errors.Join(checkResponseMeta(in.Response), checkHeaders(in)); err != nil {
+		return nil, fmt.Errorf("cassette: cannot record the interaction: %w", err)
+	}
 	in.Request.Body, in.Request.BodyEncoding = encodeBody(body)
 	in.Response.Body, in.Response.BodyEncoding = encodeBody(respBody)
 	size := encodedSize(in)
@@ -407,9 +413,13 @@ type Request struct {
 	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
 	BodyEncoding string `json:"body_encoding,omitempty"`
 	// BodySHA256 is the lowercase hex SHA-256 of the request body, used to
-	// match requests. Recording stores only this digest, not the body. In a
-	// hand-written cassette it may be left empty, and is then computed from
-	// Body; [Parse] rejects a digest that disagrees with a non-empty Body.
+	// match requests. Recording writes both the body and this digest. If it
+	// is empty, [Parse] computes it from Body; a digest that disagrees with
+	// a non-empty Body is an error. A request body may be deleted from a
+	// cassette while its digest is kept, and replay still matches it, but
+	// the digest is no protection for a short or guessable body (a password
+	// or token can be found by hashing candidates): keep such requests out
+	// of recorded tests.
 	BodySHA256 string `json:"body_sha256"`
 }
 
@@ -476,18 +486,8 @@ func Parse(data []byte) (*Cassette, error) {
 		if err := checkResponseMeta(in.Response); err != nil {
 			return nil, fmt.Errorf("interaction %d: %w", i, err)
 		}
-		for _, h := range []struct {
-			what      string
-			h         http.Header
-			canonical bool
-		}{
-			{"request header", in.Request.Header, false},
-			{"response header", in.Response.Header, true},
-			{"response trailer", in.Response.Trailer, true},
-		} {
-			if err := checkHeader(h.h, h.canonical); err != nil {
-				return nil, fmt.Errorf("interaction %d: %s: %w", i, h.what, err)
-			}
+		if err := checkHeaders(in); err != nil {
+			return nil, fmt.Errorf("interaction %d: %w", i, err)
 		}
 		if n := in.Response.ContentLength; n != nil && *n < -1 {
 			return nil, fmt.Errorf("interaction %d: invalid content length %d", i, *n)
@@ -512,8 +512,8 @@ func Parse(data []byte) (*Cassette, error) {
 // The digest is derived data, so it may never disagree with a body the
 // cassette holds: an absent digest is computed from the body, and a given
 // one must be 64 lowercase hex digits and, when the body is not empty,
-// its SHA-256. With an empty body the digest stands alone: recording keeps
-// only the digest of a request body, never the body.
+// its SHA-256. With an empty body the digest stands alone, so a body can
+// be deleted from a cassette while requests still match.
 func requestDigest(sum string, body []byte) (string, error) {
 	if sum == "" {
 		return hash(body), nil
@@ -527,8 +527,29 @@ func requestDigest(sum string, body []byte) (string, error) {
 	return sum, nil
 }
 
+// checkHeaders checks the request header and the response header and
+// trailer of in (see [checkHeader]); response names must be canonical.
+func checkHeaders(in Interaction) error {
+	for _, h := range []struct {
+		what      string
+		h         http.Header
+		canonical bool
+	}{
+		{"request header", in.Request.Header, false},
+		{"response header", in.Response.Header, true},
+		{"response trailer", in.Response.Trailer, true},
+	} {
+		if err := checkHeader(h.h, h.canonical); err != nil {
+			return fmt.Errorf("%s: %w", h.what, err)
+		}
+	}
+	return nil
+}
+
 // checkHeader rejects header names that are not HTTP tokens and values
-// holding CR, LF or NUL, which no HTTP message can carry. With canonical,
+// holding control characters other than tab, which no HTTP message can
+// carry. Recording applies the same check, so a cassette it writes always
+// parses. With canonical,
 // names must also be in canonical form ([http.CanonicalHeaderKey]), as
 // net/http writes response headers: http.Header.Get and Values look up only
 // the canonical name, so a replayed "content-type" would read as absent.
@@ -542,12 +563,23 @@ func checkHeader(h http.Header, canonical bool) error {
 			return errors.New("header name is not in canonical form")
 		}
 		for _, v := range values {
-			if strings.ContainsAny(v, "\r\n\x00") {
-				return errors.New("header value holds CR, LF or NUL")
+			if !validHeaderValue(v) {
+				return errors.New("header value holds a control character")
 			}
 		}
 	}
 	return nil
+}
+
+// validHeaderValue reports whether v holds no control character other
+// than horizontal tab, as net/http requires of the header values it sends.
+func validHeaderValue(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // isToken reports whether s is a non-empty HTTP token (RFC 9110, 5.6.2).

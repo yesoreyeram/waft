@@ -217,7 +217,10 @@ func TestParse(t *testing.T) {
 		{"lowercase trailer", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"trailer":{"x-sum":["1"]}}}]}`, "canonical form"},
 		{"bad header name", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","header":{"A B":["v"]}},"response":{"status_code":200}}]}`, "invalid header name"},
 		{"empty header name", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"":["v"]}}}]}`, "invalid header name"},
-		{"header value newline", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"X-A":["a\r\nX-B: b"]}}}]}`, "CR, LF or NUL"},
+		{"header value newline", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"X-A":["a\r\nX-B: b"]}}}]}`, "control character"},
+		{"header value tab", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"X-A":["a\tb"]}}}]}`, ""},
+		{"header value control", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"header":{"X-A":["a\u0001b"]}}}]}`, "control character"},
+		{"header value DEL", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","header":{"X-A":["a\u007fb"]}},"response":{"status_code":200}}]}`, "control character"},
 		{"short digest", `{"version":1,"interactions":[{"request":{"method":"POST","url":"http://x","body_sha256":"abc"},"response":{"status_code":200}}]}`, "lowercase hex"},
 	}
 	for _, tt := range tests {
@@ -999,5 +1002,46 @@ func TestReplayDerivesRequestDigest(t *testing.T) {
 	}
 	if _, got, err := do(t, play, "POST", "http://x/a", "hi", nil); err != nil || got != "ok" {
 		t.Errorf("replay = %q, %v", got, err)
+	}
+}
+
+// fakeTransport answers every request with a copy of resp.
+type fakeTransport struct{ resp http.Response }
+
+func (f fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := f.resp
+	r.Body = io.NopCloser(strings.NewReader("ok"))
+	r.Request = req
+	return &r, nil
+}
+
+// TestRecordRejectsWhatParseRejects checks that recording never keeps an
+// interaction a saved cassette could not replay.
+func TestRecordRejectsWhatParseRejects(t *testing.T) {
+	ok := http.Response{StatusCode: 200, Status: "200 OK", Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}}
+	bad := map[string]func(r *http.Response){
+		"lowercase header": func(r *http.Response) { r.Header = http.Header{"content-type": {"x"}} },
+		"control in value": func(r *http.Response) { r.Header = http.Header{"X-A": {"a\x01"}} },
+		"status mismatch":  func(r *http.Response) { r.Status = "404 Not Found" },
+	}
+	for name, change := range bad {
+		t.Run(name, func(t *testing.T) {
+			resp := ok
+			change(&resp)
+			path := filepath.Join(t.TempDir(), "c.json")
+			rec, err := New(Options{Path: path, Mode: Record, Transport: fakeTransport{resp}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := do(t, rec, "GET", "http://x/a", "", nil); err == nil || !strings.Contains(err.Error(), "cannot record") {
+				t.Errorf("record = %v, want an error", err)
+			}
+			if err := rec.Save(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := New(Options{Path: path}); err != nil {
+				t.Errorf("saved cassette does not load: %v", err)
+			}
+		})
 	}
 }
