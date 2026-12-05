@@ -10,31 +10,17 @@ import (
 	"testing"
 )
 
-func TestDecodeMergeKeyTypes(t *testing.T) {
-	type anyKeys struct {
-		M map[any]int `yaml:"m"`
-	}
-	type stringKeys struct {
+func TestDecodeMergedMapKeys(t *testing.T) {
+	var m struct {
 		M map[string]int `yaml:"m"`
 	}
-	// A quoted "1" and a plain 1 are different keys in a map[any]int, so
-	// the merged 1 is set unless reported.
-	if err := Decode([]byte("m: {<<: {1: 2.5}, \"1\": 4}\n"), &anyKeys{}); err == nil || !strings.Contains(err.Error(), "cannot unmarshal !!float into int") {
-		t.Errorf("map[any]int, different keys: %v, want float error", err)
+	// A quoted key and a plain one with the same text are the same key, so
+	// the explicit 4 shadows the merged 2.5.
+	if err := Decode([]byte("m: {<<: {\"a\": 2.5}, a: 4}\n"), &m); err != nil || m.M["a"] != 4 {
+		t.Errorf("Decode(shadowed key) = %v, %v", err, m.M)
 	}
-	var a anyKeys
-	if err := Decode([]byte("m: {<<: {\"1\": 2.5}, \"1\": 4}\n"), &a); err != nil || a.M["1"] != 4 {
-		t.Errorf("map[any]int, same key: %v, %v", err, a.M)
-	}
-	// yaml.v3 compares the merged key, decoded as a string, with the
-	// mapping's own key, decoded as any: "1" does not match 1, so the
-	// merged value overwrites the explicit one.
-	if err := Decode([]byte("m: {<<: {\"1\": 2.5}, 1: 4}\n"), &stringKeys{}); err == nil || !strings.Contains(err.Error(), "cannot unmarshal !!float into int") {
-		t.Errorf("map[string]int, int key in mapping: %v, want float error", err)
-	}
-	var s stringKeys
-	if err := Decode([]byte("m: {<<: {1: 2.5}, \"1\": 4}\n"), &s); err != nil || s.M["1"] != 4 {
-		t.Errorf("map[string]int, string key in mapping: %v, %v", err, s.M)
+	if err := Decode([]byte("m: {<<: {a: 2.5}, b: 4}\n"), &m); err == nil || err.Error() != "line 1: cannot unmarshal !!float into int" {
+		t.Errorf("Decode(merged key) = %v, want float error", err)
 	}
 }
 

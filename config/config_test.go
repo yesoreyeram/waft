@@ -127,8 +127,8 @@ func TestDecodeErrors(t *testing.T) {
 		notWant string
 	}{
 		{name: "unknown field", yaml: "name: x\nhttp:\n  adress: y\n", want: []string{"line 3: field adress not found"}},
-		{name: "all problems", yaml: "bogus: 1\nhttp:\n  port: hunter2-secret\n", want: []string{"line 1: field bogus not found", "line 3: cannot unmarshal !!str into int"}, notWant: "hunter2"},
-		{name: "short value scrubbed", yaml: "http:\n  port: pw\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "pw`"},
+		{name: "all problems", yaml: "bogus: 1\nhttp:\n  port: hunter2-secret\n", want: []string{"line 1: field bogus not found", "line 3: invalid value for int"}, notWant: "hunter2"},
+		{name: "short value scrubbed", yaml: "http:\n  port: pw\n", want: []string{"line 2: invalid value for int"}, notWant: "pw`"},
 		{name: "duplicate key", yaml: "name: a\nname: b\n", want: []string{`line 2: mapping key "name" already defined`}},
 		{name: "secret literal", yaml: "db:\n  password: hunter2\n", want: []string{"line 2: invalid secret reference"}, notWant: "hunter2"},
 		{name: "secret not scalar", yaml: "db:\n  password: [a]\n", want: []string{"line 2: secret reference must be a string"}},
@@ -144,9 +144,9 @@ func TestDecodeErrors(t *testing.T) {
 		{name: "float into inline", yaml: "inline_n: 3.25\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
 		{name: "float into inline map", yaml: "other: 3.25\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
 		{name: "unknown anchor", yaml: "db:\n  password: *hunter2\n", want: []string{"unknown anchor referenced"}, notWant: "hunter2"},
-		{name: "backtick value", yaml: "http:\n  port: '`s3cr3t'\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "s3cr3t"},
-		{name: "backticks and quotes", yaml: "http:\n  port: \"a`b'c`d into x\"\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "`"},
-		{name: "custom tag", yaml: "http:\n  port: !s3cr3t x\n", want: []string{"line 2: cannot unmarshal value into int"}, notWant: "s3cr3t"},
+		{name: "backtick value", yaml: "http:\n  port: '`s3cr3t'\n", want: []string{"line 2: invalid value for int"}, notWant: "s3cr3t"},
+		{name: "backticks and quotes", yaml: "http:\n  port: \"a`b'c`d into x\"\n", want: []string{"line 2: invalid value for int"}, notWant: "`"},
+		{name: "custom tag", yaml: "http:\n  port: !s3cr3t x\n", want: []string{"line 2: invalid value for int"}, notWant: "s3cr3t"},
 		{name: "odd key withheld", yaml: "\"s3cr3t value\": 1\n", want: []string{"line 1: field (name withheld) not found"}, notWant: "s3cr3t"},
 		{name: "odd duplicate key withheld", yaml: "\"s3 cr3t\": 1\n\"s3 cr3t\": 2\n", want: []string{"line 2: duplicate mapping key, first defined at line 1"}, notWant: "cr3t"},
 	}

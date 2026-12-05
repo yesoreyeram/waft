@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -48,12 +47,25 @@ func Load(ctx context.Context, path string, dst any) error {
 // not match a field, duplicate keys, values of the wrong type (including
 // floats such as 8080.0 or 1e3 for integer fields: integers must be
 // written as integers) and more than one document are errors, as are
-// documents too large to decode quickly once aliases are expanded. Errors
-// are a [*DecodeError] that gives line numbers but never the offending
-// values, which might be sensitive. Empty input leaves dst unchanged.
+// documents too large to decode quickly once aliases are expanded.
+//
+// Decode accepts the subset of YAML that configuration files need: every
+// mapping key must be an untagged string, plain or quoted (or the merge
+// key <<), so keys such as 1, true, ~, !!binary cG9ydA== or [a] are
+// errors, and every map that yaml.v3 decodes into dst must have keys of
+// type string. A destination type holding any other map is an error
+// before decoding.
+//
+// Errors are a [*DecodeError] that gives line numbers but never the
+// offending values, which might be sensitive. Empty input leaves dst
+// unchanged.
 func Decode(data []byte, dst any) error {
-	if v := reflect.ValueOf(dst); v.Kind() != reflect.Pointer || v.IsNil() {
+	v := reflect.ValueOf(dst)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return errors.New("config: Decode needs a non-nil pointer")
+	}
+	if err := checkType(v.Type(), map[reflect.Type]bool{}); err != nil {
+		return err
 	}
 	// Parse first, so syntax errors are reported before dst is touched and
 	// the node tree can be checked against the destination type.
@@ -63,7 +75,7 @@ func Decode(data []byte, dst any) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		return problem(err, "invalid YAML syntax")
+		return syntaxProblem(err)
 	}
 	var extra yaml.Node
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
@@ -75,18 +87,14 @@ func Decode(data []byte, dst any) error {
 
 	strict := yaml.NewDecoder(bytes.NewReader(data))
 	strict.KnownFields(true)
-	c := checker{budget: maxVisits}
-	if err := strict.Decode(dst); err != nil {
-		var te *yaml.TypeError
-		if !errors.As(err, &te) {
-			return problem(err, "invalid value")
-		}
-		names := newTrusted(&root, reflect.TypeOf(dst))
-		for _, msg := range te.Errors {
-			c.add(names.safeProblem(msg))
-		}
+	err := strict.Decode(dst)
+	// yaml.v3's messages may come from custom unmarshalers that quote the
+	// input, so the checker finds the problems itself.
+	c := checker{budget: maxVisits, explain: err != nil}
+	c.check(&root, v.Type(), nil)
+	if err != nil && len(c.problems) == 0 {
+		c.add("invalid value")
 	}
-	c.check(&root, reflect.TypeOf(dst), nil)
 	if len(c.problems) > 0 {
 		return &DecodeError{Problems: c.problems}
 	}
@@ -97,11 +105,11 @@ func Decode(data []byte, dst any) error {
 // each prefixed with its line number when known, for example
 // "line 3: field adress not found in type main.HTTP".
 //
-// The problems are rebuilt from the parts of the decoder's messages, never
-// copied from them, so they do not contain values from the input. Go types
-// are shown only when they are reachable from the destination type, and
-// mapping keys only when they are keys of the document on that line and
-// look like identifiers.
+// The problems are written by this package from the parsed document and
+// the destination type, never copied from the messages of yaml.v3 or of
+// custom unmarshalers, so they do not contain values from the input. Line
+// numbers are those of the document's nodes, and mapping keys are shown
+// only when they look like identifiers.
 type DecodeError struct {
 	Problems []string
 }
@@ -117,133 +125,19 @@ const (
 	errSensitiveNotString = "sensitive value must be a string"
 )
 
-// knownTags are the YAML tags that may appear in an error. Any other tag
-// was written in the input and is not repeated.
-var knownTags = []string{"!!str", "!!int", "!!float", "!!bool", "!!null", "!!map", "!!seq", "!!binary", "!!timestamp", "!!merge"}
+var lineRE = regexp.MustCompile(`^(?:yaml: )?line ([0-9]+): `)
 
-var (
-	lineRE      = regexp.MustCompile(`^(?:yaml: )?line ([0-9]+): `)
-	definedAtRE = regexp.MustCompile(` already defined at line ([0-9]+)$`)
-)
-
-// problem turns an error that is not a list of type errors (a syntax
-// error, an unknown anchor, the error of a custom unmarshaler) into a
-// DecodeError holding a fixed description and the line number, if known.
-func problem(err error, description string) error {
-	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "unknown anchor"):
+// syntaxProblem describes an error of the YAML parser. No custom code runs
+// while parsing, so a line number in the message is the parser's own.
+func syntaxProblem(err error) error {
+	msg, description := err.Error(), "invalid YAML syntax"
+	if strings.Contains(msg, "unknown anchor") {
 		description = "unknown anchor referenced"
-	case strings.Contains(msg, "excessive aliasing"):
-		description = "document contains excessive aliasing"
-	case strings.Contains(msg, "value contains itself"):
-		description = "anchor value contains itself"
 	}
 	if m := lineRE.FindStringSubmatch(msg); m != nil {
 		description = "line " + m[1] + ": " + description
 	}
 	return &DecodeError{Problems: []string{description}}
-}
-
-// trusted holds the names a problem may show: the Go types reachable from
-// the destination type, and the mapping keys of the document, each with
-// its line. yaml.v3 messages and those of custom unmarshalers look alike,
-// so a name in a message is shown only if it is one of these.
-type trusted struct {
-	types map[string]bool
-	keys  map[string]bool // "line:key"
-}
-
-func newTrusted(root *yaml.Node, t reflect.Type) trusted {
-	tr := trusted{types: map[string]bool{}, keys: map[string]bool{}}
-	tr.addType(t)
-	tr.addKeys(root)
-	return tr
-}
-
-func (tr trusted) addType(t reflect.Type) {
-	if tr.types[t.String()] {
-		return
-	}
-	tr.types[t.String()] = true
-	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array:
-		tr.addType(t.Elem())
-	case reflect.Map:
-		tr.addType(t.Key())
-		tr.addType(t.Elem())
-	case reflect.Struct:
-		for i := range t.NumField() {
-			tr.addType(t.Field(i).Type)
-		}
-	}
-}
-
-// addKeys records the scalar keys of every mapping under n. It does not
-// follow aliases, so it visits each node once.
-func (tr trusted) addKeys(n *yaml.Node) {
-	for i, c := range n.Content {
-		if n.Kind == yaml.MappingNode && i%2 == 0 && c.Kind == yaml.ScalarNode {
-			tr.keys[strconv.Itoa(c.Line)+":"+c.Value] = true
-		}
-		tr.addKeys(c)
-	}
-}
-
-// safeProblem rebuilds one yaml.v3 type error message, such as
-// "line 2: cannot unmarshal !!str `hunter2` into int", from its parts. It
-// keeps the line number, standard tags, and trusted types and keys, but
-// no value.
-func (tr trusted) safeProblem(msg string) string {
-	m := lineRE.FindStringSubmatch(msg)
-	if m == nil {
-		return "invalid value"
-	}
-	num, rest := m[1], msg[len(m[0]):]
-	line := "line " + num + ": "
-	switch {
-	case rest == ErrInvalidSecretRef.Error() || rest == errSecretNotString || rest == errSensitiveNotString:
-		return line + rest // written by this package
-	case strings.HasPrefix(rest, "cannot unmarshal "):
-		tag, _, _ := strings.Cut(strings.TrimPrefix(rest, "cannot unmarshal "), " ")
-		if !slices.Contains(knownTags, tag) {
-			tag = "value"
-		}
-		// The Go type follows the last " into ": the value comes before it.
-		if i := strings.LastIndex(rest, " into "); i >= 0 && tr.types[rest[i+len(" into "):]] {
-			return line + "cannot unmarshal " + tag + " into " + rest[i+len(" into "):]
-		}
-		return line + "cannot unmarshal " + tag
-	case strings.HasPrefix(rest, "field "):
-		for _, suffix := range []string{" not found in type ", " already set in type "} {
-			i := strings.LastIndex(rest, suffix)
-			if i < 0 {
-				continue
-			}
-			name := rest[len("field "):i]
-			if !tr.keys[num+":"+name] {
-				return line + "invalid value"
-			}
-			if !safeKey(name) {
-				name = "(name withheld)"
-			}
-			problem := line + "field " + name + strings.TrimSuffix(suffix, " in type ")
-			if typ := rest[i+len(suffix):]; tr.types[typ] {
-				problem += " in type " + typ
-			}
-			return problem
-		}
-	case strings.HasPrefix(rest, "mapping key "):
-		if at := definedAtRE.FindStringSubmatchIndex(rest); at != nil {
-			first := rest[at[2]:at[3]]
-			key, err := strconv.Unquote(rest[len("mapping key "):at[0]])
-			if err != nil || !tr.keys[num+":"+key] || !safeKey(key) {
-				return line + "duplicate mapping key, first defined at line " + first
-			}
-			return line + "mapping key " + strconv.Quote(key) + " already defined at line " + first
-		}
-	}
-	return line + "invalid value"
 }
 
 // safeKey reports whether a mapping key looks like an identifier, which is
@@ -255,10 +149,39 @@ func safeKey(s string) bool {
 var (
 	durationType        = reflect.TypeFor[time.Duration]()
 	stringType          = reflect.TypeFor[string]()
-	anyType             = reflect.TypeFor[any]()
 	unmarshalerType     = reflect.TypeFor[yaml.Unmarshaler]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
+
+// checkType rejects a destination type t holding a map, where yaml.v3
+// decodes into it, whose keys are not of type string. Merged keys then
+// compare as yaml.v3 compares them, by their text: keys of other types
+// compare by identity (pointers), by decoded value (1 and 1.0) or by type
+// (a named string type never matches a mapping's own keys).
+func checkType(t reflect.Type, done map[reflect.Type]bool) error {
+	if done[t] || reflect.PointerTo(t).Implements(unmarshalerType) {
+		return nil
+	}
+	done[t] = true
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return checkType(t.Elem(), done)
+	case reflect.Map:
+		if t.Key() != stringType {
+			return fmt.Errorf("config: %s is not supported: map keys must be of type string", t)
+		}
+		return checkType(t.Elem(), done)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if _, _, ok := fieldKey(t.Field(i)); ok {
+				if err := checkType(t.Field(i).Type, done); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
 
 // Limits on the work of decoding, checked by [preflight] before yaml.v3
 // decodes anything. Both count an alias as a copy of its anchor, as
@@ -284,15 +207,16 @@ type size struct{ nodes, pairs int64 }
 // preflight checks the parsed document in time linear in its size, so
 // that yaml.v3 decodes only documents it can decode quickly: within the
 // limits and without duplicate mapping keys, for which yaml.v3 records an
-// error per pair of copies.
+// error per pair of copies. It also rejects keys that are not untagged
+// strings.
 func preflight(root *yaml.Node) error {
 	_, err := measure(root, map[*yaml.Node]size{})
 	return err
 }
 
-// measure returns the size of n, or an error for a duplicate key or a
-// document over the limits. sizes holds the sizes of the anchors measured
-// so far: an alias always follows its anchor in the document.
+// measure returns the size of n, or an error for a bad or duplicate key or
+// a document over the limits. sizes holds the sizes of the anchors
+// measured so far: an alias always follows its anchor in the document.
 func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 	if n.Kind == yaml.AliasNode {
 		s, ok := sizes[n.Alias]
@@ -305,7 +229,7 @@ func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 	}
 	s := size{nodes: 1}
 	if n.Kind == yaml.MappingNode {
-		if err := duplicateKeys(n); err != nil {
+		if err := checkKeys(n); err != nil {
 			return size{}, err
 		}
 		k := int64(len(n.Content) / 2)
@@ -331,24 +255,23 @@ func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 	return s, nil
 }
 
-// duplicateKeys reports the first key of mapping n that repeats an earlier
-// one. Keys are compared as yaml.v3 compares them, by kind and text, but
-// with a map instead of every pair.
-func duplicateKeys(n *yaml.Node) error {
-	type key struct {
-		kind  yaml.Kind
-		value string
-	}
-	first := make(map[key]int, len(n.Content)/2)
+// checkKeys reports the first key of mapping n that is not an untagged
+// string, plain or quoted, or the merge key, or that repeats an earlier
+// key. Such keys decode to their text, so they are compared by text.
+func checkKeys(n *yaml.Node) error {
+	first := make(map[string]int, len(n.Content)/2)
 	for i := 0; i < len(n.Content); i += 2 {
 		k := n.Content[i]
-		line, ok := first[key{k.Kind, k.Value}]
+		if k.Kind != yaml.ScalarNode || k.Style&yaml.TaggedStyle != 0 || (k.ShortTag() != "!!str" && !isMerge(k)) {
+			return &DecodeError{Problems: []string{fmt.Sprintf("line %d: mapping key must be an untagged string", k.Line)}}
+		}
+		line, ok := first[k.Value]
 		if !ok {
-			first[key{k.Kind, k.Value}] = k.Line
+			first[k.Value] = k.Line
 			continue
 		}
 		msg := fmt.Sprintf("line %d: duplicate mapping key, first defined at line %d", k.Line, line)
-		if k.Kind == yaml.ScalarNode && safeKey(k.Value) {
+		if safeKey(k.Value) {
 			msg = fmt.Sprintf("line %d: mapping key %q already defined at line %d", k.Line, k.Value, line)
 		}
 		return &DecodeError{Problems: []string{msg}}
@@ -359,12 +282,14 @@ func duplicateKeys(n *yaml.Node) error {
 // checker reports every float, such as 8080.0 or 1e3, bound for an integer
 // field. yaml.v3 converts those through float64, which truncates fractions
 // and rounds large values: 9007199254740993.0 becomes 9007199254740992.
+// When explaining a failed decode, it also reports unknown keys and every
+// value that yaml.v3 does not decode.
 type checker struct {
 	problems []string
 	reported map[string]bool
-	budget   int                // visits left
-	active   map[visit]bool     // node and type pairs being checked, to stop at cycles
-	keys     map[visit]mergeKey // merge keys decoded so far
+	budget   int            // visits left
+	explain  bool           // report every value yaml.v3 rejects
+	active   map[visit]bool // node and type pairs being checked, to stop at cycles
 }
 
 type visit struct {
@@ -372,13 +297,7 @@ type visit struct {
 	t reflect.Type
 }
 
-type mergeKey struct {
-	id any
-	ok bool
-}
-
-// add records problem p, unless it was already reported, as it is when
-// yaml.v3 also rejects the value.
+// add records problem p, unless it was already reported.
 func (c *checker) add(p string) {
 	if c.reported[p] {
 		return
@@ -403,16 +322,13 @@ func (c *checker) spend() bool {
 }
 
 // check walks the node tree n alongside the destination type t, maps keys
-// to fields as yaml.v3 does, and skips types that decode themselves. seen
-// is nil, or the keys already set when n is merged into another mapping.
-func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[any]bool) {
+// to fields as yaml.v3 does, and stops at types that decode themselves.
+// seen is nil, or the keys already set when n is merged into another
+// mapping.
+func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 	n = resolve(n)
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
-	}
-	pt := reflect.PointerTo(t)
-	if pt.Implements(unmarshalerType) || (n.Kind == yaml.ScalarNode && pt.Implements(textUnmarshalerType)) {
-		return
 	}
 	if !c.spend() {
 		return
@@ -427,79 +343,93 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 	c.active[v] = true
 	defer delete(c.active, v)
 
-	switch n.Kind {
-	case yaml.DocumentNode:
+	pt, k := reflect.PointerTo(t), t.Kind()
+	switch {
+	case n.Kind == yaml.DocumentNode:
 		for _, child := range n.Content {
 			c.check(child, t, nil)
 		}
-	case yaml.ScalarNode:
-		if isInteger(t) && n.ShortTag() == "!!float" {
-			c.add(fmt.Sprintf("line %d: cannot unmarshal !!float into %s", n.Line, t))
+	case pt.Implements(unmarshalerType):
+		c.decode(n, t)
+	case n.Kind == yaml.ScalarNode && isInteger(t) && n.ShortTag() == "!!float" && !pt.Implements(textUnmarshalerType):
+		c.add(fmt.Sprintf("line %d: cannot unmarshal !!float into %s", n.Line, t))
+	case n.Kind == yaml.SequenceNode && (k == reflect.Slice || k == reflect.Array || k == reflect.Interface):
+		for _, child := range n.Content {
+			c.check(child, elemType(t), nil)
 		}
-	case yaml.SequenceNode:
-		if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
-			for _, child := range n.Content {
-				c.check(child, t.Elem(), nil)
+	case n.Kind == yaml.MappingNode && (k == reflect.Struct || k == reflect.Map || k == reflect.Interface):
+		c.mapping(n, t, seen)
+	default:
+		c.decode(n, t)
+	}
+}
+
+// decode reports n, when explaining, if yaml.v3 does not decode it into a
+// value of type t. The problem gives the line of n and the type t: the
+// error's text is dropped, as a custom unmarshaler may quote the input,
+// unless it is one of this package's own messages for this line.
+func (c *checker) decode(n *yaml.Node, t reflect.Type) {
+	if !c.explain {
+		return
+	}
+	err := n.Decode(reflect.New(t).Interface())
+	if err == nil {
+		return
+	}
+	line := fmt.Sprintf("line %d: ", n.Line)
+	var te *yaml.TypeError
+	if errors.As(err, &te) && len(te.Errors) == 1 {
+		for _, own := range []string{ErrInvalidSecretRef.Error(), errSecretNotString, errSensitiveNotString} {
+			if te.Errors[0] == line+own {
+				c.add(line + own)
+				return
 			}
 		}
-	case yaml.MappingNode:
-		c.mapping(n, t, seen)
 	}
+	c.add(line + "invalid value for " + t.String())
 }
 
 // mapping checks the entries of mapping n that yaml.v3 assigns to a value
 // of type t. As in yaml.v3, keys written in a mapping win over merged ones,
 // and earlier mappings of a merge sequence win over later ones, so values
 // that a key in seen shadows are skipped. Every key scanned costs a visit,
-// skipped ones included.
-//
-// Keys are compared as yaml.v3 compares them: the mapping's own keys
-// decoded as any, so "1" and 1 differ, and merged keys decoded into the
-// key type of the destination (string for a struct).
-func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[any]bool) {
-	keyType := stringType
-	if t.Kind() == reflect.Map {
-		keyType = t.Key()
-	}
+// skipped ones included. Keys are untagged strings, compared by text.
+func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 	var merge *yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		if !c.spend() {
 			return
 		}
-		if isMerge(n.Content[i]) {
-			merge = n.Content[i+1] // yaml.v3 uses the last one
+		k, v := n.Content[i], n.Content[i+1]
+		if isMerge(k) {
+			merge = v
 			continue
 		}
-		k, v := resolve(n.Content[i]), n.Content[i+1]
 		if seen != nil {
-			id, ok := c.decodeKey(k, keyType)
-			if !ok || seen[id] {
-				continue // yaml.v3 skips both
+			if seen[k.Value] {
+				continue // yaml.v3 skips it
 			}
-			seen[id] = true
+			seen[k.Value] = true
 		}
-		switch t.Kind() {
-		case reflect.Map:
-			c.check(k, t.Key(), nil)
-			c.check(v, t.Elem(), nil)
-		case reflect.Struct:
-			if ft, ok := fieldType(t, k.Value); ok {
-				c.check(v, ft, nil)
+		if t.Kind() != reflect.Struct {
+			c.check(v, elemType(t), nil)
+		} else if ft := fieldType(t, k.Value, true); ft != nil {
+			c.check(v, ft, nil)
+		} else if c.explain {
+			name := k.Value
+			if !safeKey(name) {
+				name = "(name withheld)"
 			}
+			c.add(fmt.Sprintf("line %d: field %s not found in type %s", k.Line, name, t))
 		}
 	}
 	if merge == nil {
 		return
 	}
 	if seen == nil {
-		seen = map[any]bool{}
+		seen = make(map[string]bool, len(n.Content)/2)
 		for i := 0; i < len(n.Content); i += 2 {
-			if !c.spend() {
-				return
-			}
-			if id, ok := c.decodeKey(resolve(n.Content[i]), anyType); ok {
-				seen[id] = true
-			}
+			seen[n.Content[i].Value] = true
 		}
 	}
 	merge = resolve(merge)
@@ -512,31 +442,9 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 	}
 }
 
-// isMerge reports whether key n is a merge key "<<", as yaml.v3 decides.
+// isMerge reports whether key n is the merge key <<, untagged and plain.
 func isMerge(n *yaml.Node) bool {
-	return n.Kind == yaml.ScalarNode && n.Value == "<<" && (n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
-}
-
-// decodeKey decodes key k into a value of type t, the identity yaml.v3
-// gives the key when it applies merges. Keys of any kind count, mappings
-// included when t is a struct. It fails for keys that yaml.v3 cannot use
-// as merge keys either: those that do not decode into t, and those that
-// decode into values that are not comparable, such as maps and slices.
-func (c *checker) decodeKey(k *yaml.Node, t reflect.Type) (any, bool) {
-	v := visit{k, t}
-	if got, ok := c.keys[v]; ok {
-		return got.id, got.ok
-	}
-	if c.keys == nil {
-		c.keys = map[visit]mergeKey{}
-	}
-	var got mergeKey
-	p := reflect.New(t)
-	if k.Decode(p.Interface()) == nil && p.Elem().Comparable() {
-		got = mergeKey{p.Elem().Interface(), true}
-	}
-	c.keys[v] = got
-	return got.id, got.ok
+	return n.Kind == yaml.ScalarNode && n.Value == "<<" && n.ShortTag() == "!!merge"
 }
 
 // resolve follows an alias to the node it refers to, which is never an
@@ -548,6 +456,16 @@ func resolve(n *yaml.Node) *yaml.Node {
 	return n
 }
 
+// elemType returns the type of the elements of a slice, array or map type
+// t, or t itself for an interface, into which yaml.v3 decodes elements as
+// it decodes the whole.
+func elemType(t reflect.Type) reflect.Type {
+	if t.Kind() == reflect.Interface {
+		return t
+	}
+	return t.Elem()
+}
+
 func isInteger(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -557,46 +475,57 @@ func isInteger(t reflect.Type) bool {
 	return false
 }
 
-// fieldType returns the type of the field of struct t that yaml.v3 decodes
-// key into, following yaml tags and ",inline" fields.
-func fieldType(t reflect.Type, key string) (reflect.Type, bool) {
-	var inlineMap reflect.Type
+// fieldKey returns the key yaml.v3 decodes into struct field f and whether
+// f is inlined, or false if yaml.v3 ignores f.
+func fieldKey(f reflect.StructField) (key string, inline, ok bool) {
+	if !f.IsExported() && !f.Anonymous {
+		return "", false, false
+	}
+	tag := f.Tag.Get("yaml")
+	if tag == "" && !strings.Contains(string(f.Tag), ":") {
+		tag = string(f.Tag)
+	}
+	if tag == "-" {
+		return "", false, false
+	}
+	key, flags, _ := strings.Cut(tag, ",")
+	if key == "" {
+		key = strings.ToLower(f.Name)
+	}
+	return key, slices.Contains(strings.Split(flags, ","), "inline"), true
+}
+
+// fieldType returns the type that yaml.v3 decodes key into in struct t, or
+// nil, as its getStructInfo builds the fields: the fields of t and of the
+// structs inlined in it, except those that decode themselves, and failing
+// those, with withMap, the values of t's own inline map. Inline maps of
+// inlined structs take nothing.
+func fieldType(t reflect.Type, key string, withMap bool) reflect.Type {
+	var rest reflect.Type
 	for i := range t.NumField() {
 		f := t.Field(i)
-		if !f.IsExported() && !f.Anonymous {
-			continue
+		name, inline, ok := fieldKey(f)
+		ft := f.Type
+		for inline && ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
 		}
-		tag := f.Tag.Get("yaml")
-		if tag == "" && !strings.Contains(string(f.Tag), ":") {
-			tag = string(f.Tag)
-		}
-		if tag == "-" {
-			continue
-		}
-		name, flags, _ := strings.Cut(tag, ",")
-		if slices.Contains(strings.Split(flags, ","), "inline") {
-			ft := f.Type
-			for ft.Kind() == reflect.Pointer {
-				ft = ft.Elem()
+		switch {
+		case !ok:
+		case !inline:
+			if name == key {
+				return f.Type
 			}
-			switch ft.Kind() {
-			case reflect.Struct:
-				if got, ok := fieldType(ft, key); ok {
-					return got, true
-				}
-			case reflect.Map:
-				inlineMap = ft.Elem()
+		case f.Type.Kind() == reflect.Map:
+			if withMap {
+				rest = f.Type.Elem()
 			}
-			continue
-		}
-		if name == "" {
-			name = strings.ToLower(f.Name)
-		}
-		if name == key {
-			return f.Type, true
+		case ft.Kind() == reflect.Struct && !reflect.PointerTo(ft).Implements(unmarshalerType):
+			if got := fieldType(ft, key, false); got != nil {
+				return got
+			}
 		}
 	}
-	return inlineMap, inlineMap != nil
+	return rest
 }
 
 // readFile reads the regular file at path, failing if it is larger than

@@ -98,7 +98,7 @@ func TestDecodeCustomTypeErrorsNeverQuoteInput(t *testing.T) {
 		V echoTypeError `yaml:"v"`
 	}
 	err := Decode([]byte("\nv: hunter2\n"), &dst)
-	want := "line 2: cannot unmarshal !!str\nline 2: invalid value\nline 2: field v already set\nline 2: duplicate mapping key, first defined at line 1"
+	want := "line 2: invalid value for config.echoTypeError"
 	if err == nil || err.Error() != want {
 		t.Errorf("Decode = %v, want %q", err, want)
 	}

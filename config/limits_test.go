@@ -34,13 +34,12 @@ func TestDecodeManyDuplicateKeysIsLinear(t *testing.T) {
 	}
 }
 
-func TestDecodeDuplicateKeysAsYAMLv3(t *testing.T) {
-	// yaml.v3 compares keys by kind and text, ignoring tags, so these are
-	// duplicates: the check must find them before yaml.v3 does.
+func TestDecodeDuplicateKeys(t *testing.T) {
+	// Keys are untagged strings, so they are duplicates when their text is
+	// the same, however they are quoted.
 	for _, in := range []string{
-		"!a k: 0\n!b k: 1\n",
-		"1: 0\n\"1\": 1\n",
-		"? [a]\n: 0\n? [b]\n: 1\n",
+		"k: 0\n\"k\": 1\n",
+		"'k': 0\n\"k\": 1\n",
 		"x: {<<: {a: 1}, <<: {b: 2}}\n",
 	} {
 		err := Decode([]byte(in), new(any))
@@ -49,8 +48,8 @@ func TestDecodeDuplicateKeysAsYAMLv3(t *testing.T) {
 			t.Errorf("Decode(%q) = %v, want one duplicate key problem", in, err)
 		}
 	}
-	err := Decode([]byte("\"s3 cr3t\": 1\n? [s3cr3t]\n: 2\n\"s3 cr3t\": 3\n"), new(any))
-	if err == nil || err.Error() != "line 4: duplicate mapping key, first defined at line 1" {
+	err := Decode([]byte("\"s3 cr3t\": 1\nb: 2\n\"s3 cr3t\": 3\n"), new(any))
+	if err == nil || err.Error() != "line 3: duplicate mapping key, first defined at line 1" {
 		t.Errorf("Decode(odd key) = %v", err)
 	}
 }
@@ -135,27 +134,5 @@ func TestCheckerChargesSkippedMergeKeys(t *testing.T) {
 	c.check(&root, reflect.TypeFor[dest](), nil)
 	if !slices.Equal(c.problems, []string{errTooComplex}) {
 		t.Errorf("problems = %q", c.problems)
-	}
-}
-
-func TestDecodeMergedStructKeys(t *testing.T) {
-	type key struct {
-		ID string `yaml:"id"`
-	}
-	type dest struct {
-		Base  map[key]float64 `yaml:"base"`
-		First map[key]int     `yaml:"first"`
-		M     map[key]int     `yaml:"m"`
-	}
-	const anchors = "base: &b\n  ? {id: a}\n  : 2.5\nfirst: &f\n  ? {id: a}\n  : 4\n"
-	for _, merge := range []string{"*b", "[*b, *f]"} {
-		err := Decode([]byte(anchors+"m:\n  <<: "+merge+"\n"), &dest{})
-		if err == nil || err.Error() != "line 3: cannot unmarshal !!float into int" {
-			t.Errorf("Decode(<<: %s) = %v", merge, err)
-		}
-	}
-	var got dest
-	if err := Decode([]byte(anchors+"m:\n  <<: [*f, *b]\n"), &got); err != nil || got.M[key{"a"}] != 4 {
-		t.Errorf("Decode(shadowed struct key) = %v, %+v", err, got.M)
 	}
 }

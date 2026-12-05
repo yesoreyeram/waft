@@ -61,16 +61,16 @@ func TestDecodeErrorsNeverQuoteInput(t *testing.T) {
 	}{
 		{"custom error", &struct {
 			V leakyUnmarshaler `yaml:"v"`
-		}{}, "\nv: s3cr3t\n", "line 2: invalid value"},
+		}{}, "\nv: s3cr3t\n", "line 2: invalid value for config.leakyUnmarshaler"},
 		{"custom type error", &struct {
 			V leakyTypeError `yaml:"v"`
-		}{}, "\nv: s3cr3t\n", "line 2: invalid value\ninvalid value"},
+		}{}, "\nv: s3cr3t\n", "line 2: invalid value for config.leakyTypeError"},
 		{"self alias", &struct {
 			A any `yaml:"a"`
 		}{}, "a: &s3cr3t [*s3cr3t]\n", "anchor value contains itself"},
 		{"bad base64", &struct {
 			A []byte `yaml:"a"`
-		}{}, "a: !!binary s3cr3t!\n", "invalid value"},
+		}{}, "a: !!binary s3cr3t!\n", "line 1: invalid value for []uint8"},
 		{"second document broken", &testConfig{}, "name: a\n---\n[s3cr3t\n", "only one YAML document is allowed"},
 	}
 	for _, tt := range tests {
@@ -86,40 +86,6 @@ func TestDecodeErrorsNeverQuoteInput(t *testing.T) {
 	}
 	if err := Decode([]byte("a: 1"), (*testConfig)(nil)); err == nil {
 		t.Error("Decode(nil pointer) succeeded")
-	}
-}
-
-func TestSafeProblem(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"line 2: cannot unmarshal !!str `a`b` into int", "line 2: cannot unmarshal !!str into int"},
-		{"line 2: cannot unmarshal !!str `x into y` into int", "line 2: cannot unmarshal !!str into int"},
-		{"line 2: cannot unmarshal !!str `s3cr3t...", "line 2: cannot unmarshal !!str"},
-		{"line 3: field a.b-c_1 already set in type T", "line 3: field a.b-c_1 already set in type T"},
-		{"line 3: field s3 cr3t already set in type T", "line 3: field (name withheld) already set in type T"},
-		{"line 3: field s3cr3t", "line 3: invalid value"},
-		{`line 4: mapping key "k" already defined at line 1`, `line 4: mapping key "k" already defined at line 1`},
-		{"line 4: mapping key s3cr3t already defined at line 1", "line 4: duplicate mapping key, first defined at line 1"},
-		{"line 4: mapping key s3cr3t", "line 4: invalid value"},
-		{"line 5: s3cr3t", "line 5: invalid value"},
-		{"s3cr3t", "invalid value"},
-		{"line 6: " + ErrInvalidSecretRef.Error(), "line 6: " + ErrInvalidSecretRef.Error()},
-		{"line 6: " + errSensitiveNotString, "line 6: " + errSensitiveNotString},
-		// Names not taken from the destination type or the document's keys
-		// may be values echoed by a custom unmarshaler.
-		{"line 2: cannot unmarshal !!str into s3cr3t", "line 2: cannot unmarshal !!str"},
-		{"line 3: field a.b-c_1 not found in type s3cr3t", "line 3: field a.b-c_1 not found"},
-		{"line 3: field s3cr3t not found in type T", "line 3: invalid value"},
-		{"line 4: field a.b-c_1 already set in type T", "line 4: invalid value"},
-		{`line 3: mapping key "s3cr3t" already defined at line 1`, "line 3: duplicate mapping key, first defined at line 1"},
-	}
-	tr := trusted{
-		types: map[string]bool{"int": true, "T": true},
-		keys:  map[string]bool{"3:a.b-c_1": true, "3:s3 cr3t": true, "4:k": true},
-	}
-	for _, tt := range tests {
-		if got := tr.safeProblem(tt.in); got != tt.want {
-			t.Errorf("safeProblem(%q) = %q, want %q", tt.in, got, tt.want)
-		}
 	}
 }
 
