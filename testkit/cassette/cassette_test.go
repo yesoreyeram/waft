@@ -198,6 +198,15 @@ func TestParse(t *testing.T) {
 		{"no method", `{"version":1,"interactions":[{"request":{"url":"http://x"},"response":{"status_code":200}}]}`, "method and url"},
 		{"status", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":42}}]}`, "invalid status"},
 		{"encoding", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","body_encoding":"rot13"},"response":{"status_code":200}}]}`, "unknown body encoding"},
+		{"proto", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"proto":"HTTP/2.0","proto_major":2}}]}`, ""},
+		{"bad proto", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"proto":"HTTP/x"}}]}`, "invalid protocol"},
+		{"proto mismatch", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"proto":"HTTP/1.1","proto_major":2,"proto_minor":0}}]}`, "invalid protocol"},
+		{"version without proto", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"proto_major":1}}]}`, "invalid protocol"},
+		{"status line", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":599,"status":"599 Custom Reason"}}]}`, ""},
+		{"status mismatch", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"status":"404 Not Found"}}]}`, "status line"},
+		{"status no reason", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"status":"200"}}]}`, ""},
+		{"transfer encoding", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"transfer_encoding":["chunked"]}}]}`, ""},
+		{"bad transfer encoding", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"transfer_encoding":[""]}}]}`, "transfer encoding"},
 		{"base64", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"body":"!!","body_encoding":"base64"}}]}`, "invalid base64"},
 	}
 	for _, tt := range tests {

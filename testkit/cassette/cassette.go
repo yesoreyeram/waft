@@ -34,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -467,6 +468,9 @@ func Parse(data []byte) (*Cassette, error) {
 		if in.Response.StatusCode < 100 || in.Response.StatusCode > 999 {
 			return nil, fmt.Errorf("interaction %d: invalid status code %d", i, in.Response.StatusCode)
 		}
+		if err := checkResponseMeta(in.Response); err != nil {
+			return nil, fmt.Errorf("interaction %d: %w", i, err)
+		}
 		if n := in.Response.ContentLength; n != nil && *n < -1 {
 			return nil, fmt.Errorf("interaction %d: invalid content length %d", i, *n)
 		}
@@ -480,6 +484,28 @@ func Parse(data []byte) (*Cassette, error) {
 		}
 	}
 	return &c, nil
+}
+
+// checkResponseMeta rejects response metadata that replay could not serve
+// consistently: a protocol whose name and version disagree, a status line
+// for another code, or an empty transfer coding. Absent fields are fine.
+func checkResponseMeta(r Response) error {
+	if r.Proto == "" {
+		if r.ProtoMajor != 0 || r.ProtoMinor != 0 {
+			return errors.New("invalid protocol: version without a name")
+		}
+	} else if major, minor, ok := http.ParseHTTPVersion(r.Proto); !ok || major != r.ProtoMajor || minor != r.ProtoMinor {
+		return errors.New("invalid protocol: name and version disagree")
+	}
+	if code := strconv.Itoa(r.StatusCode); r.Status != "" && r.Status != code && !strings.HasPrefix(r.Status, code+" ") {
+		return errors.New("status line does not match the status code")
+	}
+	for _, te := range r.TransferEncoding {
+		if te == "" {
+			return errors.New("empty transfer encoding")
+		}
+	}
+	return nil
 }
 
 // readBody reads all of r and closes it once, failing if it is longer than

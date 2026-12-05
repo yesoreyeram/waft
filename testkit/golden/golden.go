@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -33,6 +34,10 @@ import (
 // Dir is the directory, relative to the package under test, that holds
 // golden files.
 const Dir = "testdata"
+
+// MaxFileBytes bounds the size of a golden file that Assert reads, so a
+// stray large file fails the test instead of exhausting memory.
+const MaxFileBytes = 64 << 20
 
 // Option configures one [Assert] call.
 type Option func(*options)
@@ -112,7 +117,24 @@ func readFile(rel string) ([]byte, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return root.ReadFile(rel)
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	tooLarge := fmt.Errorf("%s is larger than %d bytes", filepath.Join(Dir, rel), MaxFileBytes)
+	if info, err := f.Stat(); err == nil && info.Size() > MaxFileBytes {
+		return nil, tooLarge
+	}
+	// The limit also holds if the file grows after Stat.
+	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxFileBytes {
+		return nil, tooLarge
+	}
+	return data, nil
 }
 
 // diff describes the first line where want and got differ, with the line

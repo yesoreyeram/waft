@@ -145,3 +145,23 @@ func TestAssertRejectsSymlinkEscape(t *testing.T) {
 		t.Errorf("file outside testdata = %q, want it unchanged", data)
 	}
 }
+
+func TestAssertBoundsGoldenFileSize(t *testing.T) {
+	inTempDir(t)
+	if err := os.MkdirAll(Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(Path("big"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sparse file larger than the limit: reading it whole would allocate
+	// that much.
+	if err := f.Truncate(MaxFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := assert("big", []byte("x"), false); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("assert = %v, want a size error", err)
+	}
+}
