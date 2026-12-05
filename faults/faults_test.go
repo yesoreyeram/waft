@@ -223,6 +223,22 @@ func TestAsSkipsTypedNil(t *testing.T) {
 	}
 }
 
+func TestAccessors(t *testing.T) {
+	e := faults.New(faults.Limit, "connector.rate_limited", "")
+	if e.ErrorCode() != "connector.rate_limited" || e.ErrorCategory() != "limit" {
+		t.Errorf("accessors = %q, %q", e.ErrorCode(), e.ErrorCategory())
+	}
+	var typedNil *faults.Error
+	if typedNil.ErrorCode() != "" || typedNil.ErrorCategory() != "" {
+		t.Error("accessors on a nil *Error are not empty")
+	}
+	// The interface packages such as obs use to read a classification.
+	var _ interface {
+		ErrorCode() string
+		ErrorCategory() string
+	} = e
+}
+
 func TestPublicMessageNeverLeaks(t *testing.T) {
 	const secret = "token=s3cr3t"
 	errs := []error{

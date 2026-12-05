@@ -15,6 +15,7 @@ Standard library only. Layer 0.
 - `CategoryOf`, `CodeOf`, `IsRetryable`, `PublicMessage`, `HTTPStatus` and `As`, which walk wrapped chains (`%w`, `errors.Join`) and use the outermost `*Error`.
 - `errors.Is(err, template)` matches any `*Error` with the same code.
 - `NewProblem`: RFC 9457 problem details, ready for `encoding/json` under `application/problem+json`.
+- `ErrorCode()` and `ErrorCategory()` accessor methods, so packages that must not import `faults` (such as `obs`, also layer 0) can read a classification through a two-method interface.
 - `slog.LogValuer`, so `slog.Any("err", err)` logs code, category, detail, cause and attributes as a group.
 
 ## Categories

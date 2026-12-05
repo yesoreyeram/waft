@@ -88,6 +88,25 @@ func (e *Error) Error() string {
 	return strings.Join(parts, ": ")
 }
 
+// ErrorCode returns e's code. Together with [Error.ErrorCategory] it lets
+// packages that must not import faults, such as obs, read the
+// classification through a small interface. It is safe on a nil *Error.
+func (e *Error) ErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	return e.Code
+}
+
+// ErrorCategory returns e's category as a string, or "" on a nil *Error.
+// See [Error.ErrorCode].
+func (e *Error) ErrorCategory() string {
+	if e == nil {
+		return ""
+	}
+	return string(e.Category)
+}
+
 // Unwrap returns the cause, so [errors.Is] and [errors.As] see through e.
 func (e *Error) Unwrap() error {
 	if e == nil {
