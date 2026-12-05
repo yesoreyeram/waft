@@ -378,6 +378,33 @@ func TestError(t *testing.T) {
 	}
 }
 
+// TestMaskedUsername checks that a URL whose user name is already a mask
+// still has its password masked.
+func TestMaskedUsername(t *testing.T) {
+	r := newDefault(t)
+	for _, in := range []string{
+		"postgres://[redacted]:hunter2@db/x",
+		"postgres://[redacted:0123abcd]:hunter2@db/x",
+		"postgres://a[redacted]b:hunter2@db/x",
+		"postgres://[redacted][redacted]:hunter2@db/x",
+	} {
+		got := r.String(in)
+		if strings.Contains(got, "hunter2") {
+			t.Errorf("String(%q) = %q: password kept", in, got)
+		}
+		if again := r.String(got); again != got {
+			t.Errorf("String(%q) not idempotent: %q then %q", in, got, again)
+		}
+		if got := r.Error(errors.New("dial " + in)); strings.Contains(got, "hunter2") {
+			t.Errorf("Error(%q) = %q: password kept", in, got)
+		}
+	}
+	// An IPv6 host is not taken for a user name.
+	if in := "http://[::1]:8080/x"; r.String(in) != in {
+		t.Errorf("String(%q) = %q", in, r.String(in))
+	}
+}
+
 func TestIsCardNumber(t *testing.T) {
 	tests := []struct {
 		in   string

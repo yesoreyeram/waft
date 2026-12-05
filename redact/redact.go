@@ -222,12 +222,39 @@ func (r *Redactor) String(s string) string {
 	return s
 }
 
-// Error returns the redacted message of err, or "" if err is nil.
+// Error returns the redacted message of err, or "" if err is nil. If the
+// Error method panics, as it may for a typed nil pointer, Error returns
+// [Mask].
 func (r *Redactor) Error(err error) string {
 	if err == nil {
 		return ""
 	}
-	return r.String(err.Error())
+	return r.String(text(err.Error))
+}
+
+// guard returns f(), or fallback if f panics. Every call into code outside
+// this package (Error, String, Format and LogValue methods, and fmt, which
+// calls them) goes through it, so a panicking method or a typed nil
+// receiver cannot crash the caller or pass on the panic message.
+func guard[T any](f func() T, fallback T) (out T) {
+	defer func() {
+		if recover() != nil {
+			out = fallback
+		}
+	}()
+	return f()
+}
+
+// text returns the string made by f, which calls code outside this
+// package, or [Mask] if f panics. fmt recovers panics in the methods it
+// calls and prints them as "%!v(PANIC=...)"; such text is masked too, so
+// the panic message is never passed on.
+func text(f func() string) string {
+	s := guard(f, Mask)
+	if strings.Contains(s, "(PANIC=") {
+		return Mask
+	}
+	return s
 }
 
 // SensitiveKey reports whether key matches one of the key rules.

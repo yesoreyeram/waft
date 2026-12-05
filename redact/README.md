@@ -18,18 +18,25 @@ error messages before anything leaves the process. Standard library only.
   correlated without being exposed.
 - Redaction is idempotent: text inside an existing mask, or inside a run of
   adjacent masks, is never redacted again, even by custom patterns that match
-  it, while text glued to a mask (`[redacted]hunter2`) still is.
+  it, while text glued to a mask (`[redacted]hunter2`) still is. A URL whose
+  user name is already a mask (`postgres://[redacted]:hunter2@db`) still has
+  its password masked.
 - URLs fail closed: a query or fragment parameter that is not validly
   percent-encoded is masked, since it cannot be checked. Fragments are decoded
   as paths, so a `+` stays a `+`. Userinfo passwords are always masked when
   `secret` rules are enabled; with `WithClasses(redact.ClassPII)` alone they
-  are masked only if they contain personal data.
+  are masked only if they contain personal data. A parameter whose decoded
+  key, or whose decoded `key=value` text as a whole, holds a pattern match is
+  masked entirely, since a `=` may belong to a token
+  (`#Bearer%20abcdefgh==`).
 - Empty groups, which slog handlers omit, stay omitted, even under a
   sensitive key.
 - The slog handler logs errors as their redacted `Error()` text, and other
   values of kind `slog.KindAny` as their checked `%+v` text, so the next
   handler never sees another form of the value such as its `MarshalText` or
-  `MarshalJSON` output.
+  `MarshalJSON` output. A `LogValue`, `Error`, `String` or `Format` method
+  that panics, as one may for a typed nil pointer, is logged as the mask,
+  without the panic message; it never crashes the handler.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.
 

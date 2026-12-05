@@ -34,7 +34,10 @@ func (r *Redactor) Header(h http.Header) http.Header {
 // rules, or if the password contains a pattern match), the username if it
 // contains a pattern match, and the value of every query or fragment
 // parameter whose key is sensitive or whose value contains a pattern match.
-// A parameter value is replaced as a whole. A parameter whose key or value
+// A parameter value is replaced as a whole. A parameter whose decoded key,
+// or whose decoded "key=value" text as a whole, contains a pattern match is
+// replaced entirely: a '=' may be part of a token, such as base64 padding
+// in "#Bearer%20abcdefgh==". A parameter whose key or value
 // is not validly percent-encoded cannot be checked, so it is replaced too:
 // its value, or the whole parameter if the key is malformed. The path is
 // kept as it is. URL returns "" if u is nil.
@@ -73,8 +76,11 @@ func (r *Redactor) URL(u *url.URL) string {
 }
 
 // params redacts an encoded "k=v&k2=v2" parameter list whose components
-// are decoded with unescape. It fails closed: a component that cannot be
-// decoded is masked.
+// are decoded with unescape. A value that is sensitive (by its key or a
+// pattern match) is masked on its own. A key with a pattern match, or a
+// component that matches only as a whole, such as a token split at a
+// padding '=', is masked as a whole. It fails closed: a component that
+// cannot be decoded is masked.
 func (r *Redactor) params(raw string, unescape func(string) (string, error)) string {
 	if raw == "" {
 		return raw
@@ -82,32 +88,27 @@ func (r *Redactor) params(raw string, unescape func(string) (string, error)) str
 	parts := strings.Split(raw, "&")
 	changed := false
 	for i, part := range parts {
-		key, value, hasValue := strings.Cut(part, "=")
-		k, err := unescape(key)
-		if err != nil {
+		key, value, _ := strings.Cut(part, "=")
+		k, kerr := unescape(key)
+		v, verr := unescape(value)
+		switch {
+		case kerr != nil:
 			// The key cannot be checked: mask the whole parameter.
 			parts[i] = r.mask(part)
-			changed = true
+		case r.String(k) != k:
+			parts[i] = r.mask(k)
+		case value == "":
 			continue
-		}
-		if !hasValue {
-			if r.String(k) != k {
-				parts[i] = r.mask(k)
-				changed = true
-			}
-			continue
-		}
-		if value == "" {
-			continue
-		}
-		v, err := unescape(value)
-		if err != nil || r.SensitiveKey(k) || r.String(v) != v {
-			if err != nil {
-				v = value // mask the encoded text when it cannot be decoded
-			}
+		case verr != nil:
+			parts[i] = key + "=" + r.mask(value) // mask the encoded text
+		case r.SensitiveKey(k) || r.String(v) != v:
 			parts[i] = key + "=" + r.mask(v)
-			changed = true
+		case r.String(k+"="+v) != k+"="+v:
+			parts[i] = r.mask(k + "=" + v)
+		default:
+			continue
 		}
+		changed = true
 	}
 	if !changed {
 		return raw

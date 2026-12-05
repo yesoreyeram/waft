@@ -29,6 +29,9 @@ var plantedLines = []string{
 	`access_token: Bearer hunter2abcdefgh`,
 	`password=hunter2[redacted]`,
 	`password=[redacted][redacted:0123abcd]hunter2`,
+	`postgres://[redacted]:hunter2@db/x`,
+	`postgres://[redacted:0123abcd]:hunter2@db/x`,
+	`postgres://x[redacted]:hunter2@db/x`,
 }
 
 func FuzzString(f *testing.F) {
@@ -52,6 +55,8 @@ func FuzzString(f *testing.F) {
 	f.Add("abc", "123", uint8(16))
 	f.Add("[redacted]", "[redacted:0123abcd]", uint8(17))
 	f.Add("abc", "def", uint8(18))
+	f.Add("postgres://[redacted]:", "hunter2@db/x", uint8(19))
+	f.Add("postgres://[redacted:0123abcd]:", "hunter2@db/x", uint8(20))
 	secrets := []string{testJWT, testAWS, testGitHub, testGitPAT, testGitLab, testSlack, testStripe, testGoogle, testSK, testPEM, testCard, "alice@example.com"}
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
@@ -117,6 +122,17 @@ func FuzzString(f *testing.F) {
 				t.Fatalf("secret %q survived in %q", secret, got)
 			}
 
+			// Redacted output with a secret glued to masks on both sides
+			// is redacted again: the masks do not shield the secret.
+			if !strings.Contains(once, secret) {
+				for _, m := range []string{Mask, rd.mask("x")} {
+					in := once + "\n" + m + secret + m + "\n"
+					if got := rd.String(in); strings.Contains(got, secret) {
+						t.Fatalf("secret next to a mask survived in %q: %q", in, got)
+					}
+				}
+			}
+
 			if strings.Contains(before, "hunter2") || strings.Contains(after, "hunter2") {
 				continue
 			}
@@ -140,6 +156,13 @@ func FuzzURL(f *testing.F) {
 	f.Add("https://app.io/cb#Bearer%20abc+def+ghi")
 	f.Add("https://x.io/?q=alice%40example.com%zz")
 	f.Add("https://x.io/?alice%40example.com%zz=1")
+	f.Add("https://app.io/cb#Bearer%20abcdefgh==")
+	f.Add("https://x.io/?Bearer%20abcdefgh==&page=2")
+	f.Add("https://app.io/cb#Bearer%20abcd=efgh&ijkl=mnop==")
+	f.Add("https://x.io/?q=Bearer%20abc%26defghijk%3D%3D")
+	f.Add("https://x.io/?alice%40example.com=1")
+	f.Add("https://%5Bredacted%5D:hunter2@db/x")
+	f.Add("https://%5Bredacted:0123abcd%5D@db/x?[redacted]=" + testJWT)
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
 
@@ -185,6 +208,20 @@ func FuzzURL(f *testing.F) {
 			}
 			if again := rd.URL(back); again != got {
 				t.Fatalf("URL not idempotent for %q:\n once %q\ntwice %q", raw, got, again)
+			}
+
+			// Parameters that glue a secret to a mask, added to the
+			// redacted URL, are redacted again.
+			planted := *back
+			sep := ""
+			if planted.RawQuery != "" {
+				sep = "&"
+			}
+			planted.RawQuery += sep + "x=" + Mask + testJWT + "&" + Mask + testJWT + Mask
+			planted.Fragment += "&" + Mask + "=" + testJWT
+			planted.RawFragment = ""
+			if out := rd.URL(&planted); strings.Count(out, testJWT) > strings.Count(got, testJWT) {
+				t.Fatalf("secret next to a mask survived in %q: %q", planted.String(), out)
 			}
 		}
 	})

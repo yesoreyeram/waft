@@ -331,3 +331,77 @@ func TestHandlerWithEmptyGroupName(t *testing.T) {
 		t.Error("WithGroup(\"\") did not return the handler itself")
 	}
 }
+
+// derefError dereferences its receiver, so a typed nil panics.
+type derefError struct{ msg string }
+
+func (e *derefError) Error() string { return e.msg }
+
+// derefStringer dereferences its receiver, so a typed nil panics.
+type derefStringer struct{ s string }
+
+func (p *derefStringer) String() string { return p.s }
+
+// panicky panics in every method that logging might call.
+type panicky struct{}
+
+func (panicky) Error() string        { panic("boom hunter2") }
+func (panicky) LogValue() slog.Value { panic("boom hunter2") }
+
+type panickyStringer struct{}
+
+func (panickyStringer) String() string { panic("boom hunter2") }
+
+type panickyFormatter struct{}
+
+func (panickyFormatter) Format(fmt.State, rune) { panic("boom hunter2") }
+
+// panickyValuer panics in LogValue only.
+type panickyValuer struct{}
+
+func (panickyValuer) LogValue() slog.Value { panic("boom hunter2") }
+
+// TestUserCodePanics checks every entry point that calls methods of the
+// values it is given: a panic, or a typed nil whose method dereferences its
+// receiver, yields a mask, never the panic or the original value.
+func TestUserCodePanics(t *testing.T) {
+	values := map[string]any{
+		"nil error":       (*derefError)(nil),
+		"nil stringer":    (*derefStringer)(nil),
+		"panicky error":   panicky{},
+		"panicky string":  panickyStringer{},
+		"panicky format":  panickyFormatter{},
+		"panicky valuer":  panickyValuer{},
+		"group of valuer": slog.GroupValue(slog.Any("v", panickyValuer{})),
+	}
+	leaked := func(s string) bool {
+		return strings.Contains(s, "hunter2") || strings.Contains(s, "boom") || strings.Contains(s, "PANIC")
+	}
+	for _, rd := range []*Redactor{newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		for name, v := range values {
+			for _, key := range []string{"v", "token"} {
+				a := slog.Any(key, v)
+				if s := rd.Attr(a).Value.String(); leaked(s) {
+					t.Errorf("%s: Attr(%s) = %q", name, key, s)
+				}
+				var buf bytes.Buffer
+				h := NewHandler(slog.NewJSONHandler(&buf, nil), rd)
+				slog.New(h).Info("m", a)
+				slog.New(h.WithAttrs([]slog.Attr{a})).Info("m")
+				slog.New(h.WithGroup("secret")).Info("m", a)
+				if leaked(buf.String()) {
+					t.Errorf("%s: handler output %s", name, buf.String())
+				}
+			}
+		}
+		for _, err := range []error{(*derefError)(nil), panicky{}} {
+			if got := rd.Error(err); got != Mask {
+				t.Errorf("Error(%T) = %q, want %q", err, got, Mask)
+			}
+		}
+	}
+	// A typed nil error is passed on as a mask, the way a panic is.
+	if v := newDefault(t).Attr(slog.Any("err", (*derefError)(nil))).Value; v.String() != Mask {
+		t.Errorf("Attr(nil error) = %q, want %q", v.String(), Mask)
+	}
+}

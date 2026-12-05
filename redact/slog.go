@@ -7,7 +7,10 @@ import (
 )
 
 // Attr returns a redacted copy of a; a itself is not changed. It resolves
-// [slog.LogValuer] values first. Then:
+// [slog.LogValuer] values first. Every method of a value that Attr calls
+// (LogValue, Error, String, Format) is guarded: if it panics, as it may for
+// a typed nil pointer, the value is replaced with the mask, and the panic
+// message is not passed on. Then:
 //
 //   - if the key is sensitive, the whole value (a group included) is
 //     replaced with the mask;
@@ -29,12 +32,12 @@ func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	v := a.Value.Resolve()
+	v := resolve(a.Value)
 	if isEmptyGroup(v) {
 		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
 	}
 	if r.SensitiveKey(a.Key) {
-		return slog.String(a.Key, r.mask(v.String()))
+		return slog.String(a.Key, r.mask(text(v.String)))
 	}
 	return slog.Attr{Key: a.Key, Value: r.value(v)}
 }
@@ -59,12 +62,12 @@ func (r *Redactor) value(v slog.Value) slog.Value {
 			// Always pass on the checked message: the next handler
 			// might log another form of the error, such as its
 			// MarshalText or MarshalJSON output.
-			return slog.StringValue(r.String(err.Error()))
+			return slog.StringValue(r.String(text(err.Error)))
 		}
 		// Pass on only the checked text, never the value itself: the next
 		// handler might log another form of it, such as its MarshalJSON or
 		// MarshalText output.
-		s := fmt.Sprintf("%+v", v.Any())
+		s := text(func() string { return fmt.Sprintf("%+v", v.Any()) })
 		if r.String(s) != s {
 			return slog.StringValue(r.mask(s))
 		}
@@ -136,13 +139,29 @@ func (h *Handler) attr(a slog.Attr) slog.Attr {
 		return a // the zero Attr tells handlers to omit it
 	}
 	if h.maskAll {
-		v := a.Value.Resolve()
+		v := resolve(a.Value)
 		if isEmptyGroup(v) {
 			return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
 		}
-		return slog.String(a.Key, h.r.mask(v.String()))
+		return slog.String(a.Key, h.r.mask(text(v.String)))
 	}
 	return h.r.Attr(a)
+}
+
+// resolve is like [slog.Value.Resolve], but a LogValue method that panics,
+// or a chain of more than 100 LogValuers, gives [Mask] instead of an error
+// value that holds the panic and a stack trace.
+func resolve(v slog.Value) slog.Value {
+	for range 100 {
+		if v.Kind() != slog.KindLogValuer {
+			return v
+		}
+		v = guard(v.LogValuer().LogValue, slog.StringValue(Mask))
+	}
+	if v.Kind() == slog.KindLogValuer {
+		return slog.StringValue(Mask)
+	}
+	return v
 }
 
 // isEmptyGroup reports whether the resolved value v is a group with no

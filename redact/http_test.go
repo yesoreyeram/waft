@@ -62,6 +62,12 @@ func TestURL(t *testing.T) {
 		{"malformed key", "https://x.io/?alice%40example.com%zz=1&page=2", "https://x.io/?[redacted]&page=2"},
 		{"malformed key no value", "https://x.io/?%zz=&page=2", "https://x.io/?[redacted]&page=2"},
 		{"malformed bare", "https://x.io/?alice%40example.com%zz&page=2", "https://x.io/?[redacted]&page=2"},
+		// A padding '=' splits a token into a key and a value: the key
+		// is checked too, and the whole parameter masked.
+		{"padded bearer fragment", "https://app.io/cb#Bearer%20abcdefgh==&state=s", "https://app.io/cb#[redacted]&state=s"},
+		{"padded bearer query", "https://x.io/?Bearer%20abcdefgh==&page=2", "https://x.io/?[redacted]&page=2"},
+		{"key pattern with value", "https://x.io/?alice%40example.com=1&page=2", "https://x.io/?[redacted]&page=2"},
+		{"whole parameter pattern", "https://x.io/?secret%22=hunter2&page=2", "https://x.io/?[redacted]&page=2"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

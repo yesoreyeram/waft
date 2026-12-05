@@ -19,7 +19,9 @@ import (
 //   - "url-credentials": the password in scheme://user:password@host
 //     ([ClassSecret]). As in [net/url], the user information ends at the
 //     last '@' before the path, query or fragment, so both the user name
-//     and the password may contain '@'.
+//     and the password may contain '@'. A user name that is already a mask,
+//     such as "[redacted]" or "[redacted:0123abcd]", does not hide the
+//     password after it.
 //   - "assignment": the value in password=..., "token": "...", api_key: ...
 //     and similar, on the same line as the key ([ClassSecret]). Quotes
 //     around a value are kept. A quoted value may contain backslash-escaped
@@ -66,9 +68,12 @@ func DefaultRules() Rules {
 				Prefilter: containsAny("PRIVATE KEY-----"),
 			},
 			{
-				Name:      "url-credentials",
-				Class:     ClassSecret,
-				Regexp:    regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s:/?#[]*:([^\s/?#]+)@`),
+				Name:  "url-credentials",
+				Class: ClassSecret,
+				// The user name may hold complete masks, whose ':' is not the
+				// password separator, but no other '[', so an IPv6 host such
+				// as [::1] is not taken for a user name.
+				Regexp:    regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s:/?#[]|\[redacted(?::[0-9a-f]{8})?\])*:([^\s/?#]+)@`),
 				Prefilter: containsAny("://"),
 			},
 			{

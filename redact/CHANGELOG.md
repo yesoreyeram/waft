@@ -29,3 +29,13 @@ All notable changes to this module are documented here. The format follows
   malformed). Fragment parameters are decoded as paths, keeping `+`. Userinfo
   passwords are masked whenever `ClassSecret` rules are enabled, otherwise
   only if they contain a pattern match.
+  A query or fragment parameter whose decoded key, or whose decoded
+  `key=value` text as a whole, holds a pattern match is masked entirely, so a
+  token split at a padding `=` (`#Bearer%20abcdefgh==`) is caught.
+- The `url-credentials` pattern accepts complete masks in the user name, so
+  `postgres://[redacted]:hunter2@db/x` (also with a hashed mask) still has its
+  password masked.
+- Calls into code outside the package (`Error`, `String`, `Format` and
+  `LogValue` methods) are guarded in `Error`, `Attr` and `Handler`: a method
+  that panics, as one may for a typed nil pointer, yields the mask, with no
+  panic message or stack trace.
