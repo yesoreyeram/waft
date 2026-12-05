@@ -26,9 +26,9 @@ import (
 // faultErr mimics an error with a stable code and category.
 type faultErr struct{ code, category string }
 
-func (e faultErr) Error() string    { return "fault " + e.code }
-func (e faultErr) Code() string     { return e.code }
-func (e faultErr) Category() string { return e.category }
+func (e faultErr) Error() string         { return "fault " + e.code }
+func (e faultErr) ErrorCode() string     { return e.code }
+func (e faultErr) ErrorCategory() string { return e.category }
 
 func setupMemory(t *testing.T, cfg Config) (*Providers, *tracetest.InMemoryExporter, *sdkmetric.ManualReader) {
 	t.Helper()

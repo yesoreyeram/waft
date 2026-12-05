@@ -91,9 +91,9 @@ func ExampleSetup() {
 // of the faults module.
 type codedError struct{}
 
-func (codedError) Error() string    { return "rate limited" }
-func (codedError) Code() string     { return "connector.rate_limited" }
-func (codedError) Category() string { return "limit" }
+func (codedError) Error() string         { return "rate limited" }
+func (codedError) ErrorCode() string     { return "connector.rate_limited" }
+func (codedError) ErrorCategory() string { return "limit" }
 
 func ExampleEnd() {
 	spans := tracetest.NewInMemoryExporter()

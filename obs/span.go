@@ -13,13 +13,13 @@ import (
 // coder is implemented by errors that carry a stable code.
 type coder interface {
 	error
-	Code() string
+	ErrorCode() string
 }
 
 // categorizer is implemented by errors that carry a category.
 type categorizer interface {
 	error
-	Category() string
+	ErrorCategory() string
 }
 
 // StartSpan starts a span named name as a child of the span in ctx, with
@@ -41,7 +41,7 @@ func StartSpan(ctx context.Context, tracer trace.Tracer, name string, attrs ...a
 // End ends span. When err is not nil it first records err as a span event,
 // sets the span status to Error, and adds [AttrErrorCode] and
 // [AttrErrorCategory] when err, or an error it wraps, has a
-// Code() string or Category() string method. A nil err leaves the status
+// ErrorCode() string or ErrorCategory() string method. A nil err leaves the status
 // unset, as the OpenTelemetry conventions recommend.
 func End(span trace.Span, err error) {
 	if err != nil {
@@ -66,11 +66,11 @@ func RecordError(span trace.Span, err error) {
 // errorAttrs returns the code and category attributes of err, if any.
 func errorAttrs(err error) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
-	if c, ok := errors.AsType[coder](err); ok && c.Code() != "" {
-		attrs = append(attrs, attribute.String(AttrErrorCode, c.Code()))
+	if c, ok := errors.AsType[coder](err); ok && c.ErrorCode() != "" {
+		attrs = append(attrs, attribute.String(AttrErrorCode, c.ErrorCode()))
 	}
-	if c, ok := errors.AsType[categorizer](err); ok && c.Category() != "" {
-		attrs = append(attrs, attribute.String(AttrErrorCategory, c.Category()))
+	if c, ok := errors.AsType[categorizer](err); ok && c.ErrorCategory() != "" {
+		attrs = append(attrs, attribute.String(AttrErrorCategory, c.ErrorCategory()))
 	}
 	return attrs
 }
