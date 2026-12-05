@@ -14,9 +14,26 @@ import (
 // Mask replaces redacted text when no hash key is configured.
 const Mask = "[redacted]"
 
-// maskPrefix starts every replacement, hashed or not. Text that already
-// starts with it is never redacted again.
+// maskPrefix starts every replacement, hashed or not.
 const maskPrefix = "[redacted"
+
+// isMask reports whether s is a complete replacement: [Mask] or a hashed
+// mask "[redacted:" followed by 8 lower-case hex digits and "]". Such text
+// is never redacted again, so redaction is idempotent, hashed or not.
+func isMask(s string) bool {
+	if s == Mask {
+		return true
+	}
+	if len(s) != len(maskPrefix)+10 || !strings.HasPrefix(s, maskPrefix+":") || s[len(s)-1] != ']' {
+		return false
+	}
+	for _, c := range []byte(s[len(maskPrefix)+1 : len(s)-1]) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // Class is a classification tag carried by every rule.
 type Class string
@@ -44,9 +61,9 @@ type KeyRule struct {
 
 // PatternRule finds sensitive values inside free text.
 //
-// If Regexp has a capturing group, only the text of the first group is
-// replaced, which keeps context such as "Bearer " or "password=". Otherwise
-// the whole match is replaced.
+// If Regexp has capturing groups, only the text of the first group that
+// took part in the match is replaced, which keeps context such as "Bearer "
+// or "password=". Otherwise the whole match is replaced.
 type PatternRule struct {
 	// Name identifies the rule, for example "jwt".
 	Name string
@@ -117,7 +134,9 @@ type Redactor struct {
 // New builds a Redactor from rules. It returns an error if a key rule has an
 // empty name, a pattern rule has no Regexp, the hash key is empty or no
 // class is given to [WithClasses]. The rules are copied, so later changes to
-// them do not affect the Redactor.
+// them do not affect the Redactor. That includes each Regexp: the Redactor
+// keeps its own copy, made with the matching mode (see
+// [regexp.Regexp.Longest]) the original has when New is called.
 func New(rules Rules, opts ...Option) (*Redactor, error) {
 	var o options
 	for _, opt := range opts {
@@ -146,6 +165,11 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 			return nil, fmt.Errorf("redact: pattern rule %d (%q) has no regexp", i, p.Name)
 		}
 		if keep(p.Class) {
+			// A shallow copy, as the deprecated Regexp.Copy made: it
+			// keeps the matching mode, and a later Longest call on the
+			// caller's Regexp does not reach it.
+			re := *p.Regexp
+			p.Regexp = &re
 			r.patterns = append(r.patterns, p)
 		}
 	}
@@ -193,14 +217,17 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 	last := 0
 	for _, m := range matches {
 		start, end := m[0], m[1]
-		if len(m) >= 4 {
-			start, end = m[2], m[3]
+		for g := 2; g < len(m); g += 2 {
+			if m[g] >= 0 {
+				start, end = m[g], m[g+1]
+				break
+			}
 		}
 		if start < 0 || start == end {
 			continue
 		}
 		text := s[start:end]
-		if strings.HasPrefix(text, maskPrefix) || (p.Check != nil && !p.Check(text)) {
+		if isMask(text) || (p.Check != nil && !p.Check(text)) {
 			continue
 		}
 		b.WriteString(s[last:start])
@@ -214,8 +241,12 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 	return b.String()
 }
 
-// mask returns the replacement for a sensitive value.
+// mask returns the replacement for a sensitive value. A value that already
+// is a mask is returned as it is, so a hashed mask is never hashed again.
 func (r *Redactor) mask(value string) string {
+	if isMask(value) {
+		return value
+	}
 	if r.hashKey == nil {
 		return Mask
 	}

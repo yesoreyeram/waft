@@ -18,9 +18,11 @@ import (
 //   - "private-key": PEM private key blocks ([ClassSecret]).
 //   - "url-credentials": the password in scheme://user:password@host
 //     ([ClassSecret]).
-//   - "bearer": the token after "Bearer " ([ClassSecret]).
+//   - "bearer": the token after "Bearer " on the same line ([ClassSecret]).
 //   - "assignment": the value in password=..., "token": "...", api_key: ...
-//     and similar ([ClassSecret]).
+//     and similar, on the same line as the key ([ClassSecret]). Quotes
+//     around a value are kept. A quoted value may contain backslash-escaped
+//     quotes; one that is not closed is replaced up to the end of the line.
 //   - "jwt": JSON Web Tokens ([ClassSecret]).
 //   - "api-key": well-known key shapes from AWS, GitHub, GitLab, Slack,
 //     Stripe, Google and "sk-" style keys ([ClassSecret]).
@@ -66,14 +68,14 @@ func DefaultRules() Rules {
 			{
 				Name:      "bearer",
 				Class:     ClassSecret,
-				Regexp:    regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9\-._~+/]{8,}=*)`),
+				Regexp:    regexp.MustCompile(`(?i)\bbearer[ \t]+([A-Za-z0-9\-._~+/]{8,}=*)`),
 				Prefilter: containsAnyFold("bearer"),
 			},
 			{
 				Name:  "assignment",
 				Class: ClassSecret,
 				Regexp: regexp.MustCompile(`(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)` +
-					`["']?\s*[=:]\s*("[^"]*"|'[^']*'|["']?[^\s"',;&}]+)`),
+					`["']?[ \t]*[=:][ \t]*(?:"((?:[^"\\\n]|\\.)*\\?)"?|'((?:[^'\\\n]|\\.)*\\?)'?|([^\s"',;&}]+))`),
 				Prefilter: containsAnyFold("pass", "secret", "token", "key"),
 			},
 			{

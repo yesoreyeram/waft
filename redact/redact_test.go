@@ -3,6 +3,9 @@ package redact
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -78,6 +81,7 @@ func TestString(t *testing.T) {
 		{"bearer", "Authorization: Bearer abcdef0123456789", "Authorization: Bearer [redacted]"},
 		{"bearer lower case", "bearer abcdef0123456789xyz", "bearer [redacted]"},
 		{"bearer too short", "bearer abc", "bearer abc"},
+		{"bearer next line", "bearer\npassword=hunter2", "bearer\npassword=[redacted]"},
 		{"jwt", "token " + testJWT + " end", "token [redacted] end"},
 		{"aws", "key " + testAWS, "key [redacted]"},
 		{"github", "use " + testGitHub, "use [redacted]"},
@@ -98,11 +102,22 @@ func TestString(t *testing.T) {
 		{"card too long", "id 41111111111111111111111", "id 41111111111111111111111"},
 		{"url credentials", "dial postgres://app:hunter2@db:5432/x failed", "dial postgres://app:[redacted]@db:5432/x failed"},
 		{"assignment", "password=hunter2 user=bob", "password=[redacted] user=bob"},
-		{"assignment json", `{"client_secret": "s3cr3t", "id": 1}`, `{"client_secret": [redacted], "id": 1}`},
-		{"assignment single quotes", "api_key: 'abc def'", "api_key: [redacted]"},
-		{"assignment unclosed quote", `token="abc`, `token=[redacted]`},
+		{"assignment json", `{"client_secret": "s3cr3t", "id": 1}`, `{"client_secret": "[redacted]", "id": 1}`},
+		{"assignment single quotes", "api_key: 'abc def'", "api_key: '[redacted]'"},
+		{"assignment unclosed quote", `token="abc`, `token="[redacted]`},
 		{"not assignment", "max_tokens=500 tokens: 3", "max_tokens=500 tokens: 3"},
 		{"already masked", "password=[redacted]", "password=[redacted]"},
+		{"already hash masked", "password=[redacted:0123abcd]", "password=[redacted:0123abcd]"},
+		{"already masked quoted", `{"password": "[redacted]"}`, `{"password": "[redacted]"}`},
+		{"mask prefix bypass", "password=[redacted]hunter2", "password=[redacted]"},
+		{"bad hash mask", "password=[redacted:0123ABCD]", "password=[redacted]"},
+		{"mask prefix only", "password=[redacted", "password=[redacted]"},
+		{"assignment escaped quote", `{"password": "abc\"hunter2", "id": 1}`, `{"password": "[redacted]", "id": 1}`},
+		{"assignment escaped single quote", `secret='it\'s hunter2' ok`, `secret='[redacted]' ok`},
+		{"assignment unterminated", "password=\"abc hunter2\nnext line", "password=\"[redacted]\nnext line"},
+		{"assignment unterminated backslash", `token="abc\`, `token="[redacted]`},
+		{"assignment quoted then text", `token:""0 secret="a"b`, `token:""0 secret="[redacted]"b`},
+		{"assignment next line", "password=\nhunter2", "password=\nhunter2"},
 		{"several", "a@b.io and c@d.io", "[redacted] and [redacted]"},
 	}
 	for _, tt := range tests {
@@ -122,6 +137,42 @@ func TestStringIdempotent(t *testing.T) {
 		if twice := r.String(once); twice != once {
 			t.Errorf("not idempotent:\n once %q\ntwice %q", once, twice)
 		}
+	}
+}
+
+func TestHashIdempotent(t *testing.T) {
+	r := newDefault(t, WithHashKey([]byte("k")))
+	h := r.Header(http.Header{"Authorization": {"Bearer abc"}})
+	if again := r.Header(h); again.Get("Authorization") != h.Get("Authorization") {
+		t.Errorf("Header rehashed: %q -> %q", h.Get("Authorization"), again.Get("Authorization"))
+	}
+	a := r.Attr(slog.String("password", "hunter2"))
+	if again := r.Attr(a); again.Value.String() != a.Value.String() {
+		t.Errorf("Attr rehashed: %q -> %q", a.Value, again.Value)
+	}
+	u, _ := url.Parse("https://u:pw@x.io/?token=abc#password=x")
+	once := r.URL(u)
+	back, err := url.Parse(once)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if twice := r.URL(back); twice != once {
+		t.Errorf("URL rehashed: %q -> %q", once, twice)
+	}
+}
+
+func TestRegexpCopied(t *testing.T) {
+	re := regexp.MustCompile(`q|qr`)
+	longest := regexp.MustCompile(`z|zw`)
+	longest.Longest()
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "x", Regexp: re}, {Name: "y", Regexp: longest}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.Longest()
+	// "x" keeps leftmost-first matching; "y" keeps the Longest set before New.
+	if got, want := r.String("qr zw"), "[redacted]r [redacted]"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
