@@ -23,9 +23,7 @@ func ExampleAssert() {
 	defer os.Chdir(wd)
 	os.Chdir(dir)
 
-	golden.Update = true
-	golden.Assert(tb{}, "report", []byte("total: 3\n"))
-	golden.Update = false
+	golden.Assert(tb{}, "report", []byte("total: 3\n"), golden.Update(true))
 
 	golden.Assert(tb{}, "report", []byte("total: 3\n")) // matches: no output
 	golden.Assert(tb{}, "report", []byte("total: 4\n"))

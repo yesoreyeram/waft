@@ -2,6 +2,7 @@ package cassette
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // server echoes the method and body and sets a cookie.
@@ -607,5 +609,173 @@ func TestRecordBudget(t *testing.T) {
 	}
 	if info, err := os.Stat(rec.path); err != nil || info.Size() != rec.size {
 		t.Errorf("cassette is %v bytes (%v), budget counted %d", info.Size(), err, rec.size)
+	}
+}
+
+func TestEmptyMethodIsGET(t *testing.T) {
+	srv := server(t)
+	path := filepath.Join(t.TempDir(), "c.json")
+	rec, err := New(Options{Path: path, Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"", "GET"} {
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Method = method
+		resp, err := rec.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("record %q: %v", method, err)
+		}
+		resp.Body.Close()
+		if req.Method != method {
+			t.Errorf("caller's request method changed to %q", req.Method)
+		}
+	}
+	if got := rec.interactions[0].Request.Method; got != "GET" {
+		t.Errorf("recorded method = %q, want GET", got)
+	}
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatalf("replay cassette recorded with an empty method: %v", err)
+	}
+	for _, method := range []string{"GET", ""} {
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Method = method
+		resp, err := play.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("replay %q: %v", method, err)
+		}
+		resp.Body.Close()
+		if req.Method != method {
+			t.Errorf("caller's request method changed to %q", req.Method)
+		}
+	}
+}
+
+// pipeBody is a request body that blocks until written to or closed, and
+// counts its Close calls.
+type pipeBody struct {
+	*io.PipeReader
+	closes int
+}
+
+func (b *pipeBody) Close() error {
+	b.closes++
+	return b.PipeReader.Close()
+}
+
+func TestRequestBodyReadHonoursContext(t *testing.T) {
+	for _, mode := range []Mode{Record, Replay} {
+		t.Run(mode.String(), func(t *testing.T) {
+			path := writeCassette(t, `{"version":1,"interactions":[]}`)
+			rt, err := New(Options{Path: path, Mode: mode, Transport: funcTransport(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("must not be called")
+			})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			body := &pipeBody{PipeReader: pr}
+			ctx, cancel := context.WithCancel(context.Background())
+			req, err := http.NewRequestWithContext(ctx, "POST", "http://x", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := rt.RoundTrip(req)
+				done <- err
+			}()
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("err = %v, want context.Canceled", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("RoundTrip blocked after the context was cancelled")
+			}
+			if body.closes != 1 {
+				t.Errorf("request body closed %d times, want 1", body.closes)
+			}
+		})
+	}
+}
+
+func TestReplayHonoursContext(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://x/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := play.RoundTrip(req); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled request: err = %v, want context.Canceled", err)
+	}
+	if _, body, err := do(t, play, "GET", "http://x/a", "", nil); err != nil || body != "ok" {
+		t.Errorf("interaction not available after a cancelled request: %q, %v", body, err)
+	}
+}
+
+func TestReplayProtoAndUncompressed(t *testing.T) {
+	next := funcTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200, Proto: "HTTP/2.0", ProtoMajor: 2, ProtoMinor: 0,
+			Uncompressed: true, Header: http.Header{}, Body: http.NoBody, Request: r,
+		}, nil
+	})
+	path := filepath.Join(t.TempDir(), "c.json")
+	rec, err := New(Options{Path: path, Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := do(t, rec, "GET", "http://x", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := do(t, play, "GET", "http://x", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Proto != "HTTP/2.0" || resp.ProtoMajor != 2 || resp.ProtoMinor != 0 || !resp.Uncompressed {
+		t.Errorf("replayed %s %d.%d uncompressed=%v, want HTTP/2.0 2.0 uncompressed=true",
+			resp.Proto, resp.ProtoMajor, resp.ProtoMinor, resp.Uncompressed)
+	}
+
+	// A cassette without these fields replays as HTTP/1.1, not uncompressed.
+	legacy := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200}}]}`)
+	play, err = New(Options{Path: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err = do(t, play, "GET", "http://x/a", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Proto != "HTTP/1.1" || resp.ProtoMajor != 1 || resp.ProtoMinor != 1 || resp.Uncompressed {
+		t.Errorf("legacy replayed %s %d.%d uncompressed=%v, want HTTP/1.1 1.1 uncompressed=false",
+			resp.Proto, resp.ProtoMajor, resp.ProtoMinor, resp.Uncompressed)
 	}
 }

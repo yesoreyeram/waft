@@ -53,26 +53,24 @@ client := &http.Client{Transport: rt}
 - A request without an unused match fails with an error naming method, URL and body hash.
 - The values of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and any names in `Options.RedactHeaders` are written as `[redacted]`.
 - Bodies are bounded (`Options.MaxBodyBytes`, default 10 MiB) in both modes. Text bodies are stored as text, binary bodies as base64. The original `Content-Length` is kept, so HEAD responses replay faithfully.
-- Response trailers are recorded and replayed, redacted like headers.
+- Response trailers are recorded and replayed, redacted like headers. So are the protocol (`Proto`, `ProtoMajor`, `ProtoMinor`) and `Uncompressed`; cassettes without them replay as HTTP/1.1, not uncompressed.
+- An empty request method is recorded and matched as `GET`, as in `net/http`.
+- A cancelled request context stops reading the request body and fails a replay without using up its interaction.
 - `Save` replaces the file atomically and is safe to call concurrently. It refuses to write a cassette larger than replay reads (256 MiB). In record mode, a request whose interaction would push the cassette past that limit fails instead of being kept.
 
 ## Golden files
 
-Bind the flag once in the test binary, then call `golden.Assert`:
+Define the flag in the test binary and pass it to `golden.Assert`:
 
 ```go
-func TestMain(m *testing.M) {
-	flag.BoolVar(&golden.Update, "update", false, "rewrite golden files")
-	flag.Parse()
-	os.Exit(m.Run())
-}
+var update = flag.Bool("update", false, "rewrite golden files")
 
 func TestRender(t *testing.T) {
-	golden.Assert(t, "render/basic", render()) // testdata/render/basic.golden
+	golden.Assert(t, "render/basic", render(), golden.Update(*update)) // testdata/render/basic.golden
 }
 ```
 
-`go test ./... -update` rewrites the files. Importing `golden` registers no flags by itself. Files are read and written through an `os.Root` on `testdata`, so a symlink pointing outside `testdata` is an error.
+`go test ./... -update` rewrites the files. The package has no global state and registers no flags. Files are read and written through an `os.Root` on `testdata`, so a symlink pointing outside `testdata` is an error.
 
 ## Non-goals
 

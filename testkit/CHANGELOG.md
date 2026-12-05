@@ -8,5 +8,5 @@ All notable changes to this module are documented here. The format follows [Keep
 
 - `Clock` interface with `RealClock` and a deterministic, concurrency-safe `FakeClock`.
 - `CheckGoroutines` goroutine leak check.
-- `cassette`: HTTP record and replay `http.RoundTripper` with header and trailer redaction, and a record-time size budget matching the cassette file limit.
-- `golden`: golden file assertions with an `-update` flag bound by the test binary; files are accessed through `os.Root`, so symlinks cannot escape `testdata`.
+- `cassette`: HTTP record and replay `http.RoundTripper` with header and trailer redaction, and a record-time size budget matching the cassette file limit. Cassettes keep the response protocol and `Uncompressed` (optional `proto`, `proto_major`, `proto_minor` and `uncompressed` fields; absent means HTTP/1.1). An empty method is treated as `GET`, and request contexts are honoured while reading bodies and replaying.
+- `golden`: golden file assertions; the test binary owns the `-update` flag and passes it with `golden.Update(*update)`, so the package has no global state. Files are accessed through `os.Root`, so symlinks cannot escape `testdata`.

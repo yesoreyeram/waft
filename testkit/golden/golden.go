@@ -2,21 +2,21 @@
 // testdata, and rewrites them when asked.
 //
 // [Assert] reads testdata/<name>.golden and fails the test if it differs from
-// the output. To rewrite golden files, a test binary defines an -update flag
-// bound to [Update], once, in its TestMain:
+// the output. To rewrite golden files, the test binary defines an -update
+// flag and passes it to Assert with [Update]:
 //
-//	func TestMain(m *testing.M) {
-//		flag.BoolVar(&golden.Update, "update", false, "rewrite golden files")
-//		flag.Parse()
-//		os.Exit(m.Run())
+//	var update = flag.Bool("update", false, "rewrite golden files")
+//
+//	func TestRender(t *testing.T) {
+//		golden.Assert(t, "render", render(), golden.Update(*update))
 //	}
 //
 // and then runs:
 //
 //	go test ./... -run TestRender -update
 //
-// The flag lives in the test binary, not in this package, so importing
-// golden never registers flags or has other side effects.
+// The flag lives in the test binary, not in this package: golden has no
+// package-level state, and importing it never registers flags.
 package golden
 
 import (
@@ -30,25 +30,37 @@ import (
 	"testing"
 )
 
-// Update makes [Assert] write the output to the golden file instead of
-// comparing. Bind it to a flag in the test binary, as shown in the package
-// documentation. It is the only package-level variable in testkit and only
-// the test binary's flag parsing should set it.
-var Update bool
-
 // Dir is the directory, relative to the package under test, that holds
 // golden files.
 const Dir = "testdata"
 
+// Option configures one [Assert] call.
+type Option func(*options)
+
+type options struct {
+	update bool
+}
+
+// Update makes [Assert] write the output to the golden file instead of
+// comparing when on is true. Pass the value of the test binary's -update
+// flag, as shown in the package documentation.
+func Update(on bool) Option {
+	return func(o *options) { o.update = on }
+}
+
 // Assert compares got with the golden file testdata/<name>.golden and
-// reports a difference with t.Errorf. If [Update] is true it writes got to
+// reports a difference with t.Errorf. With [Update](true) it writes got to
 // the file instead. name may contain slashes to use subdirectories, but it
 // must be a relative path that stays inside testdata. Golden files are read
 // and written through an [os.Root], so a symlink that points outside
 // testdata is an error, not a way out.
-func Assert(t testing.TB, name string, got []byte) {
+func Assert(t testing.TB, name string, got []byte, opts ...Option) {
 	t.Helper()
-	if err := assert(name, got, Update); err != nil {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if err := assert(name, got, o.update); err != nil {
 		t.Errorf("golden: %v", err)
 	}
 }

@@ -7,7 +7,8 @@
 // writes them to the cassette. In [Replay] mode it never touches the network:
 // it answers each request with the first unused recorded interaction that has
 // the same method, URL and request body hash, and returns an error if there
-// is none.
+// is none. An empty method means GET, as in net/http. Both modes honour the
+// request's context.
 //
 // Credentials never reach the cassette. The values of the headers
 // Authorization, Proxy-Authorization, Cookie, Set-Cookie and X-Api-Key, and
@@ -20,6 +21,7 @@ package cassette
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -167,10 +169,16 @@ func New(opts Options) (*Transport, error) {
 }
 
 // RoundTrip records or replays req, depending on the mode.
+// An empty method means GET, as in net/http. Reading the request body
+// stops when req's context is cancelled.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	body, err := readBody(req.Body, t.maxBody)
+	body, err := readBody(req.Context(), req.Body, t.maxBody)
 	if err != nil {
 		return nil, fmt.Errorf("cassette: request body: %w", err)
+	}
+	if req.Method == "" {
+		req = req.Clone(req.Context()) // never change the caller's request
+		req.Method = http.MethodGet
 	}
 	if t.mode == Replay {
 		return t.replay(req, body)
@@ -250,7 +258,7 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
-	respBody, err := readBody(resp.Body, t.maxBody) // closes resp.Body
+	respBody, err := readBody(req.Context(), resp.Body, t.maxBody) // closes resp.Body
 	if err != nil {
 		return nil, fmt.Errorf("cassette: response body: %w", err)
 	}
@@ -266,6 +274,10 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 		},
 		Response: Response{
 			StatusCode:    resp.StatusCode,
+			Proto:         resp.Proto,
+			ProtoMajor:    resp.ProtoMajor,
+			ProtoMinor:    resp.ProtoMinor,
+			Uncompressed:  resp.Uncompressed,
 			Header:        t.redactHeader(resp.Header),
 			ContentLength: &contentLength,
 		},
@@ -288,6 +300,9 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 }
 
 func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err // like a real transport; the interaction stays unused
+	}
 	method, url, sum := req.Method, req.URL.String(), hash(body)
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -306,17 +321,22 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 		if in.Response.ContentLength != nil {
 			contentLength = *in.Response.ContentLength
 		}
+		proto, major, minor := in.Response.Proto, in.Response.ProtoMajor, in.Response.ProtoMinor
+		if proto == "" { // recorded before the protocol was kept
+			proto, major, minor = "HTTP/1.1", 1, 1
+		}
 		t.used[i] = true
 		return &http.Response{
 			Status:        fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode)),
 			StatusCode:    in.Response.StatusCode,
-			Proto:         "HTTP/1.1",
-			ProtoMajor:    1,
-			ProtoMinor:    1,
+			Proto:         proto,
+			ProtoMajor:    major,
+			ProtoMinor:    minor,
 			Header:        in.Response.Header.Clone(),
 			Trailer:       in.Response.Trailer.Clone(),
 			Body:          io.NopCloser(bytes.NewReader(respBody)),
 			ContentLength: contentLength,
+			Uncompressed:  in.Response.Uncompressed,
 			Request:       req,
 		}, nil
 	}
@@ -366,8 +386,17 @@ type Request struct {
 
 // Response is a recorded HTTP response.
 type Response struct {
-	StatusCode int         `json:"status_code"`
-	Header     http.Header `json:"header,omitempty"`
+	StatusCode int `json:"status_code"`
+	// Proto, ProtoMajor and ProtoMinor are the protocol of the response,
+	// for example "HTTP/2.0", 2 and 0. If Proto is absent, replay uses
+	// HTTP/1.1.
+	Proto      string `json:"proto,omitempty"`
+	ProtoMajor int    `json:"proto_major,omitempty"`
+	ProtoMinor int    `json:"proto_minor,omitempty"`
+	// Uncompressed reports that the transport decompressed the body, as
+	// [http.Response.Uncompressed]. The recorded body is the decompressed one.
+	Uncompressed bool        `json:"uncompressed,omitempty"`
+	Header       http.Header `json:"header,omitempty"`
 	// Body is the response body, as text or base64 (see BodyEncoding).
 	Body string `json:"body,omitempty"`
 	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
@@ -418,15 +447,23 @@ func Parse(data []byte) (*Cassette, error) {
 	return &c, nil
 }
 
-// readBody reads all of r, failing if it is longer than limit. A nil r is
-// an empty body.
-func readBody(r io.ReadCloser, limit int64) ([]byte, error) {
+// readBody reads all of r and closes it once, failing if it is longer than
+// limit. A nil r is an empty body. Cancelling ctx closes r, which unblocks a
+// read that is waiting for data, and the read then fails with ctx.Err().
+func readBody(ctx context.Context, r io.ReadCloser, limit int64) ([]byte, error) {
 	if r == nil || r == http.NoBody {
 		return nil, nil
 	}
-	defer r.Close()
+	var once sync.Once
+	closeBody := func() { once.Do(func() { r.Close() }) }
+	defer closeBody()
+	stop := context.AfterFunc(ctx, closeBody)
+	defer stop()
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	if int64(len(data)) > limit {
@@ -441,7 +478,7 @@ func readFile(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readBody(f, limit)
+	return readBody(context.Background(), f, limit)
 }
 
 func hash(body []byte) string {

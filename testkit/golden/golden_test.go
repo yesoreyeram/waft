@@ -2,6 +2,9 @@ package golden
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,15 +70,31 @@ func TestAssert(t *testing.T) {
 
 func TestAssertUpdate(t *testing.T) {
 	inTempDir(t)
-	if err := assert("nested/out", []byte("new"), true); err != nil {
-		t.Fatal(err)
-	}
+	r := &recorder{TB: t}
+	Assert(r, "nested/out", []byte("new"), Update(true))
 	data, err := os.ReadFile(filepath.Join("testdata", "nested", "out.golden"))
 	if err != nil || string(data) != "new" {
 		t.Fatalf("golden file = %q, %v", data, err)
 	}
-	if err := assert("nested/out", []byte("new"), false); err != nil {
-		t.Errorf("compare after update: %v", err)
+	Assert(r, "nested/out", []byte("new"), Update(false))
+	Assert(r, "nested/out", []byte("new"))
+	Assert(r, "nested/out", []byte("other"))
+	if len(r.errors) != 1 || !strings.Contains(r.errors[0], "differs") {
+		t.Errorf("errors = %q, want one difference", r.errors)
+	}
+}
+
+// TestNoPackageVariables guards the rule against global state: the update
+// switch belongs to the test binary, not to this package.
+func TestNoPackageVariables(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "golden.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range f.Decls {
+		if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.VAR {
+			t.Errorf("golden.go declares a package-level variable at %v", d.Pos())
+		}
 	}
 }
 
