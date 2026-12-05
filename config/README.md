@@ -1,0 +1,75 @@
+# config
+
+Typed configuration for Waft programs: defaults in code, a YAML file, explicit environment overrides, and validation that reports every problem at once. Start-up fails fast on any error.
+
+## Usage
+
+```go
+type Config struct {
+	HTTP struct {
+		Addr    string        `yaml:"addr"`
+		Timeout time.Duration `yaml:"timeout"`
+		Origins []string      `yaml:"origins"`
+	} `yaml:"http"`
+	DB struct {
+		User     config.Sensitive `yaml:"user"`     // printed as [redacted]
+		Password config.SecretRef `yaml:"password"` // env://, file:/// or vault:// only
+	} `yaml:"db"`
+}
+
+func load() (Config, error) {
+	var cfg Config
+	cfg.HTTP.Addr = ":8080" // 1. defaults
+	cfg.HTTP.Timeout = 30 * time.Second
+
+	if err := config.Load("waft.yaml", &cfg); err != nil { // 2. file
+		return cfg, err
+	}
+	env := config.Env{ // 3. environment, mapped by hand
+		"WAFT_HTTP_ADDR":    &cfg.HTTP.Addr,
+		"WAFT_HTTP_TIMEOUT": &cfg.HTTP.Timeout,
+		"WAFT_HTTP_ORIGINS": &cfg.HTTP.Origins, // comma-separated
+		"WAFT_DB_PASSWORD":  &cfg.DB.Password,
+	}
+	if err := env.Apply(os.LookupEnv); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Validate(); err != nil { // 4. validation
+		return cfg, err
+	}
+	effective, _ := config.Describe(cfg) // Sensitive values redacted
+	slog.Info("configuration loaded", "config", effective)
+	return cfg, nil
+}
+
+func (c Config) Validate() error {
+	var errs config.Errors
+	if c.HTTP.Addr == "" {
+		errs.Add("http.addr", "must not be empty")
+	}
+	if c.HTTP.Timeout <= 0 {
+		errs.Addf("http.timeout", "must be positive, got %s", c.HTTP.Timeout)
+	}
+	errs.Nest("db.password", c.DB.Password.Validate())
+	return errs.Err() // nil, or every problem: "http.addr: must not be empty\n..."
+}
+```
+
+## What it does
+
+- **Strict YAML.** `Load` and `Decode` reject unknown keys, duplicate keys, wrong types and multiple documents, listing every problem with its line number (`line 3: field adress not found in type main.HTTP`). Errors never quote values from the file. Files are limited to 4 MiB.
+- **Explicit environment overrides.** `Env` maps variable names to field pointers: `*string`, `*int`, `*bool`, `*time.Duration`, `*[]string` (comma-separated), `*SecretRef`, `*Sensitive`. The map is the documentation of the variables a program reads. Mapping mistakes (nil or unsupported pointers) fail even when the variable is unset. Errors never include variable values.
+- **Validation.** Types implement `Validator`. `Errors` collects problems with exact paths; `Nest` prefixes the problems of a part (`http` + `addr` gives `http.addr`, `origins` + `[2]` gives `origins[2]`).
+- **Secret references.** `SecretRef` accepts only `env://NAME`, `file:///absolute/clean/path` and `vault://path#key`. A literal secret fails to load, and the error does not repeat it. Resolving references belongs to the `secrets` module.
+- **Redacted output.** `Sensitive` prints, logs and encodes as `[redacted]`; `Describe` renders the effective configuration as YAML.
+
+## Non-goals
+
+- Struct-tag driven environment binding, flags parsing or reflection-based wiring.
+- Resolving secret references (see `secrets`).
+- Hot reloading, remote configuration sources, or formats other than YAML.
+- Redacting plain `string` fields: use `SecretRef` or `Sensitive` for anything that must not be printed.
+
+## Dependencies
+
+`go.yaml.in/yaml/v3`, the maintained home of yaml.v3: the standard library has no YAML decoder, and yaml.v3 gives strict decoding with line numbers.
