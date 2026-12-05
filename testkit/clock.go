@@ -26,16 +26,17 @@ type Clock interface {
 }
 
 // Timer is a single event created by [Clock.NewTimer]. Its semantics match
-// [time.Timer]: the channel has a buffer of one and Stop and Reset report
-// whether the timer was active.
+// [time.Timer] since Go 1.23: a timer is active until its time is received
+// from C or it is stopped, and after Stop or Reset no stale time is received.
 type Timer interface {
 	// C returns the channel on which the time is delivered.
 	C() <-chan time.Time
-	// Stop prevents the timer from firing. It returns false if the timer
-	// had already fired or been stopped.
+	// Stop prevents the timer from firing and discards a time that was not
+	// received yet. It returns false if the time had already been received
+	// or the timer had been stopped.
 	Stop() bool
-	// Reset changes the timer to fire after d. It returns true if the timer
-	// was active.
+	// Reset changes the timer to fire after d, discarding a time that was
+	// not received yet. It returns true if the timer was active.
 	Reset(d time.Duration) bool
 }
 
@@ -131,9 +132,8 @@ func (c *FakeClock) Advance(d time.Duration) {
 		d = 0
 	}
 	c.mu.Lock()
-	target := c.now.Add(d)
-	c.mu.Unlock()
-	c.Set(target)
+	defer c.mu.Unlock()
+	c.moveTo(c.now.Add(d))
 }
 
 // Set moves the fake time to t and fires, in order, every timer whose
@@ -142,6 +142,12 @@ func (c *FakeClock) Advance(d time.Duration) {
 func (c *FakeClock) Set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.moveTo(t)
+}
+
+// moveTo moves the fake time to t, firing due timers in order. A t before
+// the current time is ignored. The caller holds c.mu.
+func (c *FakeClock) moveTo(t time.Time) {
 	if t.Before(c.now) {
 		return
 	}
@@ -232,25 +238,29 @@ func (t *fakeTimer) C() <-chan time.Time { return t.ch }
 func (t *fakeTimer) Stop() bool {
 	t.clock.mu.Lock()
 	defer t.clock.mu.Unlock()
-	t.drain()
-	return t.clock.remove(t)
+	removed := t.clock.remove(t)
+	drained := t.drain()
+	return removed || drained
 }
 
 func (t *fakeTimer) Reset(d time.Duration) bool {
 	t.clock.mu.Lock()
 	defer t.clock.mu.Unlock()
-	active := t.clock.remove(t)
-	t.drain()
+	removed := t.clock.remove(t)
+	drained := t.drain()
 	t.clock.schedule(t, d)
-	return active
+	return removed || drained
 }
 
-// drain discards an undelivered value so that, like [time.Timer] since
-// Go 1.23, no stale time is received after Stop or Reset.
-func (t *fakeTimer) drain() {
+// drain discards a time that has fired but was not received, and reports
+// whether there was one. Like [time.Timer] since Go 1.23, such a timer still
+// counts as active, and no stale time is received after Stop or Reset.
+func (t *fakeTimer) drain() bool {
 	select {
 	case <-t.ch:
+		return true
 	default:
+		return false
 	}
 }
 

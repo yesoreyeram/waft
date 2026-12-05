@@ -112,7 +112,10 @@ func TestFakeTimerStopAndReset(t *testing.T) {
 	}{
 		{name: "stop active", run: func(c *FakeClock, tm Timer) bool { return tm.Stop() }, wantResult: true},
 		{name: "stop twice", run: func(c *FakeClock, tm Timer) bool { tm.Stop(); return tm.Stop() }, wantResult: false},
-		{name: "stop fired drains", run: func(c *FakeClock, tm Timer) bool { c.Advance(time.Second); return tm.Stop() }, wantResult: false},
+		// A fired timer whose time was not received is still active, as
+		// with time.Timer since Go 1.23; Stop discards the time.
+		{name: "stop fired unreceived drains", run: func(c *FakeClock, tm Timer) bool { c.Advance(time.Second); return tm.Stop() }, wantResult: true},
+		{name: "stop fired received", run: func(c *FakeClock, tm Timer) bool { c.Advance(time.Second); <-tm.C(); return tm.Stop() }, wantResult: false},
 		{name: "reset active", run: func(c *FakeClock, tm Timer) bool {
 			r := tm.Reset(2 * time.Second)
 			c.Advance(time.Second) // old deadline: must not fire
@@ -123,8 +126,13 @@ func TestFakeTimerStopAndReset(t *testing.T) {
 			c.Advance(2 * time.Second)
 			return r
 		}, wantResult: true, wantFire: true},
-		{name: "reset fired drains stale value", run: func(c *FakeClock, tm Timer) bool {
+		{name: "reset fired unreceived drains stale value", run: func(c *FakeClock, tm Timer) bool {
 			c.Advance(time.Second)
+			return tm.Reset(time.Hour)
+		}, wantResult: true},
+		{name: "reset fired received", run: func(c *FakeClock, tm Timer) bool {
+			c.Advance(time.Second)
+			<-tm.C()
 			return tm.Reset(time.Hour)
 		}, wantResult: false},
 	}
@@ -145,6 +153,57 @@ func TestFakeTimerStopAndReset(t *testing.T) {
 				t.Errorf("fired = %v, want %v", fired, tt.wantFire)
 			}
 		})
+	}
+}
+
+// TestTimerMatchesRealClock checks that FakeClock timers report the same
+// Stop and Reset results as real time.Timer values, and that neither
+// delivers a stale time afterwards.
+func TestTimerMatchesRealClock(t *testing.T) {
+	const d = time.Millisecond
+	tests := []struct {
+		name string
+		run  func(tm Timer, fire func()) bool
+	}{
+		{name: "stop active", run: func(tm Timer, fire func()) bool { return tm.Stop() }},
+		{name: "stop twice", run: func(tm Timer, fire func()) bool { tm.Stop(); return tm.Stop() }},
+		{name: "stop fired unreceived", run: func(tm Timer, fire func()) bool { fire(); return tm.Stop() }},
+		{name: "stop fired received", run: func(tm Timer, fire func()) bool { fire(); <-tm.C(); return tm.Stop() }},
+		{name: "reset fired unreceived", run: func(tm Timer, fire func()) bool { fire(); return tm.Reset(time.Hour) }},
+		{name: "reset fired received", run: func(tm Timer, fire func()) bool { fire(); <-tm.C(); return tm.Reset(time.Hour) }},
+		{name: "reset stopped", run: func(tm Timer, fire func()) bool { tm.Stop(); return tm.Reset(time.Hour) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			real := RealClock{}.NewTimer(d)
+			// Sleeping well past d lets the real timer fire.
+			want := tt.run(real, func() { time.Sleep(50 * d) })
+			real.Stop()
+
+			c := NewFakeClock(epoch)
+			fake := c.NewTimer(d)
+			if got := tt.run(fake, func() { c.Advance(d) }); got != want {
+				t.Errorf("FakeClock result = %v, RealClock result = %v", got, want)
+			}
+			select {
+			case <-fake.C():
+				t.Error("FakeClock timer delivered a stale time")
+			default:
+			}
+		})
+	}
+}
+
+func TestFakeClockConcurrentAdvance(t *testing.T) {
+	const n = 100
+	c := NewFakeClock(epoch)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { c.Advance(time.Second) })
+	}
+	wg.Wait()
+	if got, want := c.Now(), epoch.Add(n*time.Second); !got.Equal(want) {
+		t.Errorf("Now() = %v after %d concurrent advances, want %v", got, n, want)
 	}
 }
 

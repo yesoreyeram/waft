@@ -41,7 +41,8 @@ const Redacted = "[redacted]"
 // reads when [Options.MaxBodyBytes] is zero.
 const DefaultMaxBodyBytes = 10 << 20
 
-// maxCassetteBytes bounds the size of a cassette file read in Replay mode.
+// maxCassetteBytes bounds the size of a cassette file: Replay mode refuses
+// to read a larger one, so Save refuses to write one.
 const maxCassetteBytes = 256 << 20
 
 // formatVersion is written to every cassette so the format can evolve.
@@ -100,6 +101,9 @@ type Transport struct {
 	next    http.RoundTripper
 	redact  map[string]bool // canonical header names
 	maxBody int64
+	maxFile int64 // maxCassetteBytes; a field so tests can lower it
+
+	saveMu sync.Mutex // serialises Save calls, held across encode and write
 
 	mu           sync.Mutex
 	interactions []Interaction
@@ -118,6 +122,7 @@ func New(opts Options) (*Transport, error) {
 		next:    opts.Transport,
 		redact:  make(map[string]bool),
 		maxBody: opts.MaxBodyBytes,
+		maxFile: maxCassetteBytes,
 	}
 	if t.next == nil {
 		t.next = http.DefaultTransport
@@ -131,7 +136,7 @@ func New(opts Options) (*Transport, error) {
 	switch opts.Mode {
 	case Record:
 	case Replay:
-		data, err := readFile(opts.Path, maxCassetteBytes)
+		data, err := readFile(opts.Path, t.maxFile)
 		if err != nil {
 			return nil, fmt.Errorf("cassette: read %s: %w", opts.Path, err)
 		}
@@ -162,10 +167,18 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // Save writes the recorded interactions to the cassette file, creating its
 // directory if needed. It does nothing in Replay mode. Call it when the test
 // ends, for example with t.Cleanup.
+//
+// The file is replaced atomically: it is written to a temporary file in the
+// same directory and renamed, so readers never see a partial cassette.
+// Concurrent calls are serialised, and the last one writes the latest
+// interactions. A cassette larger than Replay mode would read is an error.
 func (t *Transport) Save() error {
 	if t.mode != Record {
 		return nil
 	}
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+
 	t.mu.Lock()
 	c := Cassette{Version: formatVersion, Interactions: t.interactions}
 	data, err := json.MarshalIndent(c, "", "  ")
@@ -173,13 +186,41 @@ func (t *Transport) Save() error {
 	if err != nil {
 		return fmt.Errorf("cassette: encode: %w", err)
 	}
+	data = append(data, '\n')
+	if int64(len(data)) > t.maxFile {
+		return fmt.Errorf("cassette: encoded cassette is %d bytes, larger than the %d bytes replay accepts", len(data), t.maxFile)
+	}
 	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
 		return fmt.Errorf("cassette: %w", err)
 	}
-	if err := os.WriteFile(t.path, append(data, '\n'), 0o644); err != nil {
+	if err := writeFileAtomic(t.path, data); err != nil {
 		return fmt.Errorf("cassette: %w", err)
 	}
 	return nil
+}
+
+// writeFileAtomic writes data to a temporary file next to path and renames
+// it over path, so path holds either the old or the new content.
+func writeFileAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 func (t *Transport) record(req *http.Request, body []byte) (*http.Response, error) {
@@ -207,8 +248,9 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 			BodySHA256: hash(body),
 		},
 		Response: Response{
-			StatusCode: resp.StatusCode,
-			Header:     t.redactHeader(resp.Header),
+			StatusCode:    resp.StatusCode,
+			Header:        t.redactHeader(resp.Header),
+			ContentLength: &resp.ContentLength,
 		},
 	}
 	in.Request.Body, in.Request.BodyEncoding = encodeBody(body)
@@ -232,6 +274,13 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 		if err != nil {
 			return nil, fmt.Errorf("cassette: interaction %d: %w", i, err)
 		}
+		if int64(len(respBody)) > t.maxBody {
+			return nil, fmt.Errorf("cassette: interaction %d: response body is larger than %d bytes", i, t.maxBody)
+		}
+		contentLength := int64(len(respBody))
+		if in.Response.ContentLength != nil {
+			contentLength = *in.Response.ContentLength
+		}
 		t.used[i] = true
 		return &http.Response{
 			Status:        fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode)),
@@ -241,7 +290,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			ProtoMinor:    1,
 			Header:        in.Response.Header.Clone(),
 			Body:          io.NopCloser(bytes.NewReader(respBody)),
-			ContentLength: int64(len(respBody)),
+			ContentLength: contentLength,
 			Request:       req,
 		}, nil
 	}
@@ -297,6 +346,10 @@ type Response struct {
 	Body string `json:"body,omitempty"`
 	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
 	BodyEncoding string `json:"body_encoding,omitempty"`
+	// ContentLength is the original Content-Length of the response, or -1
+	// if it was unknown. It differs from the body length for responses such
+	// as HEAD. If absent, replay uses the body length.
+	ContentLength *int64 `json:"content_length,omitempty"`
 }
 
 // Parse decodes and checks a cassette file. Unknown fields, an unsupported
@@ -308,7 +361,8 @@ func Parse(data []byte) (*Cassette, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
-	if dec.More() {
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, errors.New("decode: unexpected data after the cassette")
 	}
 	if c.Version != formatVersion {
@@ -320,6 +374,9 @@ func Parse(data []byte) (*Cassette, error) {
 		}
 		if in.Response.StatusCode < 100 || in.Response.StatusCode > 999 {
 			return nil, fmt.Errorf("interaction %d: invalid status code %d", i, in.Response.StatusCode)
+		}
+		if n := in.Response.ContentLength; n != nil && *n < -1 {
+			return nil, fmt.Errorf("interaction %d: invalid content length %d", i, *n)
 		}
 		for _, b := range []struct{ body, enc string }{
 			{in.Request.Body, in.Request.BodyEncoding},

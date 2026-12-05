@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -184,6 +185,11 @@ func TestParse(t *testing.T) {
 		{"version", `{"version":2}`, "unsupported version"},
 		{"unknown field", `{"version":1,"extra":true}`, "unknown field"},
 		{"trailing", `{"version":1} {}`, "unexpected data"},
+		{"trailing bracket", `{"version":1}]`, "unexpected data"},
+		{"trailing brace", `{"version":1}}`, "unexpected data"},
+		{"trailing space", "{\"version\":1}\n \t", ""},
+		{"content length", `{"version":1,"interactions":[{"request":{"method":"HEAD","url":"http://x"},"response":{"status_code":200,"content_length":-1}}]}`, ""},
+		{"bad content length", `{"version":1,"interactions":[{"request":{"method":"HEAD","url":"http://x"},"response":{"status_code":200,"content_length":-2}}]}`, "invalid content length"},
 		{"no method", `{"version":1,"interactions":[{"request":{"url":"http://x"},"response":{"status_code":200}}]}`, "method and url"},
 		{"status", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":42}}]}`, "invalid status"},
 		{"encoding", `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","body_encoding":"rot13"},"response":{"status_code":200}}]}`, "unknown body encoding"},
@@ -265,6 +271,8 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte(`{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x","body_sha256":""},"response":{"status_code":200,"body":"aGk=","body_encoding":"base64"}}]}`))
 	f.Add([]byte(`{"version":1}`))
 	f.Add([]byte(`[]`))
+	f.Add([]byte(`{"version":1}]`))
+	f.Add([]byte(`{"version":1,"interactions":[{"request":{"method":"HEAD","url":"http://x"},"response":{"status_code":200,"content_length":42}}]}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		c, err := Parse(data)
 		if err != nil {
@@ -285,4 +293,169 @@ func writeCassette(t *testing.T, data string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestSaveConcurrent(t *testing.T) {
+	const n = 20
+	srv := server(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.json")
+	rec, err := New(Options{Path: path, Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			if _, _, err := do(t, rec, "POST", srv.URL, strings.Repeat("x", i*100), nil); err != nil {
+				t.Error(err)
+			}
+			if err := rec.Save(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Parse(data)
+	if err != nil {
+		t.Fatalf("concurrent saves left an invalid cassette: %v", err)
+	}
+	// The last save to finish writes every interaction.
+	if len(c.Interactions) != n {
+		t.Errorf("cassette has %d interactions, want %d", len(c.Interactions), n)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("directory holds %d files, want only the cassette", len(entries))
+	}
+}
+
+func TestSaveTooLarge(t *testing.T) {
+	srv := server(t)
+	path := filepath.Join(t.TempDir(), "c.json")
+	rec, err := New(Options{Path: path, Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := do(t, rec, "GET", srv.URL, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A limit of exactly the encoded size (with its trailing newline) is
+	// accepted; one byte less is refused and the old file is kept.
+	rec.maxFile = int64(len(data))
+	if err := rec.Save(); err != nil {
+		t.Errorf("Save at the limit = %v", err)
+	}
+	rec.maxFile = int64(len(data)) - 1
+	if err := rec.Save(); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("Save over the limit = %v, want size error", err)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(after, data) {
+		t.Error("a refused Save changed the cassette")
+	}
+}
+
+func TestWriteFileAtomicErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeFileAtomic(filepath.Join(dir, "missing", "c.json"), nil); err == nil {
+		t.Error("write into a missing directory succeeded")
+	}
+	// Renaming a file over a non-empty directory fails; the temporary file
+	// must not be left behind.
+	target := filepath.Join(dir, "c.json")
+	if err := os.MkdirAll(filepath.Join(target, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(target, []byte("{}")); err == nil {
+		t.Error("rename over a directory succeeded")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("directory holds %d entries, want 1", len(entries))
+	}
+}
+
+func TestReplayResponseBodyLimit(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"hello"}}]}`)
+	play, err := New(Options{Path: path, MaxBodyBytes: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := do(t, play, "GET", "http://x/a", "", nil); err == nil || !strings.Contains(err.Error(), "larger than 4 bytes") {
+		t.Errorf("err = %v, want body limit error", err)
+	}
+	if play.used[0] {
+		t.Error("a refused interaction was marked as used")
+	}
+	// Request bodies are bounded in Replay mode as in Record mode.
+	if _, _, err := do(t, play, "GET", "http://x/a", "too long", nil); err == nil || !strings.Contains(err.Error(), "request body") {
+		t.Errorf("large request: err = %v", err)
+	}
+}
+
+func TestReplayContentLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "42")
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, strings.Repeat("a", 42))
+		}
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "c.json")
+	rec, err := New(Options{Path: path, Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"HEAD", "GET"} {
+		if _, _, err := do(t, rec, method, srv.URL, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"HEAD", "GET"} {
+		resp, _, err := do(t, play, method, srv.URL, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.ContentLength != 42 {
+			t.Errorf("%s: ContentLength = %d, want 42", method, resp.ContentLength)
+		}
+	}
+
+	// A cassette without content_length falls back to the body length.
+	legacy := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err = New(Options{Path: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := do(t, play, "GET", "http://x/a", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ContentLength != 2 {
+		t.Errorf("legacy ContentLength = %d, want 2", resp.ContentLength)
+	}
 }

@@ -52,7 +52,8 @@ client := &http.Client{Transport: rt}
 - Requests match on method, full URL and the SHA-256 of the body. Each recorded interaction is served once, in recording order, so repeated identical requests (retries, polling) replay their recorded sequence.
 - A request without an unused match fails with an error naming method, URL and body hash.
 - The values of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and any names in `Options.RedactHeaders` are written as `[redacted]`.
-- Bodies are bounded (`Options.MaxBodyBytes`, default 10 MiB). Text bodies are stored as text, binary bodies as base64.
+- Bodies are bounded (`Options.MaxBodyBytes`, default 10 MiB) in both modes. Text bodies are stored as text, binary bodies as base64. The original `Content-Length` is kept, so HEAD responses replay faithfully.
+- `Save` replaces the file atomically and is safe to call concurrently. It refuses to write a cassette larger than replay reads (256 MiB).
 
 ## Golden files
 
