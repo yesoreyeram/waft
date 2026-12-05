@@ -83,5 +83,5 @@ func ExampleFrame_MarshalJSON() {
 	f, _ := b.Build()
 	data, _ := json.Marshal(f)
 	fmt.Println(string(data))
-	// Output: {"frameVersion":1,"name":"demo","fields":[{"name":"n","type":"int64","nullable":true,"values":[7,null]}],"meta":{"status":"complete","stats":{"rows":2,"bytes":10}}}
+	// Output: {"frameVersion":1,"name":"demo","fields":[{"name":"n","type":"int64","nullable":true,"values":[7,null]}],"meta":{"status":"complete","stats":{"rows":2,"bytes":18}}}
 }

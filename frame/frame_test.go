@@ -7,6 +7,7 @@ import (
 	"iter"
 	"log/slog"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -555,7 +556,7 @@ func TestJSONRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"frameVersion":1`, `"NaN"`, `"-Inf"`, `"type":"float64","nullable":true`, `"missingCount":1`, `"status":"partial"`} {
+	for _, want := range []string{`"frameVersion":1`, `"NaN"`, `"-Inf"`, `"type":"float64","nullable":true`, `"missing":[3]`, `"status":"partial"`} {
 		if !bytes.Contains(data, []byte(want)) {
 			t.Errorf("JSON lacks %s:\n%s", want, data)
 		}
@@ -576,18 +577,21 @@ func TestJSONRoundTrip(t *testing.T) {
 
 func TestUnmarshalRejectsInvalid(t *testing.T) {
 	tests := map[string]string{
-		"not json":         `{`,
-		"version":          `{"frameVersion":2,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"unknown field":    `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}},"x":1}`,
-		"bad kind":         `{"frameVersion":1,"fields":[{"name":"a","type":"int32","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"length mismatch":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[1]},{"name":"b","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"null in non-null": `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[null]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"bad value":        `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":["x"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"bad float string": `{"frameVersion":1,"fields":[{"name":"a","type":"float64","values":["Infinity"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"bad time":         `{"frameVersion":1,"fields":[{"name":"a","type":"time","values":["yesterday"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"missing > nulls":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missingCount":1,"values":[1]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
-		"bad status":       `{"frameVersion":1,"fields":[],"meta":{"status":"great","stats":{"rows":0,"bytes":0}}}`,
-		"duplicate field":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[]},{"name":"a","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"not json":          `{`,
+		"version":           `{"frameVersion":2,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"unknown field":     `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}},"x":1}`,
+		"bad kind":          `{"frameVersion":1,"fields":[{"name":"a","type":"int32","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"length mismatch":   `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[1]},{"name":"b","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"null in non-null":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[null]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad value":         `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":["x"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad float string":  `{"frameVersion":1,"fields":[{"name":"a","type":"float64","values":["Infinity"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad time":          `{"frameVersion":1,"fields":[{"name":"a","type":"time","values":["yesterday"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"missing not null":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","nullable":true,"missing":[0],"values":[1]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"missing range":     `{"frameVersion":1,"fields":[{"name":"a","type":"int64","nullable":true,"missing":[1],"values":[null]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"missing order":     `{"frameVersion":1,"fields":[{"name":"a","type":"int64","nullable":true,"missing":[1,0],"values":[null,null]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"missing duplicate": `{"frameVersion":1,"fields":[{"name":"a","type":"int64","nullable":true,"missing":[0,0],"values":[null,null]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad status":        `{"frameVersion":1,"fields":[],"meta":{"status":"great","stats":{"rows":0,"bytes":0}}}`,
+		"duplicate field":   `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[]},{"name":"a","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
 	}
 	for name, in := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -780,3 +784,225 @@ func BenchmarkAll(b *testing.B) {
 }
 
 var _ iter.Seq2[*frame.Frame, error] = frame.Stream(nil)
+
+func TestConcatKeepsMostSensitiveClassification(t *testing.T) {
+	tests := []struct {
+		name string
+		in   []frame.Classification
+		want frame.Classification
+	}{
+		{"later pii wins", []frame.Classification{frame.ClassPublic, frame.ClassPII}, frame.ClassPII},
+		{"earlier pii kept", []frame.Classification{frame.ClassPII, frame.ClassInternal}, frame.ClassPII},
+		{"unset loses", []frame.Classification{"", frame.ClassConfidential, frame.ClassInternal}, frame.ClassConfidential},
+		{"unknown is strictest", []frame.Classification{frame.ClassPII, "secret"}, "secret"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var frames []*frame.Frame
+			for _, c := range tt.in {
+				defs := []frame.FieldDef{{Name: "email", Type: frame.NonNull(frame.String), Meta: frame.FieldMeta{Classification: c, Unit: "u"}}}
+				frames = append(frames, build(t, defs, [][]any{{"x"}}))
+			}
+			out, err := frame.Concat(frames...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fd, _ := out.Field("email")
+			if got := fd.Meta(); got.Classification != tt.want || got.Unit != "u" {
+				t.Errorf("meta = %+v, want classification %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUnmarshalErrorsHideCellValues(t *testing.T) {
+	const secret = "SECRET-4111111111111111"
+	tests := map[string]string{
+		"float": `{"frameVersion":1,"fields":[{"name":"a","type":"float64","values":["` + secret + `"]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`,
+		"time":  `{"frameVersion":1,"fields":[{"name":"a","type":"time","values":["` + secret + `"]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`,
+		"bytes": `{"frameVersion":1,"fields":[{"name":"a","type":"bytes","values":["` + secret + `!"]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`,
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			err := json.Unmarshal([]byte(in), &f)
+			if !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+			if strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), `field "a" row 0`) {
+				t.Errorf("error = %q", err)
+			}
+		})
+	}
+}
+
+func TestNullCellsCountTowardSize(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "t", Type: frame.NullableOf(frame.Time)}}
+	b, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxBytes: 100}))
+	n := 0
+	for ; n < 100; n++ {
+		if err := b.AppendRow(nil); err != nil {
+			break
+		}
+	}
+	if n != 4 { // 24-byte slot + 1 validity byte per row
+		t.Errorf("accepted %d null rows under a 100-byte limit, want 4", n)
+	}
+	f := build(t, defs, [][]any{{nil}, {t0}, {frame.Missing}})
+	if f.Size() != 75 {
+		t.Errorf("Size = %d, want 75", f.Size())
+	}
+	if s := f.Slice(0, 3); s.Size() != f.Size() {
+		t.Errorf("Slice Size = %d, Builder Size = %d", s.Size(), f.Size())
+	}
+	if s := f.Slice(0, 1); s.Size() != 25 {
+		t.Errorf("null row Slice Size = %d, want 25", s.Size())
+	}
+}
+
+func TestLimitsCheckedBeforeCopying(t *testing.T) {
+	big := bytes.Repeat([]byte("a"), 1<<20)
+	defs := []frame.FieldDef{{Name: "y", Type: frame.NonNull(frame.Bytes)}}
+	full, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxRows: 1}))
+	_ = full.AppendRow([]byte("x"))
+	_ = full.AppendRow([]byte("y")) // reaches the row limit
+	over, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxBytes: 100}))
+	for name, b := range map[string]*frame.Builder{"row limit": full, "byte limit": over} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			err := b.AppendRow(big)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, frame.ErrTruncated) {
+				t.Fatalf("error = %v", err)
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; got >= 1<<20 {
+				t.Errorf("rejected row allocated %d bytes", got)
+			}
+		})
+	}
+}
+
+func TestConcatSliceCollectKeepMissing(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "v", Type: frame.NullableOf(frame.Int64)}}
+	f := build(t, defs, [][]any{{frame.Missing}, {nil}, {int64(1)}, {frame.Missing}})
+	check := func(name string, got *frame.Frame, want []bool) {
+		t.Helper()
+		fd, _ := got.Field("v")
+		n := 0
+		for i, w := range want {
+			if fd.IsMissing(i) != w {
+				t.Errorf("%s: IsMissing(%d) = %v", name, i, !w)
+			}
+			if w {
+				n++
+			}
+		}
+		if fd.MissingCount() != n {
+			t.Errorf("%s: MissingCount = %d, want %d", name, fd.MissingCount(), n)
+		}
+	}
+	check("built", f, []bool{true, false, false, true})
+	check("slice all", f.Slice(0, 4), []bool{true, false, false, true})
+	check("slice tail", f.Slice(1, 4), []bool{false, false, true})
+	c, err := frame.Concat(f, f.Slice(1, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("concat", c, []bool{true, false, false, true, false})
+	got, err := frame.Collect(stream([]*frame.Frame{f, f}, -1), frame.Limits{MaxRows: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("collect", got, []bool{true, false, false, true, true})
+	data, _ := json.Marshal(f)
+	var back frame.Frame
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	check("json", &back, []bool{true, false, false, true})
+}
+
+func TestCollectByteCapSlicesOnce(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	rows := make([][]any, 1000)
+	for i := range rows {
+		rows[i] = []any{int64(i)}
+	}
+	big := build(t, defs, rows)
+	collect := func(l frame.Limits) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got, _ := frame.Collect(stream([]*frame.Frame{big}, -1), l)
+		runtime.ReadMemStats(&after)
+		if got.Len() != 999 || got.Status() != frame.StatusTruncated {
+			t.Fatalf("Len=%d status=%s", got.Len(), got.Status())
+		}
+		return after.Mallocs - before.Mallocs
+	}
+	byRows := collect(frame.Limits{MaxRows: 999})
+	byBytes := collect(frame.Limits{MaxBytes: 9 * 999})
+	// Finding the cut-off must not copy the batch again and again.
+	if byBytes > byRows+50 {
+		t.Errorf("byte cap made %d allocations, row cap %d", byBytes, byRows)
+	}
+}
+
+func TestAccessorsDoNotExposeBuffers(t *testing.T) {
+	f := build(t, []frame.FieldDef{
+		{Name: "y", Type: frame.NonNull(frame.Bytes)},
+		{Name: "j", Type: frame.NonNull(frame.JSON)},
+	}, [][]any{{[]byte("abc"), json.RawMessage(`[1]`)}})
+	y, _ := f.Field("y")
+	j, _ := f.Field("j")
+	v, _ := frame.At[[]byte](y, 0)
+	v[0] = 'X'
+	for _, n := range frame.All[[]byte](y) {
+		n.V[1] = 'X'
+	}
+	frame.Values[[]byte](y)[0][2] = 'X'
+	r, _ := frame.At[json.RawMessage](j, 0)
+	r[0] = '{'
+	for _, n := range frame.All[json.RawMessage](j) {
+		n.V[1] = '2'
+	}
+	frame.Values[json.RawMessage](j)[0][2] = '}'
+	if got, _ := frame.At[[]byte](y, 0); string(got) != "abc" {
+		t.Errorf("bytes changed to %q", got)
+	}
+	if got, _ := frame.At[json.RawMessage](j, 0); string(got) != "[1]" {
+		t.Errorf("json changed to %q", got)
+	}
+}
+
+func TestMarshalRejectsUnrepresentableTime(t *testing.T) {
+	f := build(t, []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}},
+		[][]any{{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}})
+	if _, err := json.Marshal(f); err == nil {
+		t.Fatal("marshal of year 10000 succeeded")
+	}
+}
+
+func TestJSONKeepsRowsOfZeroColumnFrame(t *testing.T) {
+	b, _ := frame.NewBuilder(nil)
+	for range 3 {
+		_ = b.AppendRow()
+	}
+	f, _ := b.Build()
+	data, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back frame.Frame
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Len() != 3 {
+		t.Errorf("Len after round trip = %d, want 3", back.Len())
+	}
+	bad := `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":-1,"bytes":0}}}`
+	if err := json.Unmarshal([]byte(bad), &back); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("negative rows error = %v", err)
+	}
+}

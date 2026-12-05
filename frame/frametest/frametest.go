@@ -14,8 +14,8 @@ import (
 	"github.com/yesoreyeram/waft/frame"
 )
 
-// Equal fails the test if got and want differ in name, schema, values,
-// status or reason codes. Stats, lineage and reason messages are ignored;
+// Equal fails the test if got and want differ in name, schema, values
+// (including missing versus null), status or reason codes. Stats, lineage and reason messages are ignored;
 // check them directly when they matter.
 func Equal(t testing.TB, got, want *frame.Frame) {
 	t.Helper()
@@ -53,6 +53,9 @@ func Diff(got, want *frame.Frame) error {
 		for r := range got.Len() {
 			if g, w := gf.Value(r), wf.Value(r); !valueEqual(g, w) {
 				return fmt.Errorf("field %q row %d: got %v, want %v", gf.Name(), r, g, w)
+			}
+			if g, w := gf.IsMissing(r), wf.IsMissing(r); g != w {
+				return fmt.Errorf("field %q row %d: missing is %v, want %v", gf.Name(), r, g, w)
 			}
 		}
 	}

@@ -42,6 +42,12 @@ func TestDiff(t *testing.T) {
 	same := mk(t, "a", frame.StatusComplete, defs, []any{ts.In(time.FixedZone("x", 3600)), math.NaN(), json.RawMessage(`{"a":1}`)})
 	frametest.Equal(t, same, base)
 
+	null := mk(t, "a", frame.StatusComplete, defs, []any{ts, nil, json.RawMessage(`{}`)})
+	missing := mk(t, "a", frame.StatusComplete, defs, []any{ts, frame.Missing, json.RawMessage(`{}`)})
+	if err := frametest.Diff(missing, null); err == nil || !strings.Contains(err.Error(), `field "f" row 0: missing`) {
+		t.Errorf("Diff of missing and null = %v", err)
+	}
+
 	tests := map[string]struct {
 		got  *frame.Frame
 		want string

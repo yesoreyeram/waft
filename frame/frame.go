@@ -79,7 +79,6 @@ func (f *Frame) Slice(start, end int) *Frame {
 		panic(fmt.Sprintf("frame: slice [%d:%d] out of range [0:%d]", start, end, n))
 	}
 	out := &Frame{name: f.name, meta: f.meta.clone()}
-	var bytes int64
 	for _, fd := range f.fields {
 		nf := &Field{name: fd.name, typ: fd.typ, meta: fd.meta, values: sliceStorage(fd.values, start, end)}
 		if fd.validity != nil {
@@ -94,19 +93,31 @@ func (f *Frame) Slice(start, end int) *Frame {
 				if nf.validity != nil {
 					nf.validity.set(i-start, valid)
 				}
+				if fd.missingRows.has(i) {
+					nf.missingRows.set(i-start, true)
+					nf.missing++
+				}
 			}
 		}
-		for i := range end - start {
-			if v := nf.Value(i); v != nil {
-				bytes += valueSize(v)
-			}
-		}
-		bytes += int64(end - start)
 		out.fields = append(out.fields, nf)
+	}
+	var bytes int64
+	for r := range end - start {
+		bytes += out.rowSize(r)
 	}
 	out.meta.Stats.Rows = end - start
 	out.meta.Stats.Bytes = bytes
 	return out
+}
+
+// rowSize estimates the in-memory size of row r in bytes, as the builder
+// counts it.
+func (f *Frame) rowSize(r int) int64 {
+	var n int64
+	for _, fd := range f.fields {
+		n += fd.cellSize(r)
+	}
+	return n
 }
 
 // sliceStorage copies values[start:end], so slices never alias each other.

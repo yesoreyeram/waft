@@ -24,12 +24,12 @@ type wireFrame struct {
 }
 
 type wireField struct {
-	Name         string            `json:"name"`
-	Type         string            `json:"type"`
-	Nullable     bool              `json:"nullable,omitempty"`
-	Meta         *FieldMeta        `json:"meta,omitempty"`
-	MissingCount int               `json:"missingCount,omitempty"`
-	Values       []json.RawMessage `json:"values"`
+	Name     string            `json:"name"`
+	Type     string            `json:"type"`
+	Nullable bool              `json:"nullable,omitempty"`
+	Meta     *FieldMeta        `json:"meta,omitempty"`
+	Missing  []int             `json:"missing,omitempty"` // rows whose null was absent in the source, ascending
+	Values   []json.RawMessage `json:"values"`
 }
 
 // MarshalJSON encodes the frame in the versioned wire format. Values are
@@ -44,16 +44,22 @@ type wireField struct {
 //   - duration as an integer number of nanoseconds
 //   - bytes as a standard base64 string
 //   - json as the raw JSON value
+//
+// The rows of each field that hold [Missing] are listed in "missing".
+// A time outside years 0 to 9999 cannot be encoded and is an error.
 func (f *Frame) MarshalJSON() ([]byte, error) {
 	w := wireFrame{FrameVersion: FrameVersion, Name: f.name, Fields: make([]wireField, len(f.fields)), Meta: f.meta}
 	for i, fd := range f.fields {
-		wf := wireField{Name: fd.name, Type: fd.typ.Kind.String(), Nullable: fd.typ.Nullable, MissingCount: fd.missing}
+		wf := wireField{Name: fd.name, Type: fd.typ.Kind.String(), Nullable: fd.typ.Nullable}
 		if fd.meta != (FieldMeta{}) {
 			m := fd.meta
 			wf.Meta = &m
 		}
 		wf.Values = make([]json.RawMessage, fd.Len())
 		for r := range fd.Len() {
+			if fd.IsMissing(r) {
+				wf.Missing = append(wf.Missing, r)
+			}
 			raw, err := marshalValue(fd.typ.Kind, fd.Value(r))
 			if err != nil {
 				return nil, fmt.Errorf("field %q row %d: %w", fd.name, r, err)
@@ -83,7 +89,7 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 			return json.RawMessage(`"-Inf"`), nil
 		}
 	case Time:
-		return json.Marshal(v.(time.Time).Format(time.RFC3339Nano))
+		return v.(time.Time).MarshalJSON() // RFC 3339 with nanoseconds; rejects years past 9999
 	case Duration:
 		return json.RawMessage(strconv.FormatInt(int64(v.(time.Duration)), 10)), nil
 	case Bytes:
@@ -133,17 +139,29 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 		} else if len(wf.Values) != rows {
 			return fmt.Errorf("%w: field %q has %d values, want %d", ErrInvalid, wf.Name, len(wf.Values), rows)
 		}
-		if wf.MissingCount < 0 {
-			return fmt.Errorf("%w: field %q has a negative missingCount", ErrInvalid, wf.Name)
+		for i, m := range wf.Missing {
+			if m < 0 || m >= len(wf.Values) || (i > 0 && m <= wf.Missing[i-1]) {
+				return fmt.Errorf("%w: field %q has missing rows out of order or range", ErrInvalid, wf.Name)
+			}
 		}
 	}
 
 	row := make([]any, len(defs))
+	next := make([]int, len(defs)) // per field, the next entry of Missing
 	for r := range max(rows, 0) {
 		for i, wf := range w.Fields {
+			// The error names the field, row and kind, never the value: cells
+			// may hold secrets or personal data.
 			v, err := unmarshalValue(defs[i].Type.Kind, wf.Values[r])
 			if err != nil {
-				return fmt.Errorf("%w: field %q row %d: %v", ErrInvalid, wf.Name, r, err)
+				return fmt.Errorf("%w: field %q row %d: invalid %s value", ErrInvalid, wf.Name, r, defs[i].Type.Kind)
+			}
+			if next[i] < len(wf.Missing) && wf.Missing[next[i]] == r {
+				if v != nil {
+					return fmt.Errorf("%w: field %q row %d is listed as missing but is not null", ErrInvalid, wf.Name, r)
+				}
+				v = Missing
+				next[i]++
 			}
 			row[i] = v
 		}
@@ -155,11 +173,12 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	for i, wf := range w.Fields {
-		if wf.MissingCount > out.fields[i].nulls {
-			return fmt.Errorf("%w: field %q has missingCount above its null count", ErrInvalid, wf.Name)
+	if len(w.Fields) == 0 {
+		// Without fields, the row count lives only in the metadata.
+		if w.Meta.Stats.Rows < 0 {
+			return fmt.Errorf("%w: negative row count", ErrInvalid)
 		}
-		out.fields[i].missing = wf.MissingCount
+		out.meta.Stats.Rows = w.Meta.Stats.Rows
 	}
 	if err := out.Validate(); err != nil {
 		return err
@@ -192,7 +211,7 @@ func unmarshalValue(k Kind, raw json.RawMessage) (any, error) {
 			case "-Inf":
 				return math.Inf(-1), nil
 			}
-			return nil, fmt.Errorf("invalid float %q", s)
+			return nil, ErrInvalid
 		}
 		var v float64
 		err := json.Unmarshal(raw, &v)
@@ -202,11 +221,9 @@ func unmarshalValue(k Kind, raw json.RawMessage) (any, error) {
 		err := json.Unmarshal(raw, &v)
 		return v, err
 	case Time:
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
-			return nil, err
-		}
-		return time.Parse(time.RFC3339Nano, s)
+		var v time.Time
+		err := v.UnmarshalJSON(raw)
+		return v, err
 	case Duration:
 		var v int64
 		err := json.Unmarshal(raw, &v)

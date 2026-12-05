@@ -27,6 +27,34 @@ const (
 	ClassPII          Classification = "pii"
 )
 
+// MoreSensitive returns the more sensitive of two classifications, for
+// combining fields that hold data from several sources. The order is: unset
+// (""), public, internal, confidential, pii, then any other value. Unknown
+// values rank highest, so a classification this package does not know is
+// never downgraded; between two unknown values, a is kept.
+func MoreSensitive(a, b Classification) Classification {
+	if sensitivity(b) > sensitivity(a) {
+		return b
+	}
+	return a
+}
+
+func sensitivity(c Classification) int {
+	switch c {
+	case "":
+		return 0
+	case ClassPublic:
+		return 1
+	case ClassInternal:
+		return 2
+	case ClassConfidential:
+		return 3
+	case ClassPII:
+		return 4
+	}
+	return 5
+}
+
 // FieldMeta describes the meaning of a field. All fields are optional.
 type FieldMeta struct {
 	Unit           string         `json:"unit,omitempty"`           // for example "currency:USD", "ms", "bytes"

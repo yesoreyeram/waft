@@ -9,7 +9,7 @@ import (
 )
 
 // Missing marks a value that was absent in the source (for example a JSON
-// key that was not present). It is stored as null and counted in
+// [Field.MissingCount] and [Field.IsMissing]. Use nil for an explicit null.
 // [Field.MissingCount]. Use nil for an explicit null.
 var Missing = missing{}
 
@@ -110,7 +110,12 @@ func (b *Builder) AppendRow(vals ...any) error {
 		return fmt.Errorf("%w: row has %d values, frame has %d fields", ErrInvalid, len(vals), len(b.fields))
 	}
 
-	// Check every value before changing anything, so a bad row leaves no trace.
+	if b.limits.MaxRows > 0 && b.rows >= b.limits.MaxRows {
+		return b.truncate(ReasonRowCap, fmt.Sprintf("row limit %d reached", b.limits.MaxRows))
+	}
+
+	// Check and measure every value before changing anything, so a bad row
+	// leaves no trace. Byte payloads are copied only once the row fits.
 	norm := make([]any, len(vals))
 	var size int64
 	for i, v := range vals {
@@ -123,6 +128,7 @@ func (b *Builder) AppendRow(vals ...any) error {
 				return fmt.Errorf("%w: field %q", ErrNullNotAllowed, f.name)
 			}
 			norm[i] = v
+			size += cellSize(f.typ.Kind, 0)
 			continue
 		}
 		n, err := normalize(f.typ.Kind, v)
@@ -130,12 +136,7 @@ func (b *Builder) AppendRow(vals ...any) error {
 			return fmt.Errorf("field %q: %w", f.name, err)
 		}
 		norm[i] = n
-		size += valueSize(n)
-	}
-	size += int64(len(b.fields)) // validity bits, rounded up generously
-
-	if b.limits.MaxRows > 0 && b.rows+1 > b.limits.MaxRows {
-		return b.truncate(ReasonRowCap, fmt.Sprintf("row limit %d reached", b.limits.MaxRows))
+		size += cellSize(f.typ.Kind, payloadLen(n))
 	}
 	if b.limits.MaxBytes > 0 && b.bytes+size > b.limits.MaxBytes {
 		return b.truncate(ReasonByteCap, fmt.Sprintf("byte limit %d reached", b.limits.MaxBytes))
@@ -171,6 +172,7 @@ func (b *Builder) appendValue(f *Field, v any) {
 		f.validity.set(row, false)
 		f.nulls++
 		if v == Missing {
+			f.missingRows.set(row, true)
 			f.missing++
 		}
 		f.values = appendZero(f.values)
@@ -193,9 +195,9 @@ func (b *Builder) appendValue(f *Field, v any) {
 	case []time.Duration:
 		f.values = append(s, v.(time.Duration))
 	case [][]byte:
-		f.values = append(s, v.([]byte))
+		f.values = append(s, slices.Clone(v.([]byte))) // the caller may reuse its buffer
 	case []json.RawMessage:
-		f.values = append(s, v.(json.RawMessage))
+		f.values = append(s, slices.Clone(v.(json.RawMessage)))
 	}
 }
 
@@ -221,8 +223,8 @@ func appendZero(values any) any {
 	panic("frame: unknown storage")
 }
 
-// normalize converts v to the Go type of kind k, copying byte slices so the
-// caller can reuse its buffers.
+// normalize converts v to the Go type of kind k. It does not copy byte
+// slices: appendValue does, once the row is within the limits.
 func normalize(k Kind, v any) (any, error) {
 	switch k {
 	case Bool:
@@ -257,7 +259,7 @@ func normalize(k Kind, v any) (any, error) {
 		}
 	case Bytes:
 		if x, ok := v.([]byte); ok {
-			return slices.Clone(x), nil
+			return x, nil
 		}
 	case JSON:
 		var raw []byte
@@ -272,28 +274,44 @@ func normalize(k Kind, v any) (any, error) {
 		if !json.Valid(raw) {
 			return nil, fmt.Errorf("%w: invalid JSON value", ErrInvalid)
 		}
-		return json.RawMessage(slices.Clone(raw)), nil
+		return json.RawMessage(raw), nil
 	}
 	return nil, fmt.Errorf("%w: got %T for kind %s", ErrTypeMismatch, v, k)
 }
 
-// valueSize estimates the in-memory size of a normalized value in bytes.
-func valueSize(v any) int64 {
+// slotSize is the fixed in-memory size of one value of each kind. Every row
+// takes a slot, null or not.
+var slotSize = [...]int64{
+	Bool:     1,
+	Int64:    8,
+	Float64:  8,
+	String:   16,
+	Time:     24,
+	Duration: 8,
+	Bytes:    24,
+	JSON:     24,
+}
+
+// cellSize estimates the in-memory size of one cell of kind k in bytes: its
+// slot, one byte for validity, and payload bytes of a string, bytes or JSON
+// value (0 for null). Builder and Slice both use it, so [Frame.Size] does
+// not depend on how a frame was made.
+func cellSize(k Kind, payload int) int64 {
+	return slotSize[k] + 1 + int64(payload)
+}
+
+// payloadLen returns the length of the variable-size part of a normalized
+// value.
+func payloadLen(v any) int {
 	switch x := v.(type) {
-	case bool:
-		return 1
-	case int64, float64, time.Duration:
-		return 8
-	case time.Time:
-		return 24
 	case string:
-		return 16 + int64(len(x))
+		return len(x)
 	case []byte:
-		return 24 + int64(len(x))
+		return len(x)
 	case json.RawMessage:
-		return 24 + int64(len(x))
+		return len(x)
 	}
-	return 8
+	return 0
 }
 
 // Build returns the frame. The builder cannot be used afterwards.

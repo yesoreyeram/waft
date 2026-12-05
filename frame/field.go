@@ -24,7 +24,12 @@ type Field struct {
 	values   any    // []bool, []int64, []float64, []string, []time.Time, []time.Duration, [][]byte or []json.RawMessage
 	validity bitmap // nil means every value is valid
 	nulls    int
-	missing  int
+
+	// missingRows marks the null rows that were absent in the source. It
+	// is nil until the first missing value and may be shorter than the
+	// field: rows past its end are not missing.
+	missingRows bitmap
+	missing     int
 }
 
 // Name returns the field name.
@@ -55,6 +60,12 @@ func (f *Field) IsNull(i int) bool {
 	return f.validity != nil && !f.validity.get(i)
 }
 
+// IsMissing reports whether the value at row i was absent in the source
+// ([Missing]). A missing value is always null.
+func (f *Field) IsMissing(i int) bool {
+	return f.IsNull(i) && f.missingRows.has(i)
+}
+
 // Value returns the value at row i as an any, or nil when it is null.
 // Prefer the typed accessors [At] and [All] in hot paths.
 func (f *Field) Value(i int) any {
@@ -82,6 +93,23 @@ func (f *Field) Value(i int) any {
 	panic("frame: unknown storage")
 }
 
+// cellSize estimates the in-memory size of row i in bytes, as the builder
+// counts it.
+func (f *Field) cellSize(i int) int64 {
+	n := 0
+	if !f.IsNull(i) {
+		switch v := f.values.(type) {
+		case []string:
+			n = len(v[i])
+		case [][]byte:
+			n = len(v[i])
+		case []json.RawMessage:
+			n = len(v[i])
+		}
+	}
+	return cellSize(f.typ.Kind, n)
+}
+
 // typed returns the field storage as []T. It panics when T does not match
 // the field kind: that is a programming error, like an index out of range.
 func typed[T Value](f *Field) []T {
@@ -93,27 +121,51 @@ func typed[T Value](f *Field) []T {
 	return v
 }
 
+// clone returns a copy of a []byte or json.RawMessage value, so callers
+// cannot change a frame through the slices they read. Other kinds are
+// returned as they are.
+func clone[T Value](x T) T {
+	switch c := any(x).(type) {
+	case []byte:
+		return any(slices.Clone(c)).(T)
+	case json.RawMessage:
+		return any(slices.Clone(c)).(T)
+	}
+	return x
+}
+
+// isSlice reports whether values of kind k are byte slices that accessors
+// must copy.
+func isSlice(k Kind) bool { return k == Bytes || k == JSON }
+
 // At returns the value at row i and true, or the zero value and false when
-// the value is null. It panics if T does not match the field kind or i is
-// out of range.
+// the value is null. Bytes and JSON values are copies. It panics if T does
+// not match the field kind or i is out of range.
 func At[T Value](f *Field, i int) (T, bool) {
 	v := typed[T](f)
 	if f.IsNull(i) {
 		var zero T
 		return zero, false
 	}
+	if isSlice(f.typ.Kind) {
+		return clone(v[i]), true
+	}
 	return v[i], true
 }
 
 // All iterates over every row of the field, yielding the row index and the
-// value with its validity. It panics if T does not match the field kind.
+// value with its validity. Bytes and JSON values are copies. It panics if T does not match the field kind.
 func All[T Value](f *Field) iter.Seq2[int, Null[T]] {
 	v := typed[T](f)
+	copyValues := isSlice(f.typ.Kind)
 	return func(yield func(int, Null[T]) bool) {
 		for i, x := range v {
 			n := Null[T]{V: x, Valid: f.validity == nil || f.validity.get(i)}
-			if !n.Valid {
+			switch {
+			case !n.Valid:
 				n.V = *new(T)
+			case copyValues:
+				n.V = clone(x)
 			}
 			if !yield(i, n) {
 				return
@@ -122,17 +174,22 @@ func All[T Value](f *Field) iter.Seq2[int, Null[T]] {
 	}
 }
 
-// Values returns a copy of the field values. Null rows hold the zero value;
+// Values returns a copy of the field values; Bytes and JSON values are
+// copied too. Null rows hold the zero value;
 // check [Field.IsNull] or [Field.NullCount] to tell them apart. It panics if
 // T does not match the field kind.
 func Values[T Value](f *Field) []T {
 	out := slices.Clone(typed[T](f))
-	if f.validity != nil {
-		var zero T
-		for i := range out {
-			if !f.validity.get(i) {
-				out[i] = zero
-			}
+	copyValues := isSlice(f.typ.Kind)
+	if f.validity == nil && !copyValues {
+		return out
+	}
+	for i := range out {
+		switch {
+		case f.validity != nil && !f.validity.get(i):
+			out[i] = *new(T)
+		case copyValues:
+			out[i] = clone(out[i])
 		}
 	}
 	return out
@@ -187,6 +244,9 @@ func newStorage(k Kind, capacity int) any {
 type bitmap []uint64
 
 func (b bitmap) get(i int) bool { return b[i/64]&(1<<(uint(i)%64)) != 0 }
+
+// has is like get, but treats rows past the end of the bitmap as unset.
+func (b bitmap) has(i int) bool { return i/64 < len(b) && b.get(i) }
 
 // set marks row i valid or null, growing the bitmap as needed.
 func (b *bitmap) set(i int, valid bool) {

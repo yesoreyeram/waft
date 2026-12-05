@@ -18,6 +18,10 @@ type Stream = iter.Seq2[*Frame, error]
 //     missing from any input (its values there are counted as missing).
 //   - Int64 and Float64 widen to Float64; any other kind mismatch widens to
 //     JSON. Each widening adds a [ReasonTypeWidened] reason.
+//   - Field metadata comes from the first input that has the field, except
+//     the classification, which is the most sensitive one of any input
+//     (see [MoreSensitive]).
+//   - Missing values stay missing (see [Field.IsMissing]).
 //   - Metadata is merged with [MergeMeta].
 func Concat(frames ...*Frame) (*Frame, error) {
 	if len(frames) == 0 {
@@ -39,6 +43,7 @@ func Concat(frames ...*Frame) (*Frame, error) {
 				continue
 			}
 			d := &defs[i]
+			d.Meta.Classification = MoreSensitive(d.Meta.Classification, fd.meta.Classification)
 			d.Type.Nullable = d.Type.Nullable || fd.typ.Nullable
 			if k := widen(d.Type.Kind, fd.typ.Kind); k != d.Type.Kind {
 				reasons = append(reasons, Reason{
@@ -110,7 +115,7 @@ func widen(a, b Kind) Kind {
 // convertValue reads row r of field f (nil when the field is absent) as a
 // value of kind to.
 func convertValue(f *Field, r int, to Kind) (any, error) {
-	if f == nil {
+	if f == nil || f.IsMissing(r) {
 		return Missing, nil
 	}
 	v := f.Value(r)
@@ -183,16 +188,15 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 
 // fitBytes returns the longest prefix of f whose size fits in max bytes.
 func fitBytes(f *Frame, max int64) *Frame {
-	lo, hi := 0, f.Len()
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		if f.Slice(0, mid).Size() <= max {
-			lo = mid
-		} else {
-			hi = mid - 1
+	var used int64
+	n := 0
+	for ; n < f.Len(); n++ {
+		used += f.rowSize(n)
+		if used > max {
+			break
 		}
 	}
-	return f.Slice(0, lo)
+	return f.Slice(0, n)
 }
 
 // encodeValue returns v (of kind k) as a JSON value, using the wire format.

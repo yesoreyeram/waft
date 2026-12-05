@@ -5,7 +5,8 @@
 - **Column-oriented and immutable.** One typed slice per field; frames are safe to share between goroutines once built.
 - **Nullable types.** Nullability is part of the type (`int64` vs `int64?`). Non-nullable fields never hold nulls; nullable fields keep a validity bitmap allocated only when the first null arrives. `null`, `""`, `0`, zero time and `NaN` are all distinct.
 - **Honest results.** Every frame has a status (`complete`, `stale`, `partial`, `truncated`, `failed`), reasons, statistics and lineage. Combining frames keeps the worst status and every reason.
-- **Bounded.** Builders enforce row and byte limits and mark the frame `truncated` instead of growing without bound.
+- **Bounded.** Builders enforce row and byte limits and mark the frame `truncated` instead of growing without bound. `Size` estimates memory: every cell, null or not, counts its fixed slot (1 byte for `bool`, 8 for `int64`, `float64` and `duration`, 16 for `string`, 24 for `time`, `bytes` and `json`) plus one validity byte, plus the length of string, bytes and JSON payloads.
+- **Safe to share.** Accessors (`Value`, `At`, `All`, `Values`) return copies of `bytes` and `json` values, so callers cannot change a built frame.
 - **Portable.** A versioned JSON wire format; Arrow and Grafana conversions live in other modules.
 
 Standard library only. Layer 0.
@@ -49,15 +50,15 @@ Null is JSON `null` in every kind.
 ## Null rules
 
 - A null in a non-nullable field is rejected (`ErrNullNotAllowed`), or with `Lenient()` widens the field to nullable and adds a `nullability_widened` reason.
-- `Missing` marks an absent value: stored as null, counted in `MissingCount`.
-- `Concat`: a field is nullable if it is nullable or absent in any batch; `int64` + `float64` widen to `float64`; other mismatches widen to `json`, with a `type_widened` reason.
+- `Missing` marks an absent value: stored as null and tracked per row (`IsMissing`, `MissingCount`). `Slice`, `Concat`, `Collect` and the wire format keep it.
+- `Concat`: a field is nullable if it is nullable or absent in any batch; `int64` + `float64` widen to `float64`; other mismatches widen to `json`, with a `type_widened` reason. Field metadata comes from the first batch with the field, except the classification, which is the most sensitive of any batch: unset < `public` < `internal` < `confidential` < `pii` < any unknown value (`MoreSensitive`).
 - The rules for filters, joins, aggregates and sorting are implemented by `transform` and `join`: predicates never match null unless they test for it, null join keys never match, aggregates skip nulls, nulls sort last.
 
 ## Wire format
 
 ```json
 {"frameVersion":1,"name":"demo","fields":[{"name":"n","type":"int64","nullable":true,"values":[7,null]}],
- "meta":{"status":"complete","stats":{"rows":2,"bytes":10}}}
+ "meta":{"status":"complete","stats":{"rows":2,"bytes":18}}}
 ```
 
-`UnmarshalJSON` rejects unknown versions and fields and validates the result. The `frametest` package compares frames in tests.
+A field lists the rows that hold `Missing` in `"missing"` (ascending row indices, each a null). A frame without fields keeps its row count in `stats.rows`. `MarshalJSON` fails on a time outside years 0 to 9999, which RFC 3339 cannot represent. `UnmarshalJSON` rejects unknown versions and fields and validates the result; its errors name the field, row and kind but never the cell value. The `frametest` package compares frames in tests.
