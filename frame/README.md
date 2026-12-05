@@ -62,4 +62,14 @@ Null is JSON `null` in every kind.
  "meta":{"status":"complete","stats":{"rows":2,"bytes":18}}}
 ```
 
-A field lists the rows that hold `Missing` in `"missing"` (ascending row indices, each a null). A frame without fields keeps its row count in `stats.rows`. `MarshalJSON` validates the frame first, so it fails rather than write something that would decode differently. Times are written in their own zone offset, or in UTC when the offset is not a whole number of minutes within ±24 hours (RFC 3339 cannot express it), so the instant always survives. `UnmarshalJSON` rejects input that is not valid UTF-8 (encoding/json would replace it with U+FFFD), data after the frame, unknown versions and fields, and validates the result; its errors name the field, path, row or kind but never quote the input (cell values, statuses, times, numbers, kinds or unknown keys), which may hold secrets. The `frametest` package compares frames in tests; it treats a nil and an empty non-null `bytes` value as equal, since JSON decodes one as the other, and compares `json` values by what they decode to, so whitespace and escaping (`<` versus `\u003c`) do not matter.
+A field lists the rows that hold `Missing` in `"missing"` (ascending row indices, each a null). A frame without fields keeps its row count in `stats.rows`. `MarshalJSON` validates the frame first, so it fails rather than write something that would decode differently. Times are written in their own zone offset, or in UTC when the offset is not a whole number of minutes within ±24 hours (RFC 3339 cannot express it), so the instant always survives.
+
+`UnmarshalJSON` is strict, so two different inputs never decode to the same frame by accident. Outside cell values it rejects (`ErrInvalid`):
+
+- a missing required member: `frameVersion`, `fields` and `meta`; a field's `name`, `type` and `values`; `meta.status` and `meta.stats`; `stats.rows` and `stats.bytes`; a reason's `code`. These are the members `MarshalJSON` always writes; the others (`name`, `nullable`, field `meta`, `missing`, `reasons`, `lineage`, `asOf`, `shape`, ...) may be omitted;
+- `null` anywhere except as a cell in `values` or inside a `json` cell (omit an optional member instead);
+- duplicate keys in an object, and keys that are not exactly a member name (encoding/json matches keys case-insensitively and keeps the last duplicate); keys inside `json` cells are data and are not checked;
+- a `\u` escape of a UTF-16 surrogate that is not part of a high-low pair, in any string or key, `json` cells included (encoding/json would replace it with U+FFFD); `NewBuilder` rejects such `json` cells too;
+- input that is not valid UTF-8, data after the frame, unknown versions and unknown members.
+
+It then validates the result. Its errors name the field, path, row or kind but never quote the input (cell values, statuses, times, numbers, kinds or keys), which may hold secrets. The `frametest` package compares frames in tests; it treats a nil and an empty non-null `bytes` value as equal, since JSON decodes one as the other, and compares `json` values by what they decode to, so whitespace and escaping (`<` versus `\u003c`) do not matter.

@@ -2,12 +2,14 @@ package frame
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -133,22 +135,21 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 }
 
 // UnmarshalJSON decodes a frame from the wire format and validates it.
-// Input that is not valid UTF-8, data after the frame and unknown frame
-// versions are rejected.
+// Decoding is strict (see [checkWire]): input that is not valid UTF-8,
+// unpaired surrogate escapes, duplicate, unknown or wrongly cased keys,
+// missing required members, null outside cells, data after the frame and
+// unknown frame versions are rejected.
 func (f *Frame) UnmarshalJSON(data []byte) error {
 	if !utf8.Valid(data) {
 		// encoding/json would silently replace it with U+FFFD.
 		return fmt.Errorf("%w: input is not valid UTF-8", ErrInvalid)
 	}
-	var w wireFrame
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&w); err != nil {
-		return decodeError(err)
+	if err := checkWire(data); err != nil {
+		return err
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		// json.Unmarshal checks this itself, but direct calls do not.
-		return fmt.Errorf("%w: data after the frame", ErrInvalid)
+	var w wireFrame
+	if err := json.Unmarshal(data, &w); err != nil {
+		return decodeError(err)
 	}
 	if w.FrameVersion != FrameVersion {
 		return fmt.Errorf("%w: unsupported frameVersion", ErrInvalid) // never quote input
@@ -241,8 +242,6 @@ func decodeError(err error) error {
 		return fmt.Errorf("%w: meta: invalid time (asOf or fetchedAt)", ErrInvalid)
 	case errors.Is(err, errUnknownStatus):
 		return fmt.Errorf("%w: meta.status: unknown status", ErrInvalid)
-	case strings.HasPrefix(err.Error(), "json: unknown field"):
-		return fmt.Errorf("%w: unknown field", ErrInvalid)
 	}
 	return fmt.Errorf("%w: malformed frame JSON", ErrInvalid)
 }
@@ -298,4 +297,177 @@ func unmarshalValue(k Kind, raw json.RawMessage) (any, error) {
 		return json.RawMessage(raw), nil
 	}
 	return nil, fmt.Errorf("invalid kind %s", k)
+}
+
+var (
+	rawMessageType      = reflect.TypeFor[json.RawMessage]()
+	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
+
+// checkWire applies the strictness rules of the wire format that
+// encoding/json does not, before data is decoded:
+//
+//   - every object of the wire format has unique keys, each the exact name
+//     of a member (encoding/json would match any case and keep the last
+//     duplicate);
+//   - every member without omitempty or omitzero is present: these are the
+//     members [Frame.MarshalJSON] always writes;
+//   - null appears only as a cell value or inside a json cell;
+//   - nothing follows the frame;
+//   - every \u escape of a UTF-16 surrogate is part of a pair (encoding/json
+//     would replace a lone one with U+FFFD).
+//
+// The members come from the wire types by reflection, so the rules follow
+// them. Errors name the path, never a key or value of the input.
+func checkWire(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber() // numbers are checked when decoded, not here
+	if err := checkValue(dec, reflect.TypeFor[wireFrame](), "frame"); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("%w: data after the frame", ErrInvalid)
+	}
+	if !pairedSurrogates(data) {
+		return fmt.Errorf("%w: a string holds an unpaired UTF-16 surrogate escape", ErrInvalid)
+	}
+	return nil
+}
+
+// checkValue reads the next JSON value from dec and checks it against the
+// wire type t (see [checkWire]). path names the value in errors.
+func checkValue(dec *json.Decoder, t reflect.Type, path string) error {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == rawMessageType { // a cell: any JSON value, null included
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return decodeError(err)
+		}
+		return nil
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return decodeError(err)
+	}
+	if tok == nil {
+		return fmt.Errorf("%w: %s is null", ErrInvalid, path)
+	}
+	delim, isDelim := tok.(json.Delim)
+	switch {
+	case reflect.PointerTo(t).Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType) ||
+		(t.Kind() != reflect.Struct && t.Kind() != reflect.Slice):
+		if isDelim {
+			return fmt.Errorf("%w: %s: wrong JSON type", ErrInvalid, path)
+		}
+		return nil
+	case t.Kind() == reflect.Slice:
+		if delim != '[' {
+			return fmt.Errorf("%w: %s: wrong JSON type", ErrInvalid, path)
+		}
+		for i := 0; dec.More(); i++ {
+			if err := checkValue(dec, t.Elem(), fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	default:
+		if delim != '{' {
+			return fmt.Errorf("%w: %s: wrong JSON type", ErrInvalid, path)
+		}
+		members := wireMembers(t)
+		seen := map[string]bool{}
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return decodeError(err)
+			}
+			key, _ := tok.(string)
+			m, ok := members[key]
+			if !ok {
+				return fmt.Errorf("%w: %s: unknown field (keys are case-sensitive)", ErrInvalid, path)
+			}
+			if seen[key] {
+				return fmt.Errorf("%w: %s.%s: duplicate key", ErrInvalid, path, key)
+			}
+			seen[key] = true
+			if err := checkValue(dec, m.typ, path+"."+key); err != nil {
+				return err
+			}
+		}
+		for key, m := range members {
+			if m.required && !seen[key] {
+				return fmt.Errorf("%w: %s.%s is required", ErrInvalid, path, key)
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // the closing ] or }
+		return decodeError(err)
+	}
+	return nil
+}
+
+type wireMember struct {
+	typ      reflect.Type
+	required bool
+}
+
+// wireMembers returns the JSON members of the struct type t by name.
+func wireMembers(t reflect.Type) map[string]wireMember {
+	out := map[string]wireMember{}
+	for f := range t.Fields() {
+		tag := f.Tag.Get("json")
+		if !f.IsExported() || tag == "-" {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		optional := strings.Contains(opts, "omitempty") || strings.Contains(opts, "omitzero")
+		out[name] = wireMember{typ: f.Type, required: !optional}
+	}
+	return out
+}
+
+// pairedSurrogates reports whether every \u escape of a UTF-16 surrogate in
+// the valid JSON data is a high surrogate directly followed by a low one.
+// Outside strings valid JSON has no backslash, so every backslash starts an
+// escape.
+func pairedSurrogates(data []byte) bool {
+	hex := func(i int) rune { // the 4 hex digits at data[i:], or -1
+		if i+4 > len(data) {
+			return -1
+		}
+		r, err := strconv.ParseUint(string(data[i:i+4]), 16, 32)
+		if err != nil {
+			return -1
+		}
+		return rune(r)
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++ // the escaped character
+		if i >= len(data) || data[i] != 'u' {
+			continue
+		}
+		r := hex(i + 1)
+		i += 4
+		switch {
+		case r >= 0xd800 && r < 0xdc00: // high: a low one must follow
+			if i+2 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+				return false
+			}
+			if lo := hex(i + 3); lo < 0xdc00 || lo > 0xdfff {
+				return false
+			}
+			i += 6
+		case r >= 0xdc00 && r <= 0xdfff: // low without a high one
+			return false
+		}
+	}
+	return true
 }

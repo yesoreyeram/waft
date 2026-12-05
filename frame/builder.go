@@ -333,7 +333,9 @@ func normalize(k Kind, v any) (any, error) {
 		default:
 			return nil, fmt.Errorf("%w: got %T, want json.RawMessage", ErrTypeMismatch, v)
 		}
-		if !json.Valid(raw) || !utf8.Valid(raw) {
+		// Like strings, a JSON value must decode to what it says: a lone
+		// surrogate escape would become U+FFFD.
+		if !json.Valid(raw) || !utf8.Valid(raw) || !pairedSurrogates(raw) {
 			return nil, fmt.Errorf("%w: invalid JSON value", ErrInvalid)
 		}
 		return json.RawMessage(raw), nil

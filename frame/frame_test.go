@@ -687,6 +687,16 @@ func FuzzJSONRoundTrip(f *testing.F) {
 	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"s":"<>&"}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`))
 	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"t","type":"time","values":["9999-12-31T23:59:59-23:59"]}],"meta":{"status":"stale","reasons":[{"code":"\ufffd"}],"stats":{"rows":1,"bytes":0},"lineage":[{"fetchedAt":"0000-01-01T00:00:00+23:59"}],"asOf":"2026-01-01T00:00:00+00:01","shape":"x"}} `))
 	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}} {}`))
+	f.Add([]byte(wire("string", `["\ud800","\ud83d\ude00","\ufffd"]`, `"status":"complete","stats":{"rows":3,"bytes":0}`)))
+	f.Add([]byte(wire("json", `[{"\udc00":"\ud800A"}]`, okMeta)))
+	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","Status":"failed","stats":{"rows":0,"bytes":0}}}`))
+	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","status":"failed","stats":{"rows":0,"bytes":0}}}`))
+	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":null,"stats":{"rows":0,"bytes":0}}}`))
+	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"stats":{"rows":0,"bytes":0},"shape":"t"}}`))
+	// hasReplacement reports whether b holds U+FFFD, literally or escaped.
+	hasReplacement := func(b []byte) bool {
+		return bytes.Contains(b, []byte("\uFFFD")) || bytes.Contains(bytes.ToLower(b), []byte(`\ufffd`))
+	}
 	f.Fuzz(func(t *testing.T, in []byte) {
 		var fr frame.Frame
 		if err := json.Unmarshal(in, &fr); err != nil {
@@ -699,12 +709,19 @@ func FuzzJSONRoundTrip(f *testing.F) {
 		if err != nil {
 			t.Fatalf("re-encode: %v", err)
 		}
+		if hasReplacement(out) && !hasReplacement(in) {
+			// Decoding replaced something (a lone surrogate, invalid UTF-8).
+			t.Fatalf("decoding produced U+FFFD that the input did not hold:\n%s", out)
+		}
 		var again frame.Frame
 		if err := json.Unmarshal(out, &again); err != nil {
 			t.Fatalf("decode of re-encoded frame: %v\n%s", err, out)
 		}
 		if err := frametest.Diff(&again, &fr); err != nil {
 			t.Fatalf("round trip changed the frame: %v", err)
+		}
+		if g, w := comparableMeta(again.Meta()), comparableMeta(fr.Meta()); !reflect.DeepEqual(g, w) {
+			t.Fatalf("metadata changed:\n got  %+v\n want %+v", g, w)
 		}
 	})
 }
@@ -1544,26 +1561,31 @@ func TestUnmarshalErrorsHideInputValues(t *testing.T) {
 	const secret = "SECRET"
 	const digits = "41111111111111111111111"
 	field := func(typ, values string) string {
-		return `{"frameVersion":1,"fields":[{"name":"a","type":"` + typ + `","values":` + values + `}],"meta":{"status":"complete","stats":{}}}`
+		return `{"frameVersion":1,"fields":[{"name":"a","type":"` + typ + `","values":` + values + `}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`
 	}
 	meta := func(m string) string {
 		return `{"frameVersion":1,"fields":[],"meta":{` + m + `}}`
 	}
 	tests := map[string]string{
-		"status":                meta(`"status":"` + secret + `","stats":{}`),
-		"asOf":                  meta(`"status":"complete","stats":{},"asOf":"` + secret + `"`),
-		"fetchedAt":             meta(`"status":"complete","stats":{},"lineage":[{"fetchedAt":"` + secret + `"}]`),
-		"rows":                  meta(`"status":"complete","stats":{"rows":` + digits + `}`),
-		"frameVersion":          `{"frameVersion":` + digits + `,"fields":[],"meta":{"status":"complete","stats":{}}}`,
-		"frameVersion in range": `{"frameVersion":4111111111,"fields":[],"meta":{"status":"complete","stats":{}}}`,
-		"trailing data":         `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{}}} "` + secret + `"`,
-		"missing":               `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missing":[` + digits + `],"values":[]}],"meta":{"status":"complete","stats":{}}}`,
+		"status":                meta(`"status":"` + secret + `","stats":{"rows":0,"bytes":0}`),
+		"asOf":                  meta(`"status":"complete","stats":{"rows":0,"bytes":0},"asOf":"` + secret + `"`),
+		"fetchedAt":             meta(`"status":"complete","stats":{"rows":0,"bytes":0},"lineage":[{"fetchedAt":"` + secret + `"}]`),
+		"rows":                  meta(`"status":"complete","stats":{"rows":` + digits + `,"bytes":0}`),
+		"frameVersion":          `{"frameVersion":` + digits + `,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"frameVersion in range": `{"frameVersion":4111111111,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"trailing data":         `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}} "` + secret + `"`,
+		"missing":               `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missing":[` + digits + `],"values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
 		"kind":                  field(secret, `[]`),
 		"unknown key":           `{"frameVersion":1,"` + secret + `":1}`,
 		"int cell":              field("int64", `["`+secret+`"]`),
 		"big int cell":          field("int64", `[`+digits+`]`),
 		"string cell":           field("string", `[`+digits+`]`),
 		"syntax":                `{"frameVersion":1,"name":"` + secret + `" ` + secret + `}`,
+		"case key":              `{"frameVersion":1,"` + strings.ToUpper("fields") + secret + `":[]}`,
+		"duplicate key":         `{"frameVersion":1,"name":"` + secret + `","name":"` + secret + `"}`,
+		"surrogate in key":      `{"frameVersion":1,"` + secret + `\ud800":1}`,
+		"surrogate in cell":     field("string", `["`+secret+`\ud800"]`),
+		"null status":           meta(`"status":null,"stats":{"rows":0,"bytes":0}`),
 	}
 	for name, in := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1576,5 +1598,233 @@ func TestUnmarshalErrorsHideInputValues(t *testing.T) {
 				t.Errorf("error exposes the input: %q", msg)
 			}
 		})
+	}
+}
+
+// wire returns a wire frame with one nullable field of kind typ holding
+// values, and the given meta object members.
+func wire(typ, values, meta string) string {
+	return `{"frameVersion":1,"fields":[{"name":"a","type":"` + typ + `","nullable":true,"values":` + values + `}],"meta":{` + meta + `}}`
+}
+
+const okMeta = `"status":"complete","stats":{"rows":1,"bytes":0}`
+
+func TestUnmarshalRejectsLoneSurrogates(t *testing.T) {
+	tests := map[string]string{
+		"high in string cell":     wire("string", `["\ud800"]`, okMeta),
+		"low in string cell":      wire("string", `["a\uDC00b"]`, okMeta),
+		"high then non-low":       wire("string", `["\ud800A"]`, okMeta),
+		"high then high":          wire("string", `["\ud800\ud800"]`, okMeta),
+		"high at end of string":   wire("string", `["x\uD83D"]`, okMeta),
+		"high then escaped quote": wire("string", `["\ud800\""]`, okMeta),
+		"in json cell":            wire("json", `[{"k":"\ud800"}]`, okMeta),
+		"in json cell key":        wire("json", `[{"\udfff":1}]`, okMeta),
+		"in field name":           `{"frameVersion":1,"fields":[{"name":"\ud800","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"in frame name":           `{"frameVersion":1,"name":"\ud800","fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"in reason code":          wire("string", `[null]`, okMeta+`,"reasons":[{"code":"\ud800"}]`),
+		"in lineage":              wire("string", `[null]`, okMeta+`,"lineage":[{"connector":"\ud800"}]`),
+		"in shape":                wire("string", `[null]`, okMeta+`,"shape":"\udc00"`),
+		"in object key":           `{"frameVersion":1,"\ud800":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			if err := json.Unmarshal([]byte(in), &f); !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+
+	// A valid pair is one character, in any case; an escaped backslash
+	// starts no escape.
+	var f frame.Frame
+	in := wire("string", `["\ud83d\uDE00","\\ud800"]`, `"status":"complete","stats":{"rows":2,"bytes":0}`)
+	if err := json.Unmarshal([]byte(in), &f); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := f.Field("a")
+	if got := []any{a.Value(0), a.Value(1)}; got[0] != "\U0001F600" || got[1] != `\ud800` {
+		t.Errorf("values = %q", got)
+	}
+}
+
+func TestBuilderRejectsLoneSurrogateInJSON(t *testing.T) {
+	b, _ := frame.NewBuilder([]frame.FieldDef{{Name: "j", Type: frame.NonNull(frame.JSON)}})
+	if err := b.AppendRow(json.RawMessage(`"\ud800"`)); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("error = %v, want ErrInvalid", err)
+	}
+	if err := b.AppendRow(json.RawMessage(`"\ud83d\ude00 \\ud800"`)); err != nil {
+		t.Errorf("valid pair: %v", err)
+	}
+}
+
+func TestUnmarshalRequiresFieldsAndRejectsNull(t *testing.T) {
+	const field = `{"name":"a","type":"int64","values":[]}`
+	frameWith := func(top, fld, meta string) string {
+		return `{` + top + `"fields":[` + fld + `],"meta":{` + meta + `}}`
+	}
+	const v1 = `"frameVersion":1,`
+	const meta = `"status":"complete","stats":{"rows":0,"bytes":0}`
+	tests := map[string]string{
+		"status omitted":       frameWith(v1, field, `"stats":{"rows":0,"bytes":0}`),
+		"status null":          frameWith(v1, field, `"status":null,"stats":{"rows":0,"bytes":0}`),
+		"frameVersion omitted": frameWith(``, field, meta),
+		"frameVersion null":    frameWith(`"frameVersion":null,`, field, meta),
+		"fields omitted":       `{"frameVersion":1,"meta":{` + meta + `}}`,
+		"fields null":          `{"frameVersion":1,"fields":null,"meta":{` + meta + `}}`,
+		"meta omitted":         `{"frameVersion":1,"fields":[]}`,
+		"meta null":            `{"frameVersion":1,"fields":[],"meta":null}`,
+		"name null":            frameWith(v1+`"name":null,`, field, meta),
+		"stats omitted":        frameWith(v1, field, `"status":"complete"`),
+		"stats null":           frameWith(v1, field, `"status":"complete","stats":null`),
+		"rows omitted":         frameWith(v1, field, `"status":"complete","stats":{"bytes":0}`),
+		"bytes null":           frameWith(v1, field, `"status":"complete","stats":{"rows":0,"bytes":null}`),
+		"field name omitted":   frameWith(v1, `{"type":"int64","values":[]}`, meta),
+		"field type omitted":   frameWith(v1, `{"name":"a","values":[]}`, meta),
+		"field type null":      frameWith(v1, `{"name":"a","type":null,"values":[]}`, meta),
+		"values omitted":       frameWith(v1, `{"name":"a","type":"int64"}`, meta),
+		"values null":          frameWith(v1, `{"name":"a","type":"int64","values":null}`, meta),
+		"field null":           frameWith(v1, `null`, meta),
+		"nullable null":        frameWith(v1, `{"name":"a","type":"int64","nullable":null,"values":[]}`, meta),
+		"field meta null":      frameWith(v1, `{"name":"a","type":"int64","meta":null,"values":[]}`, meta),
+		"field meta unit null": frameWith(v1, `{"name":"a","type":"int64","meta":{"unit":null},"values":[]}`, meta),
+		"missing null":         frameWith(v1, `{"name":"a","type":"int64","nullable":true,"missing":null,"values":[null]}`, meta),
+		"missing entry null":   frameWith(v1, `{"name":"a","type":"int64","nullable":true,"missing":[null],"values":[null]}`, meta),
+		"reasons null":         frameWith(v1, field, meta+`,"reasons":null`),
+		"reason null":          frameWith(v1, field, meta+`,"reasons":[null]`),
+		"reason code omitted":  frameWith(v1, field, meta+`,"reasons":[{"message":"m"}]`),
+		"reason count null":    frameWith(v1, field, meta+`,"reasons":[{"code":"c","count":null}]`),
+		"lineage null":         frameWith(v1, field, meta+`,"lineage":null`),
+		"source null":          frameWith(v1, field, meta+`,"lineage":[null]`),
+		"fetchedAt null":       frameWith(v1, field, meta+`,"lineage":[{"fetchedAt":null}]`),
+		"asOf null":            frameWith(v1, field, meta+`,"asOf":null`),
+		"shape null":           frameWith(v1, field, meta+`,"shape":null`),
+		"top level null":       `null`,
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			if err := f.UnmarshalJSON([]byte(in)); !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+
+	// Null cells, and nulls inside json cells, are allowed.
+	var f frame.Frame
+	in := `{"frameVersion":1,"fields":[{"name":"j","type":"json","nullable":true,"missing":[1],"values":[{"k":null},null]}],"meta":{"status":"complete","stats":{"rows":2,"bytes":0}}}`
+	if err := json.Unmarshal([]byte(in), &f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnmarshalRejectsDuplicateAndCaseMismatchedKeys(t *testing.T) {
+	const meta = `"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}`
+	tests := map[string]string{
+		"duplicate frameVersion": `{"frameVersion":1,"frameVersion":1,"fields":[],` + meta + `}`,
+		"duplicate name":         `{"frameVersion":1,"name":"a","name":"b","fields":[],` + meta + `}`,
+		"duplicate status":       `{"frameVersion":1,"fields":[],"meta":{"status":"failed","status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"duplicate rows":         `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"rows":5,"bytes":0}}}`,
+		"duplicate field key":    `{"frameVersion":1,"fields":[{"name":"a","type":"int64","type":"string","values":[]}],` + meta + `}`,
+		"duplicate escaped":      `{"frameVersion":1,"name":"a","name":"b","fields":[],` + meta + `}`,
+		"FrameVersion":           `{"FrameVersion":1,"fields":[],` + meta + `}`,
+		"Status":                 `{"frameVersion":1,"fields":[],"meta":{"Status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"case duplicate":         `{"frameVersion":1,"fields":[],"meta":{"status":"complete","STATUS":"failed","stats":{"rows":0,"bytes":0}}}`,
+		"NAME in field":          `{"frameVersion":1,"fields":[{"NAME":"a","type":"int64","values":[]}],` + meta + `}`,
+		"kelvin sign":            `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0},"lineage":[{"\u212aonnector":"x"}]}}`,
+		"key from other object":  `{"frameVersion":1,"fields":[],"meta":{"status":"complete","code":"x","stats":{"rows":0,"bytes":0}}}`,
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			if err := f.UnmarshalJSON([]byte(in)); !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+
+	// Inside a json cell, keys are data and are kept as written.
+	var f frame.Frame
+	in := `{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"k":1,"k":2,"K":3}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`
+	if err := json.Unmarshal([]byte(in), &f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// metaVariants returns, for every string in Meta (directly or in the
+// element of a slice) and every slice in Meta, a Meta where that part alone
+// is large. It finds them by reflection, so a field added to Meta later is
+// covered too.
+func metaVariants() map[string]frame.Meta {
+	big := strings.Repeat("x", 1<<20)
+	out := map[string]frame.Meta{}
+	typ := reflect.TypeFor[frame.Meta]()
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		set := func(name string, v reflect.Value) {
+			var m frame.Meta
+			reflect.ValueOf(&m).Elem().Field(i).Set(v)
+			out[name] = m
+		}
+		switch f.Type.Kind() {
+		case reflect.String:
+			set(f.Name, reflect.ValueOf(big).Convert(f.Type))
+		case reflect.Slice:
+			set(f.Name+" length", reflect.MakeSlice(f.Type, 1<<16, 1<<16))
+			elem := f.Type.Elem()
+			for j := range elem.NumField() {
+				if elem.Field(j).Type.Kind() == reflect.String {
+					s := reflect.MakeSlice(f.Type, 1, 1)
+					s.Index(0).Field(j).SetString(big)
+					set(f.Name+"."+elem.Field(j).Name, s)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// TestCollectCountsEveryMetaPart grows each part of Meta in turn and checks
+// that what Collect keeps stays within MaxBytes, whether the large batch
+// comes first or later.
+func TestCollectCountsEveryMetaPart(t *testing.T) {
+	const maxBytes = 4096
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	small := build(t, defs, [][]any{{int64(1)}})
+	variants := metaVariants()
+	if len(variants) < 10 {
+		t.Fatalf("found only %d variants", len(variants))
+	}
+	for name, m := range variants {
+		large := build(t, defs, nil).WithMeta(m)
+		for _, batches := range [][]*frame.Frame{{large}, {small, large}} {
+			got, err := frame.Collect(stream(batches, -1), frame.Limits{MaxBytes: maxBytes})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			kept := got.Meta()
+			if n := len(kept.Reasons); n > 0 && kept.Reasons[n-1].Code == frame.ReasonByteCap {
+				kept.Reasons = kept.Reasons[:n-1] // added by Collect itself
+			}
+			enc, _ := json.Marshal(kept)
+			if size := got.Size() + int64(len(enc)); size > maxBytes {
+				t.Errorf("%s, %d batches: kept about %d bytes, over MaxBytes %d", name, len(batches), size, maxBytes)
+			}
+			if got.Status() != frame.StatusTruncated {
+				t.Errorf("%s, %d batches: status = %s, want truncated", name, len(batches), got.Status())
+			}
+		}
+	}
+}
+
+func TestCollectCountsShape(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	empty := build(t, defs, nil).WithMeta(frame.Meta{Shape: frame.Shape(strings.Repeat("x", 1<<20))})
+	got, err := frame.Collect(stream([]*frame.Frame{empty}, -1), frame.Limits{MaxBytes: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := got.Meta().Shape; len(s) > 128 || got.Status() != frame.StatusTruncated {
+		t.Errorf("kept a shape of %d bytes, status %s", len(s), got.Status())
 	}
 }

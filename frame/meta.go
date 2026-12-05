@@ -218,9 +218,11 @@ func (m Meta) clone() Meta {
 const metaOverhead = 64
 
 // size estimates the memory m holds, for [Collect]'s byte budget: a fixed
-// overhead plus each reason and source with its strings.
+// overhead, the shape, and each reason and source with its strings. It is
+// the one place that sizes metadata: every string and slice of Meta must be
+// counted here.
 func (m Meta) size() int64 {
-	n := int64(metaOverhead)
+	n := int64(metaOverhead + len(m.Shape))
 	for _, r := range m.Reasons {
 		n += int64(metaOverhead + len(r.Code) + len(r.Message) + len(r.Node))
 	}

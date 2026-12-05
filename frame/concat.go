@@ -175,12 +175,12 @@ func convertValue(f *Field, r int, to Kind) (any, error) {
 // the result.
 //
 // Every batch is kept until the end, so besides its cells each batch counts
-// a fixed overhead plus the size of its reasons and lineage toward
-// MaxBytes. With MaxBytes set, a stream of empty batches therefore stops
-// too; with only MaxRows set, only rows are bounded. If even the first
-// batch's metadata is over MaxBytes, the result keeps that batch's name and
-// schema, without rows, reasons or lineage. The overhead is not
-// part of the result's [Frame.Size].
+// a fixed overhead plus the size of its metadata (reasons, lineage and
+// shape, with every string) toward MaxBytes. With MaxBytes set, a stream of
+// empty batches therefore stops too; with only MaxRows set, only rows are
+// bounded. If even the first batch's metadata is over MaxBytes, the result
+// keeps that batch's name and schema, without rows, reasons, lineage or
+// shape. The metadata size is not part of the result's [Frame.Size].
 func Collect(s Stream, limits Limits) (*Frame, error) {
 	var batches []*Frame
 	var rows int
@@ -250,11 +250,12 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 	return out.WithMeta(m), streamErr
 }
 
-// schemaOnly returns f without rows, reasons or lineage: what [Collect]
-// keeps of a first batch whose metadata alone is over the byte budget.
+// schemaOnly returns f without rows or variable-length metadata (reasons,
+// lineage, shape): what [Collect] keeps of a first batch whose metadata
+// alone is over the byte budget.
 func schemaOnly(f *Frame) *Frame {
 	m := f.Meta()
-	m.Reasons, m.Lineage = nil, nil
+	m.Reasons, m.Lineage, m.Shape = nil, nil, ""
 	return f.Slice(0, 0).WithMeta(m)
 }
 
