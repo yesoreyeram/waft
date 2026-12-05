@@ -133,11 +133,27 @@ func (e *Error) LogValue() slog.Value {
 	return slog.GroupValue(attrs...)
 }
 
-// As returns the outermost [*Error] in err's chain, if there is one.
+// As returns the outermost [*Error] in err's chain, if there is one. It
+// walks the chain in the same depth-first order as [errors.As], following
+// both Unwrap() error and Unwrap() []error, but skips typed-nil *Error
+// values so that one cannot hide a real classification behind it.
 func As(err error) (*Error, bool) {
-	var e *Error
-	if errors.As(err, &e) && e != nil {
-		return e, true
+	switch x := err.(type) {
+	case nil:
+		return nil, false
+	case *Error:
+		if x != nil {
+			return x, true
+		}
+		return nil, false
+	case interface{ Unwrap() error }:
+		return As(x.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, child := range x.Unwrap() {
+			if e, ok := As(child); ok {
+				return e, true
+			}
+		}
 	}
 	return nil, false
 }

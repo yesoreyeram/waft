@@ -192,6 +192,37 @@ func TestAs(t *testing.T) {
 	}
 }
 
+func TestAsSkipsTypedNil(t *testing.T) {
+	var typedNil *faults.Error
+	retry := faults.New(faults.Retryable, "connector.unavailable", "Unavailable.")
+	cases := map[string]error{
+		"join":         errors.Join(typedNil, retry),
+		"wrapped join": fmt.Errorf("op: %w", errors.Join(io.EOF, typedNil, retry)),
+		"multi %w":     fmt.Errorf("%w; %w", typedNil, retry),
+		"nested joins": errors.Join(errors.Join(typedNil), fmt.Errorf("x: %w", retry)),
+	}
+	for name, err := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, ok := faults.As(err)
+			if !ok || e != retry {
+				t.Fatalf("As = %v, %v; want the retryable error", e, ok)
+			}
+			if !faults.IsRetryable(err) {
+				t.Error("IsRetryable = false")
+			}
+			if got := faults.HTTPStatus(err); got != 503 {
+				t.Errorf("HTTPStatus = %d, want 503", got)
+			}
+		})
+	}
+	if _, ok := faults.As(errors.Join(typedNil)); ok {
+		t.Error("As found an *Error in a join holding only a typed nil")
+	}
+	if _, ok := faults.As(typedNil); ok {
+		t.Error("As(typed nil) reported ok")
+	}
+}
+
 func TestPublicMessageNeverLeaks(t *testing.T) {
 	const secret = "token=s3cr3t"
 	errs := []error{
