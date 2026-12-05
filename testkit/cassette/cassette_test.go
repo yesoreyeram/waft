@@ -1050,3 +1050,58 @@ func TestRecordRejectsWhatParseRejects(t *testing.T) {
 		})
 	}
 }
+
+// TestCancelledBodylessRequest checks that a done context fails a request
+// without a body in both modes, as it fails one with a body, and that
+// record mode never forwards it.
+func TestCancelledBodylessRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	forwarded := false
+	next := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		forwarded = true
+		return nil, errors.New("unexpected")
+	})
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	play, err := New(Options{Path: writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a"},"response":{"status_code":200}}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, rt := range map[string]http.RoundTripper{"record": rec, "replay": play} {
+		for _, body := range []io.Reader{nil, http.NoBody} {
+			req, _ := http.NewRequestWithContext(ctx, "GET", "http://x/a", body)
+			if _, err := rt.RoundTrip(req); !errors.Is(err, context.Canceled) {
+				t.Errorf("%s: RoundTrip = %v, want context.Canceled", name, err)
+			}
+		}
+	}
+	if forwarded {
+		t.Error("record mode forwarded a cancelled request")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type idleCloser struct {
+	roundTripFunc
+	closed int
+}
+
+func (c *idleCloser) CloseIdleConnections() { c.closed++ }
+
+func TestCloseIdleConnections(t *testing.T) {
+	next := &idleCloser{}
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&http.Client{Transport: rec}).CloseIdleConnections()
+	if next.closed != 1 {
+		t.Errorf("CloseIdleConnections forwarded %d times, want 1", next.closed)
+	}
+}

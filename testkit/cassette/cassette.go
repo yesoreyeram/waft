@@ -176,6 +176,16 @@ func New(opts Options) (*Transport, error) {
 	return t, nil
 }
 
+// CloseIdleConnections closes the idle connections of the transport that
+// [Record] mode forwards to, if it has that method, as
+// [http.Client.CloseIdleConnections] expects of a transport. Replay mode
+// holds no connections.
+func (t *Transport) CloseIdleConnections() {
+	if c, ok := t.next.(interface{ CloseIdleConnections() }); ok && t.mode == Record {
+		c.CloseIdleConnections()
+	}
+}
+
 // RoundTrip records or replays req, depending on the mode.
 // An empty method means GET, as in net/http. Reading the request body
 // stops when req's context is cancelled.
@@ -658,7 +668,9 @@ func checkResponseMeta(r Response) error {
 // ctx.Err(), even if the body reported a clean end.
 func readBody(ctx context.Context, r io.ReadCloser, limit int64) ([]byte, error) {
 	if r == nil || r == http.NoBody {
-		return nil, nil
+		// Nothing to read, but a done context still fails, as it does
+		// for a request with a body.
+		return nil, ctx.Err()
 	}
 	var once sync.Once
 	closeBody := func() { once.Do(func() { r.Close() }) }
