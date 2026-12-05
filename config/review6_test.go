@@ -153,3 +153,19 @@ func TestDecodeRejectsNodePointers(t *testing.T) {
 		t.Errorf("Decode = %v", err)
 	}
 }
+
+func TestDecodeIntoRootNode(t *testing.T) {
+	// The destination itself may be a yaml.Node: yaml.v3 stores the
+	// document there, as for a yaml.Node field.
+	var n yaml.Node
+	if err := Decode([]byte("a: 2.5\nb: [x]\n"), &n); err != nil {
+		t.Fatalf("Decode(&yaml.Node) = %v", err)
+	}
+	var m struct {
+		A float64  `yaml:"a"`
+		B []string `yaml:"b"`
+	}
+	if err := n.Decode(&m); err != nil || m.A != 2.5 || len(m.B) != 1 {
+		t.Errorf("decoded node = %+v, %v", m, err)
+	}
+}

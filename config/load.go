@@ -76,7 +76,7 @@ func Decode(data []byte, dst any) error {
 	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return errors.New("config: Decode needs a non-nil pointer")
 	}
-	if err := checkType(v.Type(), map[reflect.Type]bool{}); err != nil {
+	if err := checkType(v.Type().Elem(), map[reflect.Type]bool{}); err != nil {
 		return err
 	}
 	// Parse first, so syntax errors are reported before dst is touched and
@@ -97,7 +97,7 @@ func Decode(data []byte, dst any) error {
 		return err
 	}
 	c := checker{budget: maxVisits}
-	c.check(&root, v.Type(), nil)
+	c.check(&root, v.Type().Elem(), nil)
 	if len(c.problems) > 0 {
 		return &DecodeError{Problems: c.problems}
 	}
