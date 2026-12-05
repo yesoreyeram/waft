@@ -3,6 +3,7 @@ package obs
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -38,11 +39,9 @@ func StartSpan(ctx context.Context, tracer trace.Tracer, name string, attrs ...a
 	return tracer.Start(ctx, name, trace.WithAttributes(attrs...))
 }
 
-// End ends span. When err is not nil it first records err as a span event,
-// sets the span status to Error, and adds [AttrErrorCode] and
-// [AttrErrorCategory] when err, or an error it wraps, has a
-// ErrorCode() string or ErrorCategory() string method. A nil err leaves the status
-// unset, as the OpenTelemetry conventions recommend.
+// End ends span. When err is not nil it first records err as with
+// [RecordError]. A nil err leaves the status unset, as the OpenTelemetry
+// conventions recommend.
 func End(span trace.Span, err error) {
 	if err != nil {
 		RecordError(span, err)
@@ -50,17 +49,37 @@ func End(span trace.Span, err error) {
 	span.End()
 }
 
-// RecordError records err on span and sets the span status to Error,
-// without ending the span. It adds [AttrErrorCode] and [AttrErrorCategory]
-// like [End]. A nil err does nothing.
+// RecordError records err on span as an "exception" event and sets the
+// span status to Error, without ending the span. It adds [AttrErrorCode]
+// and [AttrErrorCategory] when err, or an error it wraps, has an
+// ErrorCode() string or ErrorCategory() string method. A nil err does
+// nothing.
+//
+// Spans leave the process, so the raw error text, which can carry
+// credentials (a URL with a token, say), is never recorded. The message is
+// the error code when there is one and "error" otherwise, and the event
+// carries the error's Go type. Code that can redact, such as a connector
+// using the redact module, may add the redacted text as its own attribute.
 func RecordError(span trace.Span, err error) {
 	if err == nil {
 		return
 	}
 	attrs := errorAttrs(err)
 	span.SetAttributes(attrs...)
-	span.RecordError(err)
-	span.SetStatus(codes.Error, err.Error())
+	msg := safeMessage(err)
+	span.AddEvent("exception", trace.WithAttributes(
+		attribute.String("exception.type", fmt.Sprintf("%T", err)),
+		attribute.String("exception.message", msg),
+	))
+	span.SetStatus(codes.Error, msg)
+}
+
+// safeMessage returns a description of err that never includes its text.
+func safeMessage(err error) string {
+	if c, ok := errors.AsType[coder](err); ok && c.ErrorCode() != "" {
+		return c.ErrorCode()
+	}
+	return "error"
 }
 
 // errorAttrs returns the code and category attributes of err, if any.

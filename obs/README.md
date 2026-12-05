@@ -8,7 +8,7 @@ Layer 0: it imports no other Waft module.
 
 - **Logging.** `NewLogger` builds a JSON or text `*slog.Logger`. Its handler adds the attributes carried by the context (run id, node id, tenant, caller, and anything added with `WithAttrs`) and the `trace_id` and `span_id` of the active span to every record. `NewContextHandler` adds the same behaviour to any `slog.Handler`.
 - **Telemetry setup.** `Setup` builds a tracer provider and a meter provider with a service resource, a sampler and, when an endpoint is configured, OTLP/HTTP exporters. `Providers.Shutdown` flushes within the context deadline.
-- **Spans.** `StartSpan` and `End` create and finish spans the same way everywhere. `End` records the error, sets the status, and adds `waft.error.code` and `waft.error.category` when the error has `ErrorCode() string` or `ErrorCategory() string` methods, which `faults.Error` provides. `SetResultStatus` records a frame's status and row count.
+- **Spans.** `StartSpan` and `End` create and finish spans the same way everywhere. `End` records the error without its text (spans leave the process, so the message is the error code or "error", plus the Go type), sets the status, and adds `waft.error.code` and `waft.error.category` when the error has `ErrorCode() string` or `ErrorCategory() string` methods, which `faults.Error` provides. `SetResultStatus` records a frame's status and row count.
 - **RED metrics.** `NewDependencyMetrics` records request count, error count and duration for calls to an outside dependency.
 - **Conventions.** Attribute and metric names are constants in [`attrs.go`](attrs.go).
 

@@ -69,7 +69,9 @@ func NewDependencyMetrics(meter metric.Meter, dependency string) (*DependencyMet
 // measurement; keep their values to a small, fixed set to bound metric
 // cardinality.
 func (m *DependencyMetrics) Record(ctx context.Context, d time.Duration, err error, attrs ...attribute.KeyValue) {
-	all := append([]attribute.KeyValue{m.dependency}, attrs...)
+	// The dependency goes last: attribute sets keep the last value of a
+	// key, so attrs can never relabel which dependency is measured.
+	all := append(slices.Clone(attrs), m.dependency)
 	set := metric.WithAttributes(all...)
 	m.requests.Add(ctx, 1, set)
 	m.duration.Record(ctx, d.Seconds(), set)

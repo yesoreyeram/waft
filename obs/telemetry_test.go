@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -195,7 +196,7 @@ func TestEnd(t *testing.T) {
 			if s.Status.Code != tt.wantStatus {
 				t.Errorf("status = %v, want %v", s.Status.Code, tt.wantStatus)
 			}
-			if tt.err != nil && s.Status.Description != tt.err.Error() {
+			if tt.err != nil && s.Status.Description != safeMessage(tt.err) {
 				t.Errorf("status description = %q", s.Status.Description)
 			}
 			if len(s.Events) != tt.wantEvents {
@@ -297,6 +298,7 @@ func TestDependencyMetrics(t *testing.T) {
 		wantErrAtt map[string]string
 	}{
 		{name: "successes", calls: []error{nil, nil}, wantReqs: 2},
+		{name: "attrs cannot relabel the dependency", calls: []error{nil}, attrs: []attribute.KeyValue{attribute.String(AttrDependency, "other")}, wantReqs: 1},
 		{name: "plain error", calls: []error{nil, errors.New("x")}, wantReqs: 2, wantErrs: 1},
 		{
 			name:       "coded error with operation",
@@ -493,5 +495,32 @@ func TestSetupDoesNotSetGlobals(t *testing.T) {
 	_, _, _ = setupMemory(t, Config{})
 	if otel.GetTracerProvider() != before {
 		t.Fatal("Setup changed the global tracer provider")
+	}
+}
+
+func TestRecordErrorNeverExportsErrorText(t *testing.T) {
+	const secret = "hunter2"
+	errs := []error{
+		fmt.Errorf("fetch: %w", &url.Error{Op: "Get", URL: "https://api.example.com/x?token=" + secret, Err: errors.New("timeout")}),
+		fmt.Errorf("query %s: %w", secret, faultErr{"connector.unavailable", "retryable"}),
+	}
+	for _, err := range errs {
+		p, exp, _ := setupMemory(t, Config{})
+		_, span := StartSpan(context.Background(), p.Tracer("t"), "op")
+		End(span, err)
+		if err := p.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		s := exp.GetSpans()[0]
+		if strings.Contains(s.Status.Description, secret) {
+			t.Errorf("status leaked: %q", s.Status.Description)
+		}
+		for _, ev := range s.Events {
+			for _, a := range ev.Attributes {
+				if strings.Contains(a.Value.String(), secret) {
+					t.Errorf("event %s attribute %s leaked: %q", ev.Name, a.Key, a.Value.String())
+				}
+			}
+		}
 	}
 }

@@ -110,7 +110,7 @@ func ExampleEnd() {
 		fmt.Println(kv.Key, "=", kv.Value.AsString())
 	}
 	// Output:
-	// Error fetch page 2: rate limited
+	// Error connector.rate_limited
 	// waft.error.code = connector.rate_limited
 	// waft.error.category = limit
 }
