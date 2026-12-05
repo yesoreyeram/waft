@@ -2,6 +2,7 @@ package testkit
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -153,7 +154,9 @@ func (c *FakeClock) moveTo(t time.Time) {
 	}
 	for len(c.timers) > 0 && !c.timers[0].when.After(t) {
 		next := c.timers[0]
-		c.timers = c.timers[1:]
+		// slices.Delete clears the freed slot, so a fired timer is not
+		// kept alive by the backing array.
+		c.timers = slices.Delete(c.timers, 0, 1)
 		c.now = next.when
 		next.fire(c.now)
 	}
@@ -212,7 +215,7 @@ func (c *FakeClock) schedule(t *fakeTimer, d time.Duration) {
 func (c *FakeClock) remove(t *fakeTimer) bool {
 	for i, o := range c.timers {
 		if o == t {
-			c.timers = append(c.timers[:i], c.timers[i+1:]...)
+			c.timers = slices.Delete(c.timers, i, i+1) // clears the freed slot
 			c.notify()
 			return true
 		}

@@ -121,8 +121,8 @@ type Transport struct {
 
 	mu           sync.Mutex
 	interactions []Interaction
-	size         int64  // Record mode: approximate encoded size of the cassette
-	used         []bool // Replay mode: interactions already served
+	size         int64              // Record mode: approximate encoded size of the cassette
+	pending      map[matchKey][]int // Replay mode: unused interactions per request, in file order
 }
 
 // New returns a Transport for opts. In Replay mode it reads the cassette
@@ -161,7 +161,11 @@ func New(opts Options) (*Transport, error) {
 			return nil, fmt.Errorf("cassette: %s: %w", opts.Path, err)
 		}
 		t.interactions = c.Interactions
-		t.used = make([]bool, len(c.Interactions))
+		t.pending = make(map[matchKey][]int)
+		for i, in := range c.Interactions {
+			k := matchKey{in.Request.Method, in.Request.URL, in.Request.BodySHA256}
+			t.pending[k] = append(t.pending[k], i)
+		}
 	default:
 		return nil, fmt.Errorf("cassette: unknown mode %d", int(opts.Mode))
 	}
@@ -304,12 +308,12 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 		return nil, err // like a real transport; the interaction stays unused
 	}
 	method, url, sum := req.Method, req.URL.String(), hash(body)
+	key := matchKey{method, url, sum}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for i, in := range t.interactions {
-		if t.used[i] || in.Request.Method != method || in.Request.URL != url || in.Request.BodySHA256 != sum {
-			continue
-		}
+	if queue := t.pending[key]; len(queue) > 0 {
+		i := queue[0]
+		in := t.interactions[i]
 		respBody, err := decodeBody(in.Response.Body, in.Response.BodyEncoding)
 		if err != nil {
 			return nil, fmt.Errorf("cassette: interaction %d: %w", i, err)
@@ -330,7 +334,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 		if err := req.Context().Err(); err != nil {
 			return nil, err
 		}
-		t.used[i] = true
+		t.pending[key] = queue[1:]
 		return &http.Response{
 			Status:        fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode)),
 			StatusCode:    in.Response.StatusCode,
@@ -348,6 +352,11 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 	return nil, fmt.Errorf("cassette: no unused interaction in %s for %s %s with body sha256 %s; re-record the cassette",
 		t.path, method, url, sum)
 }
+
+// matchKey identifies the requests an interaction answers. Replay keeps the
+// unused interactions of each key in a queue, so finding one takes constant
+// time however long the cassette is.
+type matchKey struct{ method, url, bodySHA256 string }
 
 // redactHeader returns a copy of h with sensitive values replaced.
 func (t *Transport) redactHeader(h http.Header) http.Header {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -289,7 +290,7 @@ func FuzzParse(f *testing.F) {
 	})
 }
 
-func writeCassette(t *testing.T, data string) string {
+func writeCassette(t testing.TB, data string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "c.json")
 	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
@@ -404,7 +405,7 @@ func TestReplayResponseBodyLimit(t *testing.T) {
 	if _, _, err := do(t, play, "GET", "http://x/a", "", nil); err == nil || !strings.Contains(err.Error(), "larger than 4 bytes") {
 		t.Errorf("err = %v, want body limit error", err)
 	}
-	if play.used[0] {
+	if q := play.pending[matchKey{"GET", "http://x/a", hash(nil)}]; len(q) != 1 {
 		t.Error("a refused interaction was marked as used")
 	}
 	// Request bodies are bounded in Replay mode as in Record mode.
@@ -842,5 +843,66 @@ func TestReadBodyCancelledWithEOF(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("readBody blocked after the context was cancelled")
+	}
+}
+
+func TestReplayServesIdenticalRequestsInOrder(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"version":1,"interactions":[`)
+	const n = 3
+	for i := range n {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"request":{"method":"GET","url":"http://x/a","body_sha256":"%s"},"response":{"status_code":200,"body":"r%d"}}`, hash(nil), i)
+	}
+	b.WriteString(`,{"request":{"method":"GET","url":"http://x/b","body_sha256":"` + hash(nil) + `"},"response":{"status_code":200,"body":"b"}}]}`)
+	play, err := New(Options{Path: writeCassette(t, b.String())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, body, err := do(t, play, "GET", "http://x/b", "", nil); err != nil || body != "b" {
+		t.Fatalf("b: %q, %v", body, err)
+	}
+	for i := range n {
+		if _, body, err := do(t, play, "GET", "http://x/a", "", nil); err != nil || body != fmt.Sprintf("r%d", i) {
+			t.Fatalf("request %d: %q, %v", i, body, err)
+		}
+	}
+	if _, _, err := do(t, play, "GET", "http://x/a", "", nil); err == nil {
+		t.Error("a fourth request was served; want no unused interaction")
+	}
+}
+
+// BenchmarkReplayLongCassette replays every interaction of a long cassette;
+// the cost per request should not grow with the cassette's length.
+func BenchmarkReplayLongCassette(b *testing.B) {
+	for _, n := range []int{100, 2000} {
+		var sb strings.Builder
+		sb.WriteString(`{"version":1,"interactions":[`)
+		for i := range n {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			fmt.Fprintf(&sb, `{"request":{"method":"GET","url":"http://x/%d","body_sha256":"%s"},"response":{"status_code":200,"body":"ok"}}`, i, hash(nil))
+		}
+		sb.WriteString("]}")
+		path := writeCassette(b, sb.String())
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for b.Loop() {
+				play, err := New(Options{Path: path})
+				if err != nil {
+					b.Fatal(err)
+				}
+				for i := n - 1; i >= 0; i-- { // last first: the worst case for a scan
+					req, _ := http.NewRequest("GET", fmt.Sprintf("http://x/%d", i), nil)
+					resp, err := play.RoundTrip(req)
+					if err != nil {
+						b.Fatal(err)
+					}
+					resp.Body.Close()
+				}
+			}
+		})
 	}
 }

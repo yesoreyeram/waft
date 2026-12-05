@@ -6,7 +6,7 @@ All notable changes to this module are documented here. The format follows [Keep
 
 ### Added
 
-- `Clock` interface with `RealClock` and a deterministic, concurrency-safe `FakeClock`.
+- `Clock` interface with `RealClock` and a deterministic, concurrency-safe `FakeClock`; fired and stopped fake timers are released, not kept alive by the pending list.
 - `CheckGoroutines` goroutine leak check.
-- `cassette`: HTTP record and replay `http.RoundTripper` with header and trailer redaction, and a record-time size budget matching the cassette file limit. Cassettes keep the response protocol and `Uncompressed` (optional `proto`, `proto_major`, `proto_minor` and `uncompressed` fields; absent means HTTP/1.1). An empty method is treated as `GET`, and request contexts are honoured while reading bodies and replaying: a body cut short by cancellation is never recorded, and a replay cancelled while waiting leaves its interaction unused.
+- `cassette`: HTTP record and replay `http.RoundTripper` with header and trailer redaction, and a record-time size budget matching the cassette file limit. Cassettes keep the response protocol and `Uncompressed` (optional `proto`, `proto_major`, `proto_minor` and `uncompressed` fields; absent means HTTP/1.1). An empty method is treated as `GET`, and request contexts are honoured while reading bodies and replaying: a body cut short by cancellation is never recorded, and a replay cancelled while waiting leaves its interaction unused. Replay finds an interaction in constant time through a per-request queue, so long cassettes replay in linear time.
 - `golden`: golden file assertions; the test binary owns the `-update` flag and passes it with `golden.Update(*update)`, so the package has no global state. Files are accessed through `os.Root`, so symlinks cannot escape `testdata`.

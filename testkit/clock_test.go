@@ -294,3 +294,24 @@ func TestRealClock(t *testing.T) {
 		t.Errorf("Sleep = %v", err)
 	}
 }
+
+func TestFakeClockDropsFiredAndStoppedTimers(t *testing.T) {
+	c := NewFakeClock(time.Unix(0, 0))
+	fired := c.NewTimer(time.Second)
+	stopped := c.NewTimer(time.Hour)
+	kept := c.NewTimer(2 * time.Hour)
+	stopped.Stop()
+	c.Advance(time.Minute)
+	<-fired.C()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.timers) != 1 || c.timers[0] != kept {
+		t.Fatalf("pending timers = %d, want only the unfired one", len(c.timers))
+	}
+	// The backing array must not keep fired or stopped timers alive.
+	for i, o := range c.timers[len(c.timers):cap(c.timers)] {
+		if o != nil {
+			t.Errorf("freed slot %d still holds a timer", len(c.timers)+i)
+		}
+	}
+}
