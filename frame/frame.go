@@ -102,8 +102,10 @@ func (f *Frame) Slice(start, end int) *Frame {
 		out.fields = append(out.fields, nf)
 	}
 	var bytes int64
-	for r := range end - start {
-		bytes += out.rowSize(r)
+	if len(out.fields) > 0 { // without fields rows take no space: do not visit them
+		for r := range end - start {
+			bytes += out.rowSize(r)
+		}
 	}
 	out.meta.Stats.Rows = end - start
 	out.meta.Stats.Bytes = bytes
@@ -144,22 +146,15 @@ func sliceStorage(values any, start, end int) any {
 }
 
 // Validate checks the frame rules: unique, non-empty field names, valid
-// kinds, equal field lengths, no nulls in non-nullable fields and a valid
+// UTF-8 in the frame name, field names and field metadata, valid kinds, equal field lengths, no nulls in non-nullable fields and a valid
 // status. Frames from a [Builder] are always valid; call Validate on frames
 // received across a trust boundary.
 func (f *Frame) Validate() error {
-	seen := map[string]bool{}
+	if err := checkSchema(f.name, f.Schema()); err != nil {
+		return err
+	}
 	n := -1
 	for _, fd := range f.fields {
-		switch {
-		case fd.name == "":
-			return fmt.Errorf("%w: empty field name", ErrInvalid)
-		case seen[fd.name]:
-			return fmt.Errorf("%w: duplicate field name %q", ErrInvalid, fd.name)
-		case !fd.typ.Kind.Valid():
-			return fmt.Errorf("%w: field %q has invalid kind", ErrInvalid, fd.name)
-		}
-		seen[fd.name] = true
 		if n == -1 {
 			n = fd.Len()
 		} else if fd.Len() != n {

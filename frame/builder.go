@@ -64,25 +64,18 @@ type Builder struct {
 }
 
 // NewBuilder returns a builder for frames with the given fields.
-// Field names must be unique and non-empty, and every kind valid.
+// Field names must be unique and non-empty, every kind valid, and the frame
+// name, field names and field metadata valid UTF-8.
 func NewBuilder(defs []FieldDef, opts ...Option) (*Builder, error) {
 	b := &Builder{widened: map[string]int{}}
 	for _, o := range opts {
 		o(b)
 	}
-	seen := map[string]bool{}
+	if err := checkSchema(b.name, defs); err != nil {
+		return nil, err
+	}
 	var rowSize int64 // fixed size of one row, payloads excluded
 	for _, d := range defs {
-		if d.Name == "" {
-			return nil, fmt.Errorf("%w: empty field name", ErrInvalid)
-		}
-		if seen[d.Name] {
-			return nil, fmt.Errorf("%w: duplicate field name %q", ErrInvalid, d.Name)
-		}
-		if !d.Type.Kind.Valid() {
-			return nil, fmt.Errorf("%w: field %q has invalid kind %s", ErrInvalid, d.Name, d.Type.Kind)
-		}
-		seen[d.Name] = true
 		rowSize += cellSize(d.Type.Kind, 0)
 	}
 	capacity := b.clampCapacity(rowSize)
@@ -95,6 +88,45 @@ func NewBuilder(defs []FieldDef, opts ...Option) (*Builder, error) {
 		})
 	}
 	return b, nil
+}
+
+// checkSchema checks a frame name and field definitions: field names must
+// be unique and non-empty, every kind valid, and the frame name, field names
+// and field metadata valid UTF-8. JSON cannot carry invalid UTF-8: the wire
+// format would replace it with U+FFFD, so two distinct names could decode
+// as one.
+func checkSchema(name string, defs []FieldDef) error {
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("%w: frame name is not valid UTF-8", ErrInvalid)
+	}
+	seen := map[string]bool{}
+	for _, d := range defs {
+		m := d.Meta
+		switch {
+		case d.Name == "":
+			return fmt.Errorf("%w: empty field name", ErrInvalid)
+		case !utf8.ValidString(d.Name):
+			return fmt.Errorf("%w: field name %q is not valid UTF-8", ErrInvalid, d.Name)
+		case seen[d.Name]:
+			return fmt.Errorf("%w: duplicate field name %q", ErrInvalid, d.Name)
+		case !d.Type.Kind.Valid():
+			return fmt.Errorf("%w: field %q has invalid kind %s", ErrInvalid, d.Name, d.Type.Kind)
+		case !allUTF8(m.Unit, string(m.Role), m.Entity, string(m.Classification), m.DisplayName, m.Origin):
+			return fmt.Errorf("%w: field %q metadata is not valid UTF-8", ErrInvalid, d.Name)
+		}
+		seen[d.Name] = true
+	}
+	return nil
+}
+
+// allUTF8 reports whether every string is valid UTF-8.
+func allUTF8(ss ...string) bool {
+	for _, s := range ss {
+		if !utf8.ValidString(s) {
+			return false
+		}
+	}
+	return true
 }
 
 // clampCapacity returns the requested capacity, limited to the number of

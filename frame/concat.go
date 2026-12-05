@@ -185,9 +185,11 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 			streamErr = err
 			break
 		}
-		// Compare with the remaining budget: adding to it could overflow.
-		if limits.MaxRows > 0 && batch.Len() > limits.MaxRows-rows {
-			batch = batch.Slice(0, limits.MaxRows-rows)
+		// Find how many rows fit both limits, then slice once. Compare with
+		// the remaining budget: adding to it could overflow.
+		n := batch.Len()
+		if limits.MaxRows > 0 && n > limits.MaxRows-rows {
+			n = limits.MaxRows - rows
 			truncated = ReasonRowCap
 		}
 		overhead := batch.meta.size()
@@ -196,8 +198,13 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 			break
 		}
 		if limits.MaxBytes > 0 && batch.Size() > limits.MaxBytes-bytes-overhead {
-			batch = fitBytes(batch, limits.MaxBytes-bytes-overhead)
-			truncated = ReasonByteCap
+			if fit := fitRows(batch, n, limits.MaxBytes-bytes-overhead); fit < n {
+				n = fit
+				truncated = ReasonByteCap
+			}
+		}
+		if n < batch.Len() {
+			batch = batch.Slice(0, n)
 		}
 		batches = append(batches, batch)
 		rows += batch.Len()
@@ -228,17 +235,17 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 	return out.WithMeta(m), streamErr
 }
 
-// fitBytes returns the longest prefix of f whose size fits in max bytes.
-func fitBytes(f *Frame, max int64) *Frame {
+// fitRows returns how many of the first n rows of f fit in max bytes. It
+// measures the rows in place, without copying them.
+func fitRows(f *Frame, n int, max int64) int {
 	var used int64
-	n := 0
-	for ; n < f.Len(); n++ {
-		used += f.rowSize(n)
+	for r := range n {
+		used += f.rowSize(r)
 		if used > max {
-			break
+			return r
 		}
 	}
-	return f.Slice(0, n)
+	return n
 }
 
 // encodeValue returns v (of kind k) as a JSON value, using the wire format.

@@ -682,6 +682,7 @@ func FuzzJSONRoundTrip(f *testing.F) {
 	data, _ := json.Marshal(sampleAllKinds(f))
 	f.Add(data)
 	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`))
+	f.Add([]byte(invalidUTF8String))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		var fr frame.Frame
 		if err := json.Unmarshal(in, &fr); err != nil {
@@ -1162,5 +1163,80 @@ func BenchmarkConcatWide(b *testing.B) {
 	f := build(b, defs, [][]any{row})
 	for b.Loop() {
 		_, _ = frame.Concat(f, f)
+	}
+}
+
+func TestSliceZeroColumnDoesNotIterateRows(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f := zeroColumn(t, math.MaxInt)
+		if s := f.Slice(1, math.MaxInt); s.Len() != math.MaxInt-1 || s.Size() != 0 {
+			t.Errorf("Slice Len=%d Size=%d", s.Len(), s.Size())
+		}
+		got, err := frame.Collect(stream([]*frame.Frame{f}, -1), frame.Limits{MaxRows: math.MaxInt - 1})
+		if err != nil || got.Len() != math.MaxInt-1 || got.Status() != frame.StatusTruncated {
+			t.Errorf("Collect Len=%d status=%s err=%v", got.Len(), got.Status(), err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Slice iterated over the rows of a zero-column frame")
+	}
+}
+
+func TestSchemaStringsMustBeUTF8(t *testing.T) {
+	str := frame.NonNull(frame.String)
+	cases := map[string]struct {
+		defs []frame.FieldDef
+		opts []frame.Option
+	}{
+		"field names": {defs: []frame.FieldDef{{Name: "a\xff", Type: str}, {Name: "a\xfe", Type: str}}},
+		"unit":        {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{Unit: "m\xff"}}}},
+		"role":        {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{Role: "\xff"}}}},
+		"entity":      {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{Entity: "\xff"}}}},
+		"class":       {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{Classification: "\xff"}}}},
+		"display":     {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{DisplayName: "\xff"}}}},
+		"origin":      {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{Origin: "\xff"}}}},
+		"split":       {defs: []frame.FieldDef{{Name: "a", Type: str, Meta: frame.FieldMeta{Unit: "\xc3", Role: "\xa9"}}}},
+		"frame name":  {defs: []frame.FieldDef{{Name: "a", Type: str}}, opts: []frame.Option{frame.WithName("\xff")}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := frame.NewBuilder(c.defs, c.opts...); !errors.Is(err, frame.ErrInvalid) {
+				t.Errorf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
+func TestCollectAppliesBothLimitsBeforeCopying(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}}
+	b, _ := frame.NewBuilder(defs, frame.WithCapacity(1_000_000))
+	for range 1_000_000 {
+		_ = b.AppendRow(t0)
+	}
+	big, _ := b.Build()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	got, _ := frame.Collect(stream([]*frame.Frame{big}, -1), frame.Limits{MaxRows: 500_000, MaxBytes: 100})
+	runtime.ReadMemStats(&after)
+	if got.Len() != 1 || got.Status() != frame.StatusTruncated {
+		t.Fatalf("Len=%d status=%s", got.Len(), got.Status())
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+		t.Errorf("Collect allocated %d bytes, want only the rows that fit", n)
+	}
+}
+
+// invalidUTF8String is a wire frame whose string cell holds the raw byte 0xff.
+const invalidUTF8String = "{\"frameVersion\":1,\"fields\":[{\"name\":\"s\",\"type\":\"string\",\"values\":[\"\xff\"]}],\"meta\":{\"status\":\"complete\",\"stats\":{\"rows\":1,\"bytes\":0}}}"
+
+func TestUnmarshalRejectsInvalidUTF8(t *testing.T) {
+	var f frame.Frame
+	if err := json.Unmarshal([]byte(invalidUTF8String), &f); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("error = %v, want ErrInvalid", err)
 	}
 }

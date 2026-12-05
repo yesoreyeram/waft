@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 // FrameVersion is the version of the JSON wire format written by
@@ -105,8 +106,12 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 }
 
 // UnmarshalJSON decodes a frame from the wire format and validates it.
-// Unknown frame versions are rejected.
+// Input that is not valid UTF-8 and unknown frame versions are rejected.
 func (f *Frame) UnmarshalJSON(data []byte) error {
+	if !utf8.Valid(data) {
+		// encoding/json would silently replace it with U+FFFD.
+		return fmt.Errorf("%w: input is not valid UTF-8", ErrInvalid)
+	}
 	var w wireFrame
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
