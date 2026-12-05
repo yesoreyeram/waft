@@ -258,15 +258,70 @@ func yamlv3Decode(data string, dst any) (err error) {
 	return nil
 }
 
-// sameValue compares decoded values; NaN floats make reflect.DeepEqual
-// fail, so values that differ are compared again by their YAML encoding.
+// sameValue compares decoded values like reflect.DeepEqual, except that
+// NaN equals NaN. It compares every field, unexported ones included, so a
+// difference in a Sensitive or SecretRef value is never hidden the way
+// comparing their redacted encodings would hide it.
 func sameValue(a, b any) bool {
-	if reflect.DeepEqual(a, b) {
+	return equalNaN(reflect.ValueOf(a), reflect.ValueOf(b))
+}
+
+func equalNaN(a, b reflect.Value) bool {
+	if a.IsValid() != b.IsValid() {
+		return false
+	}
+	if !a.IsValid() {
 		return true
 	}
-	ea, errA := yaml.Marshal(a)
-	eb, errB := yaml.Marshal(b)
-	return errA == nil && errB == nil && string(ea) == string(eb)
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Float32, reflect.Float64:
+		x, y := a.Float(), b.Float()
+		return x == y || (x != x && y != y)
+	case reflect.Pointer, reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		return equalNaN(a.Elem(), b.Elem())
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() {
+			return false
+		}
+		fallthrough
+	case reflect.Array:
+		if a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !equalNaN(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		for it := a.MapRange(); it.Next(); {
+			bv := b.MapIndex(it.Key())
+			if !bv.IsValid() || !equalNaN(it.Value(), bv) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !equalNaN(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	}
+	return a.Equal(b) // the remaining kinds are comparable
 }
 
 func checkDifferential(t *testing.T, data string, sel uint8) {

@@ -254,8 +254,8 @@ func checkType(t reflect.Type, done map[reflect.Type]bool) error {
 		}
 		return checkType(t.Elem(), done)
 	case reflect.Struct:
-		if inlineCycle(t, map[reflect.Type]int{}) {
-			return fmt.Errorf("config: %s is not supported: it inlines itself or a pointer to itself", t)
+		if inlineRepeats(t, map[reflect.Type]bool{}) {
+			return fmt.Errorf("config: %s is not supported: it inlines itself, a pointer to itself, or the same struct more than once", t)
 		}
 		for i := range t.NumField() {
 			if _, _, ok := fieldKey(t.Field(i)); ok {
@@ -612,19 +612,17 @@ func fieldKey(f reflect.StructField) (key string, inline, ok bool) {
 // structs inlined in it, except those that decode themselves, and failing
 // those, with withMap, the values of t's own inline map. Inline maps of
 // inlined structs take nothing.
-// inlineCycle reports whether struct t reaches itself through fields
-// tagged ,inline (directly or through pointers), the embeddings that
-// [fieldType] and yaml.v3 follow without a bound. state marks each struct
-// as on the current path (1) or finished without a cycle (2), so each is
-// walked once.
-func inlineCycle(t reflect.Type, state map[reflect.Type]int) bool {
-	switch state[t] {
-	case 1:
+// inlineRepeats reports whether a struct appears more than once in the
+// tree of fields tagged ,inline (directly or through pointers) below t,
+// t included: through a cycle, which [fieldType] and yaml.v3 would follow
+// forever, or through sharing, where a struct that inlines the same struct
+// twice at each of n levels holds 2^n copies to walk for every key. With
+// each struct at most once, the tree has no more nodes than distinct types.
+func inlineRepeats(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] {
 		return true
-	case 2:
-		return false
 	}
-	state[t] = 1
+	seen[t] = true
 	for i := range t.NumField() {
 		_, inline, ok := fieldKey(t.Field(i))
 		if !ok || !inline {
@@ -634,11 +632,10 @@ func inlineCycle(t reflect.Type, state map[reflect.Type]int) bool {
 		if !ok {
 			return true // a pointer to itself: following it never ends either
 		}
-		if ft.Kind() == reflect.Struct && !reflect.PointerTo(ft).Implements(unmarshalerType) && inlineCycle(ft, state) {
+		if ft.Kind() == reflect.Struct && !reflect.PointerTo(ft).Implements(unmarshalerType) && inlineRepeats(ft, seen) {
 			return true
 		}
 	}
-	state[t] = 2
 	return false
 }
 
