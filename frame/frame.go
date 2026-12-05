@@ -174,7 +174,9 @@ func (f *Frame) Validate() error {
 }
 
 // LogValue implements slog.LogValuer. It logs a summary and never the values.
-func (f *Frame) LogValue() slog.Value {
+// It has a value receiver, like [Frame.MarshalJSON], so a Frame value is
+// summarised too rather than encoded with its cells.
+func (f Frame) LogValue() slog.Value {
 	attrs := []slog.Attr{
 		slog.String("name", f.name),
 		slog.Int("rows", f.Len()),

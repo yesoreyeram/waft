@@ -253,7 +253,7 @@ func (b *Builder) appendValue(f *Field, v any) {
 	case [][]byte:
 		f.values = append(s, slices.Clone(v.([]byte))) // the caller may reuse its buffer
 	case []json.RawMessage:
-		f.values = append(s, v.(json.RawMessage)) // normalize made a canonical copy
+		f.values = append(s, canonicalJSON(v.(pendingJSON).raw)) // a new slice: the caller may reuse its buffer
 	}
 }
 
@@ -279,10 +279,10 @@ func appendZero(values any) any {
 	panic("frame: unknown storage")
 }
 
-// normalize converts v to the Go type of kind k. It does not copy bytes
-// values: appendValue does, once the row is within the limits. A json value
-// is rewritten in its canonical form (see [canonicalJSON]), a new slice the
-// frame can keep: its size depends on that form.
+// normalize converts v to the Go type of kind k. It does not copy bytes or
+// json values: appendValue does, once the row is within the limits. A json
+// value becomes a pendingJSON holding the length of its canonical form (see
+// [canonicalJSON]), measured without allocating it.
 func normalize(k Kind, v any) (any, error) {
 	switch k {
 	case Bool:
@@ -340,7 +340,7 @@ func normalize(k Kind, v any) (any, error) {
 		if !json.Valid(raw) || !utf8.Valid(raw) || !pairedSurrogates(raw) {
 			return nil, fmt.Errorf("%w: invalid JSON value", ErrInvalid)
 		}
-		return canonicalJSON(raw), nil
+		return pendingJSON{raw: raw, size: canonicalLen(raw)}, nil
 	}
 	return nil, fmt.Errorf("%w: got %T for kind %s", ErrTypeMismatch, v, k)
 }
@@ -374,8 +374,8 @@ func payloadLen(v any) int {
 		return len(x)
 	case []byte:
 		return len(x)
-	case json.RawMessage:
-		return len(x)
+	case pendingJSON:
+		return x.size
 	}
 	return 0
 }
@@ -431,6 +431,51 @@ func isJSONNull(v any) bool {
 		return false
 	}
 	return string(bytes.Trim(raw, " \t\n\r")) == "null"
+}
+
+// pendingJSON is a checked json value not yet copied into the frame, with
+// the length of its canonical form.
+type pendingJSON struct {
+	raw  []byte
+	size int
+}
+
+// canonicalLen returns len(canonicalJSON(raw)) for valid JSON raw, without
+// allocating: whitespace outside strings is dropped, and <, >, & (one byte)
+// and U+2028, U+2029 (three bytes) become six-byte \u escapes.
+func canonicalLen(raw []byte) int {
+	n := 0
+	inString, escaped := false, false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case !inString:
+			switch c {
+			case ' ', '\t', '\n', '\r':
+				continue
+			case '"':
+				inString = true
+			}
+			n++
+		case escaped:
+			escaped = false
+			n++
+		case c == '\\':
+			escaped = true
+			n++
+		case c == '"':
+			inString = false
+			n++
+		case c == '<' || c == '>' || c == '&':
+			n += 6
+		case c == 0xE2 && i+2 < len(raw) && raw[i+1] == 0x80 && (raw[i+2] == 0xA8 || raw[i+2] == 0xA9):
+			n += 6
+			i += 2
+		default:
+			n++
+		}
+	}
+	return n
 }
 
 // canonicalJSON returns the valid JSON value raw in the one form a frame

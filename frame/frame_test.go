@@ -991,26 +991,55 @@ func TestNullCellsCountTowardSize(t *testing.T) {
 }
 
 func TestLimitsCheckedBeforeCopying(t *testing.T) {
-	big := bytes.Repeat([]byte("a"), 1<<20)
-	defs := []frame.FieldDef{{Name: "y", Type: frame.NonNull(frame.Bytes)}}
-	full, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxRows: 1}))
-	_ = full.AppendRow([]byte("x"))
-	_ = full.AppendRow([]byte("y")) // reaches the row limit
-	over, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxBytes: 100}))
-	for name, b := range map[string]*frame.Builder{"row limit": full, "byte limit": over} {
-		t.Run(name, func(t *testing.T) {
-			var before, after runtime.MemStats
-			runtime.GC()
-			runtime.ReadMemStats(&before)
-			err := b.AppendRow(big)
-			runtime.ReadMemStats(&after)
-			if !errors.Is(err, frame.ErrTruncated) {
-				t.Fatalf("error = %v", err)
+	bigBytes := bytes.Repeat([]byte("a"), 1<<20)
+	// A JSON string of indented, HTML-heavy text: canonicalising it would
+	// allocate both a compacted and an escaped copy.
+	bigJSON := json.RawMessage(`"` + strings.Repeat("<a> & ", 1<<20/6) + `"`)
+	for _, c := range []struct {
+		kind frame.Kind
+		big  any
+	}{{frame.Bytes, bigBytes}, {frame.JSON, bigJSON}} {
+		defs := []frame.FieldDef{{Name: "y", Type: frame.NonNull(c.kind)}}
+		small := func() any {
+			if c.kind == frame.JSON {
+				return json.RawMessage(`1`)
 			}
-			if got := after.TotalAlloc - before.TotalAlloc; got >= 1<<20 {
-				t.Errorf("rejected row allocated %d bytes", got)
-			}
-		})
+			return []byte("x")
+		}
+		full, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxRows: 1}))
+		_ = full.AppendRow(small())
+		_ = full.AppendRow(small()) // reaches the row limit
+		over, _ := frame.NewBuilder(defs, frame.WithLimits(frame.Limits{MaxBytes: 100}))
+		for name, b := range map[string]*frame.Builder{"row limit": full, "byte limit": over} {
+			t.Run(c.kind.String()+" "+name, func(t *testing.T) {
+				var before, after runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&before)
+				err := b.AppendRow(c.big)
+				runtime.ReadMemStats(&after)
+				if !errors.Is(err, frame.ErrTruncated) {
+					t.Fatalf("error = %v", err)
+				}
+				if got := after.TotalAlloc - before.TotalAlloc; got >= 1<<20 {
+					t.Errorf("rejected row allocated %d bytes", got)
+				}
+			})
+		}
+	}
+}
+
+func TestLogValueForValueAndPointer(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "email", Type: frame.NonNull(frame.String)}}
+	f := build(t, defs, [][]any{{"alice@example.com"}})
+	for name, v := range map[string]any{"pointer": f, "value": *f} {
+		var buf bytes.Buffer
+		slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "frame", v)
+		if strings.Contains(buf.String(), "alice") {
+			t.Errorf("%s: log holds a cell value: %s", name, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"rows":1`) {
+			t.Errorf("%s: log has no summary: %s", name, buf.String())
+		}
 	}
 }
 
