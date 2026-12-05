@@ -1356,6 +1356,18 @@ func TestCollectZeroColumnRowsCannotOverflow(t *testing.T) {
 		if _, err := frame.Concat(zeroColumn(t, 1), zeroColumn(t, math.MaxInt)); !errors.Is(err, frame.ErrInvalid) {
 			t.Errorf("Concat overflow error = %v", err)
 		}
+		// With fields, the zero-column rows would become cells: the totals
+		// are checked before any is copied.
+		oneRow := build(t, []frame.FieldDef{{Name: "a", Type: frame.Type{Kind: frame.Int64}}}, [][]any{{int64(1)}})
+		for _, frames := range [][]*frame.Frame{
+			{zeroColumn(t, math.MaxInt), oneRow},
+			{oneRow, zeroColumn(t, math.MaxInt)},
+			{zeroColumn(t, math.MaxInt/2), oneRow},
+		} {
+			if _, err := frame.Concat(frames...); !errors.Is(err, frame.ErrInvalid) {
+				t.Errorf("Concat with fields = %v, want ErrInvalid", err)
+			}
+		}
 		f, err = frame.Concat(zeroColumn(t, 2), zeroColumn(t, math.MaxInt-2))
 		if err != nil || f.Len() != math.MaxInt {
 			t.Errorf("Concat Len=%d err=%v", f.Len(), err)

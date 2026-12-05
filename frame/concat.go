@@ -28,6 +28,12 @@ type Stream = iter.Seq2[*Frame, error]
 //     (see [MoreSensitive]).
 //   - Missing values stay missing (see [Field.IsMissing]).
 //   - Metadata is merged with [MergeMeta].
+//
+// Concat copies every row: frames without fields contribute their rows as
+// nulls of the merged fields. A total row count that overflows int, or
+// whose cells could not be sized in an int64, is [ErrInvalid] before
+// anything is copied. Concat applies no limits; use [Collect] to bound the
+// result.
 func Concat(frames ...*Frame) (*Frame, error) {
 	if len(frames) == 0 {
 		return nil, fmt.Errorf("%w: nothing to concatenate", ErrInvalid)
@@ -78,18 +84,30 @@ func Concat(frames ...*Frame) (*Frame, error) {
 		}
 	}
 
+	// Check the totals before copying anything, whatever the schema: a
+	// frame without fields can claim any row count, and with fields every
+	// one of its rows becomes cells.
+	total := 0
+	for _, fr := range frames {
+		if fr.Len() > math.MaxInt-total {
+			return nil, fmt.Errorf("%w: total row count overflows", ErrInvalid)
+		}
+		total += fr.Len()
+	}
+	var rowSize int64
+	for _, d := range defs {
+		rowSize += cellSize(d.Type.Kind, 0)
+	}
+	if rowSize > 0 && int64(total) > math.MaxInt64/rowSize {
+		return nil, fmt.Errorf("%w: %d rows of %d fields are too large to concatenate", ErrInvalid, total, len(defs))
+	}
+
 	b, err := NewBuilder(defs, WithName(frames[0].name))
 	if err != nil {
 		return nil, err
 	}
 	if len(defs) == 0 {
-		// Without fields there are no cells to copy: only the row counts add up.
-		for _, fr := range frames {
-			if fr.Len() > math.MaxInt-b.rows {
-				return nil, fmt.Errorf("%w: total row count overflows", ErrInvalid)
-			}
-			b.rows += fr.Len()
-		}
+		b.rows = total // without fields there are no cells to copy
 	} else if err := appendFrames(b, frames, defs, index); err != nil {
 		return nil, err
 	}
