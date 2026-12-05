@@ -36,6 +36,8 @@ func isMask(s string) bool {
 }
 
 // maskSpans returns the [start, end) ranges of the complete masks in s.
+// Adjacent masks form one range, so text made only of masks, such as
+// "d][r" in "[redacted][redacted]", counts as lying inside a mask.
 func maskSpans(s string) [][2]int {
 	var spans [][2]int
 	for i := 0; ; {
@@ -46,7 +48,11 @@ func maskSpans(s string) [][2]int {
 		start := i + j
 		for _, n := range []int{len(Mask), len(maskPrefix) + 10} {
 			if start+n <= len(s) && isMask(s[start:start+n]) {
-				spans = append(spans, [2]int{start, start + n})
+				if k := len(spans) - 1; k >= 0 && spans[k][1] == start {
+					spans[k][1] = start + n
+				} else {
+					spans = append(spans, [2]int{start, start + n})
+				}
 				break
 			}
 		}
@@ -84,10 +90,15 @@ type KeyRule struct {
 // took part in the match is replaced, which keeps context such as "Bearer "
 // or "password=". Otherwise the whole match is replaced.
 //
-// Text that lies wholly inside a mask already in the input, such as
-// "redacted" in "[redacted]", is never replaced, so redacting twice gives
-// the same result as redacting once. Text that extends beyond a mask, such
-// as "[redacted]hunter2", is replaced.
+// Masks already in the input are protected, so redacting twice gives the
+// same result as redacting once. Adjacent masks count as one run. A match
+// that lies wholly inside a run, such as "redacted" in "[redacted]" or
+// "d][r" in "[redacted][redacted]", is not replaced, nor is one that starts
+// or ends partway into a run, such as "d]x" in "[redacted]x": replacing it
+// would cut a mask in two. A match that starts at a run's start and extends
+// beyond it, such as "[redacted]hunter2", is replaced. A rule that matches
+// arbitrary text in fixed-width chunks, such as `.{3}`, is idempotent only
+// on text that holds no mask to begin with: the chunks after a mask shift.
 type PatternRule struct {
 	// Name identifies the rule, for example "jwt".
 	Name string
@@ -153,6 +164,9 @@ type Redactor struct {
 	keys     []string // normalised key names
 	patterns []PatternRule
 	hashKey  []byte
+	// maskPasswords is set if ClassSecret is enabled: URL then masks
+	// every userinfo password.
+	maskPasswords bool
 }
 
 // New builds a Redactor from rules. It returns an error if a key rule has an
@@ -174,7 +188,7 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 	}
 	keep := func(c Class) bool { return !o.classesSet || slices.Contains(o.classes, c) }
 
-	r := &Redactor{hashKey: o.hashKey}
+	r := &Redactor{hashKey: o.hashKey, maskPasswords: keep(ClassSecret)}
 	for i, k := range rules.Keys {
 		name := string(normalize(nil, k.Name))
 		if name == "" {
@@ -252,7 +266,7 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 			continue
 		}
 		text := s[start:end]
-		if insideMask(masks, start, end) || (p.Check != nil && !p.Check(text)) {
+		if protected(masks, start, end) || (p.Check != nil && !p.Check(text)) {
 			continue
 		}
 		b.WriteString(s[last:start])
@@ -266,12 +280,30 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 	return b.String()
 }
 
-// insideMask reports whether [start, end) lies wholly inside one of masks.
-// masks are sorted and disjoint (see maskSpans), so the only candidate is
-// the last mask starting at or before start, found by binary search.
-func insideMask(masks [][2]int, start, end int) bool {
-	i := sort.Search(len(masks), func(i int) bool { return masks[i][0] > start }) - 1
-	return i >= 0 && end <= masks[i][1]
+// protected reports whether the range [start, end) of a match must be left
+// as it is. masks are the sorted, disjoint mask runs of the text (see
+// maskSpans). A range is protected if it lies wholly inside a run, or if it
+// starts or ends inside one: replacing it would cut a mask in two, and the
+// rule matched the text only together with part of a mask. A range that
+// starts at a run's start and extends beyond the run, such as
+// "[redacted]hunter2", is not protected.
+func protected(masks [][2]int, start, end int) bool {
+	if i := maskAt(masks, start); i >= 0 && (start > masks[i][0] || end <= masks[i][1]) {
+		return true
+	}
+	i := maskAt(masks, end-1)
+	return i >= 0 && end < masks[i][1]
+}
+
+// maskAt returns the index of the run in masks that holds position pos, or
+// -1. The only candidate is the last run starting at or before pos, found by
+// binary search.
+func maskAt(masks [][2]int, pos int) int {
+	i := sort.Search(len(masks), func(i int) bool { return masks[i][0] > pos }) - 1
+	if i >= 0 && pos < masks[i][1] {
+		return i
+	}
+	return -1
 }
 
 // mask returns the replacement for a sensitive value. A value that already

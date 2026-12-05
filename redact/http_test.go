@@ -56,6 +56,12 @@ func TestURL(t *testing.T) {
 		{"signed url", "https://s3.io/o?X-Amz-Signature=abcd&X-Amz-Expires=60", "https://s3.io/o?X-Amz-Signature=[redacted]&X-Amz-Expires=60"},
 		{"fragment", "https://app.io/cb#access_token=abc&state=s", "https://app.io/cb#access_token=[redacted]&state=s"},
 		{"plain fragment", "https://app.io/doc#section-2", "https://app.io/doc#section-2"},
+		{"fragment keeps plus", "https://app.io/cb#Bearer%20abc+def+ghi", "https://app.io/cb#[redacted]"},
+		{"query plus is space", "https://x.io/?q=a+b", "https://x.io/?q=a+b"},
+		{"malformed value", "https://x.io/?q=alice%40example.com%zz&page=2", "https://x.io/?q=[redacted]&page=2"},
+		{"malformed key", "https://x.io/?alice%40example.com%zz=1&page=2", "https://x.io/?[redacted]&page=2"},
+		{"malformed key no value", "https://x.io/?%zz=&page=2", "https://x.io/?[redacted]&page=2"},
+		{"malformed bare", "https://x.io/?alice%40example.com%zz&page=2", "https://x.io/?[redacted]&page=2"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -91,5 +97,28 @@ func TestURLHashed(t *testing.T) {
 	}
 	if tok := back.Query().Get("token"); tok != r.mask("abc") {
 		t.Errorf("token = %q, want %q", tok, r.mask("abc"))
+	}
+}
+
+// TestURLClasses checks that a Redactor without secret rules keeps userinfo
+// passwords but still masks personal data.
+func TestURLClasses(t *testing.T) {
+	in := "postgres://app:hunter2@db/x?q=alice%40example.com&page=2"
+	u, err := url.Parse(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pii := newDefault(t, WithClasses(ClassPII))
+	if got, want := pii.URL(u), "postgres://app:hunter2@db/x?q=[redacted]&page=2"; got != want {
+		t.Errorf("PII only: URL(%q)\n got %q\nwant %q", in, got, want)
+	}
+	secret := newDefault(t, WithClasses(ClassSecret))
+	if got, want := secret.URL(u), "postgres://app:%5Bredacted%5D@db/x?q=alice%40example.com&page=2"; got != want {
+		t.Errorf("secret only: URL(%q)\n got %q\nwant %q", in, got, want)
+	}
+	// A password that holds personal data is masked even without secret rules.
+	u, _ = url.Parse("ftp://bob:alice%40example.com@h/")
+	if got, want := pii.URL(u), "ftp://bob:%5Bredacted%5D@h/"; got != want {
+		t.Errorf("PII password: got %q, want %q", got, want)
 	}
 }

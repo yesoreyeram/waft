@@ -16,9 +16,16 @@ error messages before anything leaves the process. Standard library only.
 - Redacted text becomes `[redacted]`, or with `WithHashKey` a keyed
   HMAC-SHA256 digest such as `[redacted:1a2b3c4d]`, so equal values can be
   correlated without being exposed.
-- Redaction is idempotent: text inside an existing mask is never redacted
-  again, even by custom patterns that match it, while text glued to a mask
-  (`[redacted]hunter2`) still is.
+- Redaction is idempotent: text inside an existing mask, or inside a run of
+  adjacent masks, is never redacted again, even by custom patterns that match
+  it, while text glued to a mask (`[redacted]hunter2`) still is.
+- URLs fail closed: a query or fragment parameter that is not validly
+  percent-encoded is masked, since it cannot be checked. Fragments are decoded
+  as paths, so a `+` stays a `+`. Userinfo passwords are always masked when
+  `secret` rules are enabled; with `WithClasses(redact.ClassPII)` alone they
+  are masked only if they contain personal data.
+- Empty groups, which slog handlers omit, stay omitted, even under a
+  sensitive key.
 - The slog handler logs errors as their redacted `Error()` text, and other
   values of kind `slog.KindAny` as their checked `%+v` text, so the next
   handler never sees another form of the value such as its `MarshalText` or
@@ -41,7 +48,7 @@ log.Info("calling api", "api_key", key, "user", "alice@example.com")
 
 // Headers, URLs and errors.
 safeHeaders := r.Header(req.Header)             // redacted copy
-safeURL := r.URL(req.URL)                       // userinfo password and sensitive params masked
+safeURL := r.URL(req.URL)                       // userinfo password, sensitive and malformed params masked
 safeErr := r.Error(err)                         // "dial postgres://app:[redacted]@db/app: timeout"
 text := r.String("Authorization: Bearer eyJ...") // "Authorization: Bearer [redacted]"
 ```

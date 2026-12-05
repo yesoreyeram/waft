@@ -27,6 +27,8 @@ var plantedLines = []string{
 	`Bearer password=hunter2`,
 	`Bearer password="a hunter2"`,
 	`access_token: Bearer hunter2abcdefgh`,
+	`password=hunter2[redacted]`,
+	`password=[redacted][redacted:0123abcd]hunter2`,
 }
 
 func FuzzString(f *testing.F) {
@@ -49,6 +51,7 @@ func FuzzString(f *testing.F) {
 	f.Add("token: Bearer ", "abcdefgh12345678", uint8(15))
 	f.Add("abc", "123", uint8(16))
 	f.Add("[redacted]", "[redacted:0123abcd]", uint8(17))
+	f.Add("abc", "def", uint8(18))
 	secrets := []string{testJWT, testAWS, testGitHub, testGitPAT, testGitLab, testSlack, testStripe, testGoogle, testSK, testPEM, testCard, "alice@example.com"}
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
@@ -67,6 +70,17 @@ func FuzzString(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
+	// A rule that matches any text in fixed-width chunks, so its matches
+	// run into the masks it wrote.
+	chunkRules := Rules{Patterns: []PatternRule{{Name: "three", Regexp: regexp.MustCompile(`.{3}`)}}}
+	chunks, err := New(chunkRules)
+	if err != nil {
+		f.Fatal(err)
+	}
+	chunksHashed, err := New(chunkRules, WithHashKey([]byte("fuzz")))
+	if err != nil {
+		f.Fatal(err)
+	}
 
 	f.Fuzz(func(t *testing.T, before, after string, pick uint8) {
 		// Prefilters are an optimisation only: they must never change the
@@ -78,6 +92,17 @@ func FuzzString(f *testing.F) {
 			once := rd.String(before + after)
 			if twice := rd.String(once); twice != once {
 				t.Fatalf("custom rules not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
+			}
+		}
+		// Chunks are aligned from the start of the text, and a mask is
+		// longer than the chunk it replaced, so idempotence is only
+		// guaranteed for text that holds no mask to begin with.
+		if !strings.Contains(before+after, maskPrefix) {
+			for _, rd := range []*Redactor{chunks, chunksHashed} {
+				once := rd.String(before + after)
+				if twice := rd.String(once); twice != once {
+					t.Fatalf(".{3} not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
+				}
 			}
 		}
 		for _, rd := range []*Redactor{r, hashed} {
@@ -111,6 +136,10 @@ func FuzzURL(f *testing.F) {
 	f.Add("mailto:alice@example.com")
 	f.Add("https://x.io/?" + testJWT)
 	f.Add("https://x.io/abcd?token=abcd&q=abcd")
+	// Bypasses found in review.
+	f.Add("https://app.io/cb#Bearer%20abc+def+ghi")
+	f.Add("https://x.io/?q=alice%40example.com%zz")
+	f.Add("https://x.io/?alice%40example.com%zz=1")
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
 
@@ -140,13 +169,17 @@ func FuzzURL(f *testing.F) {
 			// mask or nothing. Checking the parsed output, not the input,
 			// covers pairs that were malformed before masking and ignores
 			// equal text elsewhere in the URL.
+			// Every other value holds no pattern match.
 			for key, values := range back.Query() {
-				if !rd.SensitiveKey(key) {
-					continue
-				}
 				for _, v := range values {
-					if v != "" && !isMask(v) {
+					if v == "" || isMask(v) {
+						continue
+					}
+					if rd.SensitiveKey(key) {
 						t.Fatalf("URL(%q) = %q: value %q of %q not masked", raw, got, v, key)
+					}
+					if rd.String(v) != v {
+						t.Fatalf("URL(%q) = %q: value %q of %q holds a pattern match", raw, got, v, key)
 					}
 				}
 			}

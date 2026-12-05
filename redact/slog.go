@@ -23,12 +23,16 @@ import (
 //     [slog.LogValuer] to control how a type is logged.
 //
 // Numbers, booleans, times and durations are kept unless their key is
-// sensitive. The zero Attr, which handlers omit, is returned unchanged.
+// sensitive. The zero Attr and empty groups, which handlers omit, are
+// passed on unchanged, even under a sensitive key: they hold no data.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
 	v := a.Value.Resolve()
+	if isEmptyGroup(v) {
+		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+	}
 	if r.SensitiveKey(a.Key) {
 		return slog.String(a.Key, r.mask(v.String()))
 	}
@@ -132,7 +136,17 @@ func (h *Handler) attr(a slog.Attr) slog.Attr {
 		return a // the zero Attr tells handlers to omit it
 	}
 	if h.maskAll {
-		return slog.String(a.Key, h.r.mask(a.Value.Resolve().String()))
+		v := a.Value.Resolve()
+		if isEmptyGroup(v) {
+			return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+		}
+		return slog.String(a.Key, h.r.mask(v.String()))
 	}
 	return h.r.Attr(a)
+}
+
+// isEmptyGroup reports whether the resolved value v is a group with no
+// attributes. Handlers omit such groups, so there is nothing to mask.
+func isEmptyGroup(v slog.Value) bool {
+	return v.Kind() == slog.KindGroup && len(v.Group()) == 0
 }

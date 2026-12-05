@@ -292,3 +292,42 @@ func TestZeroAttrStaysOmitted(t *testing.T) {
 		t.Errorf("unexpected output: %s", out)
 	}
 }
+
+// emptyValuer logs itself as an empty group.
+type emptyValuer struct{}
+
+func (emptyValuer) LogValue() slog.Value { return slog.GroupValue() }
+
+// TestEmptyGroupStaysOmitted checks that empty groups, which handlers omit,
+// are not turned into masked fields, even under sensitive keys.
+func TestEmptyGroupStaysOmitted(t *testing.T) {
+	r := newDefault(t)
+	for _, a := range []slog.Attr{slog.Group("credentials"), slog.Any("password", emptyValuer{}), slog.Group("g")} {
+		got := r.Attr(a)
+		if got.Key != a.Key || got.Value.Kind() != slog.KindGroup || len(got.Value.Group()) != 0 {
+			t.Errorf("Attr(%v) = %v, want an empty group", a, got)
+		}
+	}
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r))
+	log.Info("a", slog.Group("credentials"), slog.Any("token", emptyValuer{}), "k", "v")
+	log.With(slog.Group("credentials"), slog.Any("token", emptyValuer{})).Info("b", "k", "v")
+	log.WithGroup("password").Info("c", slog.Group("g"), slog.Any("empty", emptyValuer{}), "k", "v")
+	log.WithGroup("password").With(slog.Group("g"), slog.Any("empty", emptyValuer{})).Info("d", "k", "v")
+	out := buf.String()
+	for _, s := range []string{"credentials", "token", `"g"`, "empty"} {
+		if strings.Contains(out, s) {
+			t.Errorf("empty group %s became a field: %s", s, out)
+		}
+	}
+	if strings.Count(out, `"k":"v"`) != 2 || strings.Count(out, `"password":{"k":"[redacted]"}`) != 2 {
+		t.Errorf("unexpected output: %s", out)
+	}
+}
+
+func TestHandlerWithEmptyGroupName(t *testing.T) {
+	h := NewHandler(slog.NewJSONHandler(&bytes.Buffer{}, nil), newDefault(t))
+	if h.WithGroup("") != slog.Handler(h) {
+		t.Error("WithGroup(\"\") did not return the handler itself")
+	}
+}

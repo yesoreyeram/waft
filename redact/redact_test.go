@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -172,6 +173,20 @@ func TestCustomRulesIdempotent(t *testing.T) {
 				if twice := r.String(once); twice != once {
 					t.Errorf("%s: not idempotent for %q:\n once %q\ntwice %q", p.Name, in, once, twice)
 				}
+			}
+		}
+	}
+	// A fixed-width rule replaces adjacent chunks with adjacent masks. A
+	// match that spans two masks lies only in masks, so it is skipped.
+	for _, opts := range [][]Option{nil, {WithHashKey([]byte("k"))}} {
+		r, err := New(Rules{Patterns: []PatternRule{{Name: "three", Regexp: regexp.MustCompile(`.{3}`)}}}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range []string{"abcdef", "abcdefgh", "[redacted][redacted]x", "ab[redacted]cdef", "x[redacted]y[redacted:0123abcd]z"} {
+			once := r.String(in)
+			if twice := r.String(once); twice != once {
+				t.Errorf(".{3}: not idempotent for %q:\n once %q\ntwice %q", in, once, twice)
 			}
 		}
 	}
@@ -406,20 +421,41 @@ func TestConcurrentUse(t *testing.T) {
 	wg.Wait()
 }
 
-func TestInsideMask(t *testing.T) {
+func TestProtected(t *testing.T) {
 	masks := [][2]int{{2, 5}, {10, 20}, {30, 31}}
 	for _, tt := range []struct {
 		start, end int
 		want       bool
 	}{
-		{0, 1, false}, {2, 5, true}, {3, 4, true}, {1, 4, false}, {4, 6, false},
-		{6, 9, false}, {10, 20, true}, {12, 21, false}, {30, 31, true}, {31, 32, false},
+		{0, 1, false},   // before every mask
+		{2, 5, true},    // a whole mask
+		{3, 4, true},    // inside a mask
+		{2, 7, false},   // from a mask's start beyond it
+		{4, 6, true},    // from inside a mask beyond it
+		{1, 4, true},    // ends inside a mask
+		{1, 5, false},   // ends at a mask's end
+		{6, 9, false},   // between masks
+		{8, 12, true},   // ends inside the second mask
+		{0, 31, false},  // across all masks
+		{31, 32, false}, // after every mask
+		{10, 20, true},  // the second mask
+		{19, 22, true},  // from the last byte of a mask
+		{20, 30, false}, // touches the masks on both sides
+		{30, 31, true},  // the last mask
 	} {
-		if got := insideMask(masks, tt.start, tt.end); got != tt.want {
-			t.Errorf("insideMask(%d, %d) = %v, want %v", tt.start, tt.end, got, tt.want)
+		if got := protected(masks, tt.start, tt.end); got != tt.want {
+			t.Errorf("protected(%d, %d) = %v, want %v", tt.start, tt.end, got, tt.want)
 		}
 	}
-	if insideMask(nil, 0, 1) {
-		t.Error("insideMask with no masks = true")
+	if protected(nil, 0, 1) {
+		t.Error("protected with no masks = true")
+	}
+}
+
+func TestMaskSpansMergesAdjacent(t *testing.T) {
+	s := "a[redacted][redacted:0123abcd] [redacted]"
+	want := [][2]int{{1, 30}, {31, 41}}
+	if got := maskSpans(s); !reflect.DeepEqual(got, want) {
+		t.Errorf("maskSpans(%q) = %v, want %v", s, got, want)
 	}
 }
