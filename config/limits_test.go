@@ -136,3 +136,21 @@ func TestCheckerChargesSkippedMergeKeys(t *testing.T) {
 		t.Errorf("problems = %q", c.problems)
 	}
 }
+
+func TestDecodeBoundsAliasedScalarBytes(t *testing.T) {
+	// One 3 MiB scalar aliased 512 times would expand to 1.5 GiB.
+	payload := strings.Repeat("QUJD", 3<<20/4)
+	in := "a: &a !!binary " + payload + "\nb: [" + strings.Repeat("*a, ", 511) + "*a]\n"
+	var dst struct {
+		A string   `yaml:"a"`
+		B []string `yaml:"b"`
+	}
+	if err := Decode([]byte(in), &dst); err == nil || err.Error() != errTooComplex {
+		t.Fatalf("Decode = %v, want %q", err, errTooComplex)
+	}
+	// The same scalar used once, or aliased a few times, is fine.
+	small := "a: &a !!binary " + payload[:1<<20] + "\nb: [*a, *a]\n"
+	if err := Decode([]byte(small), &dst); err != nil || len(dst.B) != 2 {
+		t.Errorf("Decode(2 aliases of 1 MiB) = %v", err)
+	}
+}

@@ -6,7 +6,7 @@ All notable changes to this module are documented here. The format follows [Keep
 
 ### Added
 
-- `Load(ctx, path, dst)` and `Decode`: strict YAML decoding with line-numbered errors that never quote values. Floats are rejected for integer fields (see Changed), following aliases and merge precedence. A linear pass rejects duplicate keys and documents over 2^22 nodes or 2^25 key pairs (aliases expanded) before yaml.v3, whose duplicate check is quadratic, sees them. `Load` reads only regular files, opening without blocking on Unix, and honours the context.
+- `Load(ctx, path, dst)` and `Decode`: strict YAML decoding with line-numbered errors that never quote values. Floats are rejected for integer fields (see Changed), following aliases and merge precedence. A linear pass rejects duplicate keys and documents over 2^22 nodes, 2^25 key pairs or 64 MiB of scalar text (aliases expanded) before yaml.v3, whose duplicate check is quadratic, sees them. `Load` reads only regular files, opening without blocking on Unix, and honours the context.
 - `Env`: explicit environment overrides for string, int, bool, duration, comma-separated list, `SecretRef` and `Sensitive` fields.
 - `Validator`, `Errors` and `FieldError`: validation that reports every problem with its field path. `Errors.Nest` finds field errors through wrapping and in every error of a join.
 - `SecretRef`: references to secrets (`env://`, `file:///`, `vault://path#key`) that reject literal values. It is a struct created by `ParseSecretRef`, decoding or `Env`, so it cannot hold an invalid reference; `IsZero` reports an unset one. In YAML it must be a string (`!!str`).

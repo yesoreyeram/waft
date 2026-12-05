@@ -241,6 +241,9 @@ const (
 	// duplicates: it compares every key of a mapping with every other.
 	// A single mapping may hold about 8,000 keys.
 	maxKeyPairs = 1 << 25
+	// maxScalarBytes bounds the scalar text of the document, so that an
+	// alias of a large scalar cannot make yaml.v3 decode it many times.
+	maxScalarBytes = 16 * MaxFileBytes
 	// maxVisits bounds the visits of the check, which visits each node
 	// once for each type it decodes into, and the keys of merged mappings
 	// once more.
@@ -255,7 +258,12 @@ const errTooComplex = "document is too complex to check"
 const errSelfAlias = "anchor value contains itself"
 
 // size is the size of a node and its children, aliases expanded.
-type size struct{ nodes, pairs int64 }
+type size struct{ nodes, pairs, bytes int64 }
+
+// over reports whether s exceeds a limit.
+func (s size) over() bool {
+	return s.nodes > maxNodes || s.pairs > maxKeyPairs || s.bytes > maxScalarBytes
+}
 
 // preflight checks the parsed document in time linear in its size, so
 // that yaml.v3 decodes only documents it can decode quickly: within the
@@ -280,7 +288,7 @@ func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 		}
 		return s, nil
 	}
-	s := size{nodes: 1}
+	s := size{nodes: 1, bytes: int64(len(n.Value))}
 	if n.Kind == yaml.MappingNode {
 		if err := checkKeys(n); err != nil {
 			return size{}, err
@@ -289,7 +297,7 @@ func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 		s.pairs = k * (k - 1) / 2
 	}
 	for _, child := range n.Content {
-		if s.nodes > maxNodes || s.pairs > maxKeyPairs {
+		if s.over() {
 			break
 		}
 		cs, err := measure(child, sizes)
@@ -298,8 +306,9 @@ func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
 		}
 		s.nodes += cs.nodes
 		s.pairs += cs.pairs
+		s.bytes += cs.bytes
 	}
-	if s.nodes > maxNodes || s.pairs > maxKeyPairs {
+	if s.over() {
 		return size{}, &DecodeError{Problems: []string{errTooComplex}}
 	}
 	if n.Anchor != "" {
