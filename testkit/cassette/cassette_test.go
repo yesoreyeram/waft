@@ -1023,6 +1023,11 @@ func TestRecordRejectsWhatParseRejects(t *testing.T) {
 		"lowercase header": func(r *http.Response) { r.Header = http.Header{"content-type": {"x"}} },
 		"control in value": func(r *http.Response) { r.Header = http.Header{"X-A": {"a\x01"}} },
 		"status mismatch":  func(r *http.Response) { r.Status = "404 Not Found" },
+		"status code":      func(r *http.Response) { r.StatusCode, r.Status = 42, "42 Odd" },
+		"latin-1 value":    func(r *http.Response) { r.Header = http.Header{"X-A": {"caf\xe9"}} },
+		"latin-1 trailer":  func(r *http.Response) { r.Trailer = http.Header{"X-A": {"caf\xe9"}} },
+		"latin-1 reason":   func(r *http.Response) { r.Status = "200 \xff" },
+		"content length":   func(r *http.Response) { r.ContentLength = -5 },
 	}
 	for name, change := range bad {
 		t.Run(name, func(t *testing.T) {

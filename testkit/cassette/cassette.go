@@ -296,13 +296,14 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	if len(resp.Trailer) > 0 {
 		in.Response.Trailer = t.redactHeader(resp.Trailer)
 	}
-	// Keep only what Parse accepts, so a saved cassette always replays.
-	// net/http never produces anything else; a custom transport might.
-	if err := errors.Join(checkResponseMeta(in.Response), checkHeaders(in)); err != nil {
-		return nil, fmt.Errorf("cassette: cannot record the interaction: %w", err)
-	}
 	in.Request.Body, in.Request.BodyEncoding = encodeBody(body)
 	in.Response.Body, in.Response.BodyEncoding = encodeBody(respBody)
+	// Keep only what Parse accepts, unchanged, so a saved cassette always
+	// replays what was recorded. A real server can send header bytes that
+	// are not UTF-8; a custom transport can return anything.
+	if _, err := checkInteraction(in); err != nil {
+		return nil, fmt.Errorf("cassette: cannot record the interaction: %w", err)
+	}
 	size := encodedSize(in)
 
 	t.mu.Lock()
@@ -477,35 +478,66 @@ func Parse(data []byte) (*Cassette, error) {
 		return nil, fmt.Errorf("unsupported version %d, want %d", c.Version, formatVersion)
 	}
 	for i, in := range c.Interactions {
-		if in.Request.Method == "" || in.Request.URL == "" {
-			return nil, fmt.Errorf("interaction %d: request method and url are required", i)
-		}
-		if in.Response.StatusCode < 100 || in.Response.StatusCode > 999 {
-			return nil, fmt.Errorf("interaction %d: invalid status code %d", i, in.Response.StatusCode)
-		}
-		if err := checkResponseMeta(in.Response); err != nil {
-			return nil, fmt.Errorf("interaction %d: %w", i, err)
-		}
-		if err := checkHeaders(in); err != nil {
-			return nil, fmt.Errorf("interaction %d: %w", i, err)
-		}
-		if n := in.Response.ContentLength; n != nil && *n < -1 {
-			return nil, fmt.Errorf("interaction %d: invalid content length %d", i, *n)
-		}
-		if _, err := decodeBody(in.Response.Body, in.Response.BodyEncoding); err != nil {
-			return nil, fmt.Errorf("interaction %d: %w", i, err)
-		}
-		reqBody, err := decodeBody(in.Request.Body, in.Request.BodyEncoding)
-		if err != nil {
-			return nil, fmt.Errorf("interaction %d: %w", i, err)
-		}
-		sum, err := requestDigest(in.Request.BodySHA256, reqBody)
+		sum, err := checkInteraction(in)
 		if err != nil {
 			return nil, fmt.Errorf("interaction %d: %w", i, err)
 		}
 		c.Interactions[i].Request.BodySHA256 = sum
 	}
 	return &c, nil
+}
+
+// checkInteraction checks one interaction as [Parse] does, and returns the
+// request digest replay matches it by (see [requestDigest]). Recording
+// runs it too, so a saved cassette always parses.
+func checkInteraction(in Interaction) (string, error) {
+	if in.Request.Method == "" || in.Request.URL == "" {
+		return "", errors.New("request method and url are required")
+	}
+	if in.Response.StatusCode < 100 || in.Response.StatusCode > 999 {
+		return "", fmt.Errorf("invalid status code %d", in.Response.StatusCode)
+	}
+	if err := checkText(in); err != nil {
+		return "", err
+	}
+	if err := checkResponseMeta(in.Response); err != nil {
+		return "", err
+	}
+	if err := checkHeaders(in); err != nil {
+		return "", err
+	}
+	if n := in.Response.ContentLength; n != nil && *n < -1 {
+		return "", fmt.Errorf("invalid content length %d", *n)
+	}
+	if _, err := decodeBody(in.Response.Body, in.Response.BodyEncoding); err != nil {
+		return "", err
+	}
+	reqBody, err := decodeBody(in.Request.Body, in.Request.BodyEncoding)
+	if err != nil {
+		return "", err
+	}
+	return requestDigest(in.Request.BodySHA256, reqBody)
+}
+
+// checkText rejects strings that JSON cannot carry unchanged: encoding/json
+// replaces invalid UTF-8 with U+FFFD, so a recorded header value, status
+// line or URL holding such bytes would replay as different text. Bodies
+// are not checked: binary bodies are stored as base64.
+func checkText(in Interaction) error {
+	ss := []string{in.Request.Method, in.Request.URL, in.Response.Status, in.Response.Proto}
+	ss = append(ss, in.Response.TransferEncoding...)
+	for _, h := range []http.Header{in.Request.Header, in.Response.Header, in.Response.Trailer} {
+		for name, values := range h {
+			ss = append(ss, name)
+			ss = append(ss, values...)
+		}
+	}
+	for _, s := range ss {
+		if !utf8.ValidString(s) {
+			return errors.New("a method, url, status, protocol or header holds invalid UTF-8, which the JSON cassette cannot keep")
+		}
+	}
+	return nil
 }
 
 // requestDigest returns the digest replay matches a request body against.
