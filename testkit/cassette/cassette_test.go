@@ -915,6 +915,7 @@ func TestReplayStatusAndTransferEncoding(t *testing.T) {
 			Status: "599 Network Connect Timeout Error", StatusCode: 599,
 			Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 			TransferEncoding: []string{"chunked"},
+			Close:            true,
 			Header:           http.Header{}, Body: http.NoBody, Request: r,
 		}, nil
 	})
@@ -943,13 +944,16 @@ func TestReplayStatusAndTransferEncoding(t *testing.T) {
 	if !slices.Equal(resp.TransferEncoding, []string{"chunked"}) {
 		t.Errorf("TransferEncoding = %v, want [chunked]", resp.TransferEncoding)
 	}
+	if !resp.Close {
+		t.Error("Close = false, want the recorded true")
+	}
 	// Older cassettes without the fields still replay with defaults.
 	legacy := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":404}}]}`)
 	old, err := New(Options{Path: legacy})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp, _, err := do(t, old, "GET", "http://x/a", "", nil); err != nil || resp.Status != "404 Not Found" || resp.TransferEncoding != nil {
+	if resp, _, err := do(t, old, "GET", "http://x/a", "", nil); err != nil || resp.Status != "404 Not Found" || resp.TransferEncoding != nil || resp.Close {
 		t.Errorf("legacy: status %q, transfer encoding %v, err %v", resp.Status, resp.TransferEncoding, err)
 	}
 }

@@ -229,6 +229,13 @@ func TestSleepCancelled(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() { done <- c.Sleep(ctx, time.Hour) }()
+		if f, ok := c.(*FakeClock); ok {
+			// Cancel only once the sleep's timer is scheduled, so the check
+			// below proves cancellation removes it.
+			if err := f.WaitForTimers(context.Background(), 1); err != nil {
+				t.Fatal(err)
+			}
+		}
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Errorf("%T: Sleep = %v, want context.Canceled", c, err)
@@ -236,10 +243,9 @@ func TestSleepCancelled(t *testing.T) {
 		if err := c.Sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
 			t.Errorf("%T: Sleep on done context = %v, want context.Canceled", c, err)
 		}
-	}
-	f := NewFakeClock(epoch)
-	if f.Timers() != 0 {
-		t.Errorf("cancelled sleep left %d timers", f.Timers())
+		if f, ok := c.(*FakeClock); ok && f.Timers() != 0 {
+			t.Errorf("cancelled sleep left %d timers", f.Timers())
+		}
 	}
 }
 

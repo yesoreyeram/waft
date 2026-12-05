@@ -286,6 +286,7 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 			ProtoMajor:       resp.ProtoMajor,
 			ProtoMinor:       resp.ProtoMinor,
 			Uncompressed:     resp.Uncompressed,
+			Close:            resp.Close,
 			Header:           t.redactHeader(resp.Header),
 			ContentLength:    &contentLength,
 		},
@@ -355,6 +356,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			Body:             io.NopCloser(bytes.NewReader(respBody)),
 			ContentLength:    contentLength,
 			Uncompressed:     in.Response.Uncompressed,
+			Close:            in.Response.Close,
 			Request:          req,
 		}, nil
 	}
@@ -425,8 +427,11 @@ type Response struct {
 	ProtoMinor int    `json:"proto_minor,omitempty"`
 	// Uncompressed reports that the transport decompressed the body, as
 	// [http.Response.Uncompressed]. The recorded body is the decompressed one.
-	Uncompressed bool        `json:"uncompressed,omitempty"`
-	Header       http.Header `json:"header,omitempty"`
+	Uncompressed bool `json:"uncompressed,omitempty"`
+	// Close is [http.Response.Close]: the server asked to close the
+	// connection after this response. Absent means false.
+	Close  bool        `json:"close,omitempty"`
+	Header http.Header `json:"header,omitempty"`
 	// Body is the response body, as text or base64 (see BodyEncoding).
 	Body string `json:"body,omitempty"`
 	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
