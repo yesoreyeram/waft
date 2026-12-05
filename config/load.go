@@ -46,10 +46,11 @@ func Load(ctx context.Context, path string, dst any) error {
 
 // Decode decodes the YAML document in data into dst strictly: keys that do
 // not match a field, duplicate keys, values of the wrong type (including
-// fractions such as 8080.5 for integer fields) and more than one document
-// are errors. Errors are a [*DecodeError] that gives line numbers but never
-// the offending values, which might be sensitive. Empty input leaves dst
-// unchanged.
+// floats such as 8080.0 or 1e3 for integer fields: integers must be
+// written as integers) and more than one document are errors, as are
+// documents too large to decode quickly once aliases are expanded. Errors
+// are a [*DecodeError] that gives line numbers but never the offending
+// values, which might be sensitive. Empty input leaves dst unchanged.
 func Decode(data []byte, dst any) error {
 	if v := reflect.ValueOf(dst); v.Kind() != reflect.Pointer || v.IsNil() {
 		return errors.New("config: Decode needs a non-nil pointer")
@@ -68,6 +69,9 @@ func Decode(data []byte, dst any) error {
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return &DecodeError{Problems: []string{"only one YAML document is allowed"}}
 	}
+	if err := preflight(&root); err != nil {
+		return err
+	}
 
 	strict := yaml.NewDecoder(bytes.NewReader(data))
 	strict.KnownFields(true)
@@ -79,7 +83,7 @@ func Decode(data []byte, dst any) error {
 		}
 		names := newTrusted(&root, reflect.TypeOf(dst))
 		for _, msg := range te.Errors {
-			c.problems = append(c.problems, names.safeProblem(msg))
+			c.add(names.safeProblem(msg))
 		}
 	}
 	c.check(&root, reflect.TypeOf(dst), nil)
@@ -256,24 +260,146 @@ var (
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
 
-// maxVisits bounds the nodes the fractions check visits, so that a
-// document whose merges refer to each other cannot keep it busy.
-const maxVisits = 1 << 22
+// Limits on the work of decoding, checked by [preflight] before yaml.v3
+// decodes anything. Both count an alias as a copy of its anchor, as
+// yaml.v3 decodes it.
+const (
+	// maxNodes bounds the nodes of the document.
+	maxNodes = 1 << 22
+	// maxKeyPairs bounds the pairs of keys yaml.v3 compares to find
+	// duplicates: it compares every key of a mapping with every other.
+	// A single mapping may hold about 8,000 keys.
+	maxKeyPairs = 1 << 25
+	// maxVisits bounds the visits of the float check, which visits each
+	// node once, and the keys of merged mappings once more.
+	maxVisits = 2 * maxNodes
+)
 
-// errTooComplex is reported when the fractions check runs out of visits.
+// errTooComplex is reported when a document exceeds the limits.
 const errTooComplex = "document is too complex to check"
 
-// checker reports every number with a fractional part, such as 8080.9,
-// bound for an integer field: yaml.v3 silently truncates those.
+// size is the size of a node and its children, aliases expanded.
+type size struct{ nodes, pairs int64 }
+
+// preflight checks the parsed document in time linear in its size, so
+// that yaml.v3 decodes only documents it can decode quickly: within the
+// limits and without duplicate mapping keys, for which yaml.v3 records an
+// error per pair of copies.
+func preflight(root *yaml.Node) error {
+	_, err := measure(root, map[*yaml.Node]size{})
+	return err
+}
+
+// measure returns the size of n, or an error for a duplicate key or a
+// document over the limits. sizes holds the sizes of the anchors measured
+// so far: an alias always follows its anchor in the document.
+func measure(n *yaml.Node, sizes map[*yaml.Node]size) (size, error) {
+	if n.Kind == yaml.AliasNode {
+		s, ok := sizes[n.Alias]
+		if !ok {
+			// The parser accepts only known anchors, so this one
+			// encloses the alias.
+			return size{}, &DecodeError{Problems: []string{"anchor value contains itself"}}
+		}
+		return s, nil
+	}
+	s := size{nodes: 1}
+	if n.Kind == yaml.MappingNode {
+		if err := duplicateKeys(n); err != nil {
+			return size{}, err
+		}
+		k := int64(len(n.Content) / 2)
+		s.pairs = k * (k - 1) / 2
+	}
+	for _, child := range n.Content {
+		if s.nodes > maxNodes || s.pairs > maxKeyPairs {
+			break
+		}
+		cs, err := measure(child, sizes)
+		if err != nil {
+			return size{}, err
+		}
+		s.nodes += cs.nodes
+		s.pairs += cs.pairs
+	}
+	if s.nodes > maxNodes || s.pairs > maxKeyPairs {
+		return size{}, &DecodeError{Problems: []string{errTooComplex}}
+	}
+	if n.Anchor != "" {
+		sizes[n] = s
+	}
+	return s, nil
+}
+
+// duplicateKeys reports the first key of mapping n that repeats an earlier
+// one. Keys are compared as yaml.v3 compares them, by kind and text, but
+// with a map instead of every pair.
+func duplicateKeys(n *yaml.Node) error {
+	type key struct {
+		kind  yaml.Kind
+		value string
+	}
+	first := make(map[key]int, len(n.Content)/2)
+	for i := 0; i < len(n.Content); i += 2 {
+		k := n.Content[i]
+		line, ok := first[key{k.Kind, k.Value}]
+		if !ok {
+			first[key{k.Kind, k.Value}] = k.Line
+			continue
+		}
+		msg := fmt.Sprintf("line %d: duplicate mapping key, first defined at line %d", k.Line, line)
+		if k.Kind == yaml.ScalarNode && safeKey(k.Value) {
+			msg = fmt.Sprintf("line %d: mapping key %q already defined at line %d", k.Line, k.Value, line)
+		}
+		return &DecodeError{Problems: []string{msg}}
+	}
+	return nil
+}
+
+// checker reports every float, such as 8080.0 or 1e3, bound for an integer
+// field. yaml.v3 converts those through float64, which truncates fractions
+// and rounds large values: 9007199254740993.0 becomes 9007199254740992.
 type checker struct {
 	problems []string
-	budget   int            // node visits left
-	active   map[visit]bool // node and type pairs being checked, to stop at cycles
+	reported map[string]bool
+	budget   int                // visits left
+	active   map[visit]bool     // node and type pairs being checked, to stop at cycles
+	keys     map[visit]mergeKey // merge keys decoded so far
 }
 
 type visit struct {
 	n *yaml.Node
 	t reflect.Type
+}
+
+type mergeKey struct {
+	id any
+	ok bool
+}
+
+// add records problem p, unless it was already reported, as it is when
+// yaml.v3 also rejects the value.
+func (c *checker) add(p string) {
+	if c.reported[p] {
+		return
+	}
+	if c.reported == nil {
+		c.reported = map[string]bool{}
+	}
+	c.reported[p] = true
+	c.problems = append(c.problems, p)
+}
+
+// spend uses a visit, reporting false once there are none left.
+func (c *checker) spend() bool {
+	if c.budget == 0 {
+		return false
+	}
+	if c.budget--; c.budget == 0 {
+		c.add(errTooComplex)
+		return false
+	}
+	return true
 }
 
 // check walks the node tree n alongside the destination type t, maps keys
@@ -288,11 +414,7 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 	if pt.Implements(unmarshalerType) || (n.Kind == yaml.ScalarNode && pt.Implements(textUnmarshalerType)) {
 		return
 	}
-	if c.budget == 0 {
-		return
-	}
-	if c.budget--; c.budget == 0 {
-		c.problems = append(c.problems, errTooComplex)
+	if !c.spend() {
 		return
 	}
 	v := visit{n, t}
@@ -311,8 +433,8 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 			c.check(child, t, nil)
 		}
 	case yaml.ScalarNode:
-		if isInteger(t) && n.ShortTag() == "!!float" && hasFraction(n.Value) {
-			c.problems = append(c.problems, fmt.Sprintf("line %d: cannot unmarshal !!float with a fractional part into %s", n.Line, t))
+		if isInteger(t) && n.ShortTag() == "!!float" {
+			c.add(fmt.Sprintf("line %d: cannot unmarshal !!float into %s", n.Line, t))
 		}
 	case yaml.SequenceNode:
 		if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
@@ -328,7 +450,8 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 // mapping checks the entries of mapping n that yaml.v3 assigns to a value
 // of type t. As in yaml.v3, keys written in a mapping win over merged ones,
 // and earlier mappings of a merge sequence win over later ones, so values
-// that a key in seen shadows are skipped.
+// that a key in seen shadows are skipped. Every key scanned costs a visit,
+// skipped ones included.
 //
 // Keys are compared as yaml.v3 compares them: the mapping's own keys
 // decoded as any, so "1" and 1 differ, and merged keys decoded into the
@@ -340,13 +463,16 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 	}
 	var merge *yaml.Node
 	for i := 0; i+1 < len(n.Content); i += 2 {
+		if !c.spend() {
+			return
+		}
 		if isMerge(n.Content[i]) {
 			merge = n.Content[i+1] // yaml.v3 uses the last one
 			continue
 		}
 		k, v := resolve(n.Content[i]), n.Content[i+1]
 		if seen != nil {
-			id, ok := decodeKey(k, keyType)
+			id, ok := c.decodeKey(k, keyType)
 			if !ok || seen[id] {
 				continue // yaml.v3 skips both
 			}
@@ -368,7 +494,10 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[any]bool) {
 	if seen == nil {
 		seen = map[any]bool{}
 		for i := 0; i < len(n.Content); i += 2 {
-			if id, ok := decodeKey(resolve(n.Content[i]), anyType); ok {
+			if !c.spend() {
+				return
+			}
+			if id, ok := c.decodeKey(resolve(n.Content[i]), anyType); ok {
 				seen[id] = true
 			}
 		}
@@ -388,49 +517,26 @@ func isMerge(n *yaml.Node) bool {
 	return n.Kind == yaml.ScalarNode && n.Value == "<<" && (n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
 }
 
-// decodeKey decodes scalar key k into a value of type t, the identity
-// yaml.v3 gives the key when it applies merges. It fails for keys that
-// yaml.v3 cannot use as merge keys either: other nodes, which decode to
-// unhashable maps and slices, and scalars that do not decode into t.
-func decodeKey(k *yaml.Node, t reflect.Type) (any, bool) {
-	if k.Kind != yaml.ScalarNode {
-		return nil, false
+// decodeKey decodes key k into a value of type t, the identity yaml.v3
+// gives the key when it applies merges. Keys of any kind count, mappings
+// included when t is a struct. It fails for keys that yaml.v3 cannot use
+// as merge keys either: those that do not decode into t, and those that
+// decode into values that are not comparable, such as maps and slices.
+func (c *checker) decodeKey(k *yaml.Node, t reflect.Type) (any, bool) {
+	v := visit{k, t}
+	if got, ok := c.keys[v]; ok {
+		return got.id, got.ok
 	}
-	v := reflect.New(t)
-	if k.Decode(v.Interface()) != nil {
-		return nil, false
+	if c.keys == nil {
+		c.keys = map[visit]mergeKey{}
 	}
-	id := v.Elem().Interface()
-	if id != nil && !reflect.TypeOf(id).Comparable() {
-		return nil, false
+	var got mergeKey
+	p := reflect.New(t)
+	if k.Decode(p.Interface()) == nil && p.Elem().Comparable() {
+		got = mergeKey{p.Elem().Interface(), true}
 	}
-	return id, true
-}
-
-// decimalRE matches the decimal numbers that yaml.v3 reads as floats, once
-// underscores are removed: sign, whole digits, fraction digits, exponent.
-var decimalRE = regexp.MustCompile(`^[-+]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([-+]?[0-9]+))?$`)
-
-// hasFraction reports whether the decimal number text has a non-zero
-// fractional part. It reads the digits instead of converting to float64,
-// which would round 8080.0000000000000001 to 8080. Text that is not a
-// decimal number, such as .inf or 0x10, has no fractional part.
-func hasFraction(text string) bool {
-	m := decimalRE.FindStringSubmatch(strings.ReplaceAll(text, "_", ""))
-	if m == nil {
-		return false
-	}
-	whole, digits := m[1], m[1]+m[2]
-	last := strings.LastIndexFunc(digits, func(r rune) bool { return r != '0' })
-	if last < 0 {
-		return false // zero
-	}
-	// A missing exponent parses as 0. Out of range, ParseInt returns the
-	// largest 32-bit exponent of the same sign, which gives the same answer.
-	exp, _ := strconv.ParseInt(m[3], 10, 32)
-	// The decimal point sits after len(whole)+exp digits: the number has a
-	// fraction if a non-zero digit comes after it.
-	return int64(last) >= int64(len(whole))+exp
+	c.keys[v] = got
+	return got.id, got.ok
 }
 
 // resolve follows an alias to the node it refers to, which is never an
@@ -496,27 +602,11 @@ func fieldType(t reflect.Type, key string) (reflect.Type, bool) {
 // readFile reads the regular file at path, failing if it is larger than
 // limit or when ctx is done.
 func readFile(ctx context.Context, path string, limit int64) ([]byte, error) {
-	// Check before opening: opening a FIFO blocks until a writer appears.
-	before, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !before.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	f, err := os.Open(path)
+	f, err := openRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	// Check again: the path may have been replaced in between.
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || !os.SameFile(before, info) {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
 	data, err := io.ReadAll(io.LimitReader(ctxReader{ctx, f}, limit+1))
 	if err != nil {
 		return nil, err
@@ -525,6 +615,20 @@ func readFile(ctx context.Context, path string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s is larger than %d bytes", path, limit)
 	}
 	return data, nil
+}
+
+// checkRegular returns f if it is a regular file, and closes it otherwise.
+// It checks the open file, not the path, which may have been replaced.
+func checkRegular(f *os.File, path string) (*os.File, error) {
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // ctxReader stops reading once ctx is done.

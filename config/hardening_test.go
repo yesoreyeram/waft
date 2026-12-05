@@ -44,7 +44,7 @@ func TestDecodeCyclicMerge(t *testing.T) {
 	}
 }
 
-func TestFractionsBudget(t *testing.T) {
+func TestCheckerBudget(t *testing.T) {
 	var root yaml.Node
 	if err := yaml.Unmarshal([]byte("ports: [1, 2]\nlimits: {a: 1}\n"), &root); err != nil {
 		t.Fatal(err)
@@ -74,8 +74,8 @@ func TestDecodeMergePrecedence(t *testing.T) {
 		"nested: {<<: [{weight: 2.5}, {weight: 4}]}\n",
 		"nested: {<<: {weight: 2.5}, other: 1}\n",
 	} {
-		if err := Decode([]byte(in), &testShapes{}); err == nil || !strings.Contains(err.Error(), "fractional part") {
-			t.Errorf("Decode(%q) = %v, want fraction error", in, err)
+		if err := Decode([]byte(in), &testShapes{}); err == nil || !strings.Contains(err.Error(), "cannot unmarshal !!float into int") {
+			t.Errorf("Decode(%q) = %v, want float error", in, err)
 		}
 	}
 }

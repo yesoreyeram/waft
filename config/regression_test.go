@@ -10,63 +10,6 @@ import (
 	"testing"
 )
 
-func TestHasFraction(t *testing.T) {
-	tests := []struct {
-		text string
-		want bool
-	}{
-		{"8080", false},
-		{"8080.0", false},
-		{"8080.", false},
-		{"+1.0", false},
-		{"-1.0", false},
-		{"1e3", false},
-		{"1.5e1", false},
-		{"0.15e2", false},
-		{"1_000.000", false},
-		{"0.0", false},
-		{"0e-99999999999999999999", false},
-		{"1e99999999999999999999", false},
-		{".inf", false},
-		{".nan", false},
-		{"8080.5", true},
-		{".5", true},
-		{"15e-1", true},
-		{"-0.5", true},
-		{"8080.0000000000000001", true},
-		{"1.0000000000000000000001e3", true},
-		{"1_000.000_000_000_000_000_1", true},
-		{"5e-1000000000", true},
-		{"1e-99999999999999999999", true},
-	}
-	for _, tt := range tests {
-		if got := hasFraction(tt.text); got != tt.want {
-			t.Errorf("hasFraction(%q) = %v, want %v", tt.text, got, tt.want)
-		}
-	}
-}
-
-func TestDecodeFractionBelowFloatPrecision(t *testing.T) {
-	for _, in := range []string{
-		"plain: 8080.0000000000000001\n",
-		"plain: 1.0000000000000000000001e3\n",
-		"plain: 1_000.000_000_000_000_000_1\n",
-		"plain: !!float 8080.0000000000000001\n",
-		"plain: 5e-1000000000\n",
-	} {
-		err := Decode([]byte(in), &testShapes{})
-		if err == nil || !strings.Contains(err.Error(), "line 1: cannot unmarshal !!float with a fractional part into int") {
-			t.Errorf("Decode(%q) = %v, want fraction error", in, err)
-		}
-	}
-	for in, want := range map[string]int{"plain: 1e3\n": 1000, "plain: +1.0\n": 1, "plain: 1_000.0\n": 1000, "plain: !!float 0x10\n": 16} {
-		var got testShapes
-		if err := Decode([]byte(in), &got); err != nil || got.Plain != want {
-			t.Errorf("Decode(%q) = %v, plain %d; want %d", in, err, got.Plain, want)
-		}
-	}
-}
-
 func TestDecodeMergeKeyTypes(t *testing.T) {
 	type anyKeys struct {
 		M map[any]int `yaml:"m"`
@@ -75,9 +18,9 @@ func TestDecodeMergeKeyTypes(t *testing.T) {
 		M map[string]int `yaml:"m"`
 	}
 	// A quoted "1" and a plain 1 are different keys in a map[any]int, so
-	// the merged 1 is set, truncated, unless reported.
-	if err := Decode([]byte("m: {<<: {1: 2.5}, \"1\": 4}\n"), &anyKeys{}); err == nil || !strings.Contains(err.Error(), "fractional part") {
-		t.Errorf("map[any]int, different keys: %v, want fraction error", err)
+	// the merged 1 is set unless reported.
+	if err := Decode([]byte("m: {<<: {1: 2.5}, \"1\": 4}\n"), &anyKeys{}); err == nil || !strings.Contains(err.Error(), "cannot unmarshal !!float into int") {
+		t.Errorf("map[any]int, different keys: %v, want float error", err)
 	}
 	var a anyKeys
 	if err := Decode([]byte("m: {<<: {\"1\": 2.5}, \"1\": 4}\n"), &a); err != nil || a.M["1"] != 4 {
@@ -86,8 +29,8 @@ func TestDecodeMergeKeyTypes(t *testing.T) {
 	// yaml.v3 compares the merged key, decoded as a string, with the
 	// mapping's own key, decoded as any: "1" does not match 1, so the
 	// merged value overwrites the explicit one.
-	if err := Decode([]byte("m: {<<: {\"1\": 2.5}, 1: 4}\n"), &stringKeys{}); err == nil || !strings.Contains(err.Error(), "fractional part") {
-		t.Errorf("map[string]int, int key in mapping: %v, want fraction error", err)
+	if err := Decode([]byte("m: {<<: {\"1\": 2.5}, 1: 4}\n"), &stringKeys{}); err == nil || !strings.Contains(err.Error(), "cannot unmarshal !!float into int") {
+		t.Errorf("map[string]int, int key in mapping: %v, want float error", err)
 	}
 	var s stringKeys
 	if err := Decode([]byte("m: {<<: {1: 2.5}, \"1\": 4}\n"), &s); err != nil || s.M["1"] != 4 {

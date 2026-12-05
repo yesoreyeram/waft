@@ -16,7 +16,7 @@ import (
 func TestDecodeShapesAccepted(t *testing.T) {
 	var got testShapes
 	in := `
-ports: [1, 2.0, 1e3]
+ports: [1, 2, 1000]
 limits: {a: 7}
 retries: 3
 nested: {weight: 4}

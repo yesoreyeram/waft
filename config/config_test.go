@@ -19,7 +19,7 @@ type testConfig struct {
 	DB   testDB   `yaml:"db"`
 }
 
-// testShapes has the shapes that the fractions check walks.
+// testShapes has the shapes that the float check walks.
 type testShapes struct {
 	Ports      []int             `yaml:"ports"`
 	Limits     map[string]uint16 `yaml:"limits"`
@@ -134,15 +134,15 @@ func TestDecodeErrors(t *testing.T) {
 		{name: "secret not scalar", yaml: "db:\n  password: [a]\n", want: []string{"line 2: secret reference must be a string"}},
 		{name: "two documents", yaml: "name: a\n---\nname: b\n", want: []string{"only one YAML document"}},
 		{name: "syntax", yaml: "name: [\n", want: []string{"line 1: invalid YAML syntax"}},
-		{name: "fraction port", yaml: "http:\n  port: 8080.9\n", want: []string{"line 2: cannot unmarshal !!float with a fractional part into int"}, notWant: "8080"},
-		{name: "fraction into int list", yaml: "ports: [1, 2.5]\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
-		{name: "fraction into map", yaml: "limits:\n  a: 0.5\n", want: []string{"line 2: cannot unmarshal !!float with a fractional part into uint16"}},
-		{name: "fraction into pointer", yaml: "retries: 1.5\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
-		{name: "fraction through alias", yaml: "x: &n 1.5\nhttp:\n  port: *n\n", want: []string{"line 1: field x not found", "line 1: cannot unmarshal !!float with a fractional part into int"}},
-		{name: "fraction through merge", yaml: "extra: &e {weight: 2.5}\nnested:\n  <<: *e\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
-		{name: "fraction through merge list", yaml: "extra: &e {weight: 2.5}\nnested:\n  <<: [*e]\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
-		{name: "fraction into inline", yaml: "inline_n: 3.25\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
-		{name: "fraction into inline map", yaml: "other: 3.25\n", want: []string{"line 1: cannot unmarshal !!float with a fractional part into int"}},
+		{name: "float port", yaml: "http:\n  port: 8080.9\n", want: []string{"line 2: cannot unmarshal !!float into int"}, notWant: "8080"},
+		{name: "float into int list", yaml: "ports: [1, 2.5]\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
+		{name: "float into map", yaml: "limits:\n  a: 0.5\n", want: []string{"line 2: cannot unmarshal !!float into uint16"}},
+		{name: "float into pointer", yaml: "retries: 1.5\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
+		{name: "float through alias", yaml: "x: &n 1.5\nhttp:\n  port: *n\n", want: []string{"line 1: field x not found", "line 1: cannot unmarshal !!float into int"}},
+		{name: "float through merge", yaml: "extra: &e {weight: 2.5}\nnested:\n  <<: *e\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
+		{name: "float through merge list", yaml: "extra: &e {weight: 2.5}\nnested:\n  <<: [*e]\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
+		{name: "float into inline", yaml: "inline_n: 3.25\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
+		{name: "float into inline map", yaml: "other: 3.25\n", want: []string{"line 1: cannot unmarshal !!float into int"}},
 		{name: "unknown anchor", yaml: "db:\n  password: *hunter2\n", want: []string{"unknown anchor referenced"}, notWant: "hunter2"},
 		{name: "backtick value", yaml: "http:\n  port: '`s3cr3t'\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "s3cr3t"},
 		{name: "backticks and quotes", yaml: "http:\n  port: \"a`b'c`d into x\"\n", want: []string{"line 2: cannot unmarshal !!str into int"}, notWant: "`"},
@@ -153,7 +153,7 @@ func TestDecodeErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var dst any = &testConfig{}
-			if strings.HasPrefix(tt.name, "fraction into") || strings.Contains(tt.name, "merge") {
+			if strings.HasPrefix(tt.name, "float into") || strings.Contains(tt.name, "merge") {
 				dst = &testShapes{}
 			}
 			err := Decode([]byte(tt.yaml), dst)
