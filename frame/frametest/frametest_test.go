@@ -94,6 +94,11 @@ func TestDiffJSONAfterWireRoundTrip(t *testing.T) {
 	}
 	frametest.Equal(t, &got, want)
 
+	// Frames store json cells in canonical form, so encodings that differ
+	// only in whitespace or escaping build equal frames.
+	esc := mk(t, "a", frame.StatusComplete, defs, []any{json.RawMessage(` { "s" : "\u003c>\u0026" } `)})
+	frametest.Equal(t, esc, want)
+
 	for _, pair := range [][2]string{{`{"s":"<>"}`, `{"s":"<>&"}`}, {`1`, `1.0`}, {`[1,2]`, `[2,1]`}} {
 		a := mk(t, "a", frame.StatusComplete, defs, []any{json.RawMessage(pair[0])})
 		b := mk(t, "a", frame.StatusComplete, defs, []any{json.RawMessage(pair[1])})

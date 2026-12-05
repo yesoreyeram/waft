@@ -50,18 +50,27 @@ type wireField struct {
 //     offset is not a whole number of minutes within ±24 hours (see [wireTime])
 //   - duration as an integer number of nanoseconds
 //   - bytes as a standard base64 string
-//   - json as the raw JSON value
+//   - json as the raw JSON value, as the frame stores it: compacted, with
+//     <, >, &, U+2028 and U+2029 escaped (see [Builder.AppendRow])
 //
 // The rows of each field that hold [Missing] are listed in "missing".
 // Metadata times are encoded like time values. MarshalJSON validates the
 // frame first (see [Frame.Validate]), so it never writes what
 // [Frame.UnmarshalJSON] would decode differently.
-func (f *Frame) MarshalJSON() ([]byte, error) {
+//
+// MarshalJSON has a value receiver, so a Frame value, or one held in a
+// slice, map or struct, encodes like a *Frame instead of as {}. Indenting
+// the output (json.MarshalIndent, Encoder.SetIndent) or turning HTML
+// escaping off (Encoder.SetEscapeHTML) changes how json cells are written
+// but not what they decode to: decoding stores them in canonical form.
+func (f Frame) MarshalJSON() ([]byte, error) {
 	if err := f.Validate(); err != nil {
 		return nil, err
 	}
 	w := wireFrame{FrameVersion: FrameVersion, Name: f.name, Fields: make([]wireField, len(f.fields)), Meta: f.meta.wire()}
 	w.Meta.Stats.Bytes = 0 // the size of the frame the wire decodes to, summed below
+	// Cells decode to the bytes stored here (json cells are canonical), so
+	// that size is the sum of the stored cells.
 	for i, fd := range f.fields {
 		wf := wireField{Name: fd.name, Type: fd.typ.Kind.String(), Nullable: fd.typ.Nullable}
 		if fd.meta != (FieldMeta{}) {
@@ -78,11 +87,7 @@ func (f *Frame) MarshalJSON() ([]byte, error) {
 				return nil, fmt.Errorf("field %q row %d: %w", fd.name, r, err)
 			}
 			wf.Values[r] = raw
-			if fd.typ.Kind == JSON && !fd.IsNull(r) { // json cells decode as written
-				w.Meta.Stats.Bytes += cellSize(JSON, len(raw))
-			} else {
-				w.Meta.Stats.Bytes += fd.cellSize(r)
-			}
+			w.Meta.Stats.Bytes += fd.cellSize(r)
 		}
 		w.Fields[i] = wf
 	}
@@ -131,9 +136,8 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 	case Bytes:
 		return json.Marshal(base64.StdEncoding.EncodeToString(v.([]byte)))
 	case JSON:
-		// As json.Marshal writes it inside the frame: compacted, with <, >
-		// and & escaped. The decoded cell, and so stats.bytes, counts this.
-		return json.Marshal(v.(json.RawMessage))
+		// Stored in canonical form, which is how encoding/json writes it.
+		return v.(json.RawMessage), nil
 	}
 	return json.Marshal(v)
 }
@@ -306,7 +310,7 @@ func unmarshalValue(k Kind, raw json.RawMessage) (any, error) {
 		}
 		return base64.StdEncoding.DecodeString(s)
 	case JSON:
-		return json.RawMessage(raw), nil
+		return json.RawMessage(raw), nil // AppendRow stores it in canonical form
 	}
 	return nil, fmt.Errorf("invalid kind %s", k)
 }

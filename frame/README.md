@@ -44,7 +44,7 @@ for row, x := range frame.All[float64](amount) { _ = row; _ = x.Valid }
 | `time` | `time.Time` | RFC 3339 string with nanoseconds |
 | `duration` | `time.Duration` | integer nanoseconds |
 | `bytes` | `[]byte` | standard base64 string |
-| `json` | `json.RawMessage` | raw JSON; the JSON value `null` (with only JSON whitespace around it) is a null |
+| `json` | `json.RawMessage` | raw JSON, stored compacted and HTML-escaped (see below); the JSON value `null` (with only JSON whitespace around it) is a null |
 
 Null is JSON `null` in every kind.
 
@@ -62,7 +62,9 @@ Null is JSON `null` in every kind.
  "meta":{"status":"complete","stats":{"rows":2,"bytes":18}}}
 ```
 
-A field lists the rows that hold `Missing` in `"missing"` (ascending row indices, each a null). A frame without fields keeps its row count in `stats.rows`. `MarshalJSON` validates the frame first, so it fails rather than write something that would decode differently. Times are written in their own zone offset, or in UTC when the offset is not a whole number of minutes within ±24 hours (RFC 3339 cannot express it), so the instant always survives.
+A field lists the rows that hold `Missing` in `"missing"` (ascending row indices, each a null). A frame without fields keeps its row count in `stats.rows`. `MarshalJSON` validates the frame first, so it fails rather than write something that would decode differently. Times are written in their own zone offset, or in UTC when the offset is not a whole number of minutes within ±24 hours (RFC 3339 cannot express it), so the instant always survives. `MarshalJSON` has a value receiver, so a `Frame` value, or one in a slice, map or struct field, encodes like a `*Frame`.
+
+`json` cells are stored in one canonical form: compacted (`json.Compact`), then HTML-escaped: `<`, `>`, `&`, U+2028 and U+2029 become `\u003c`, `\u003e`, `\u0026`, `\u2028` and `\u2029`. That is exactly how encoding/json writes a `json.RawMessage` with HTML escaping on. `AppendRow` stores every `json` value this way, and `UnmarshalJSON` canonicalises each cell before counting it, so a frame written with `json.Marshal`, `json.MarshalIndent`, or an `Encoder` with `SetIndent` or `SetEscapeHTML(false)` decodes to the same stored bytes, and `Size` and `stats.bytes` count the canonical length. Canonicalising never changes the JSON value (key order, duplicate keys, number text and other escapes are kept) and is idempotent. `Value`, `At`, `All` and `Values` return the canonical form, not the bytes passed in.
 
 `UnmarshalJSON` is strict, so two different inputs never decode to the same frame by accident. Outside cell values it rejects (`ErrInvalid`):
 
@@ -71,6 +73,6 @@ A field lists the rows that hold `Missing` in `"missing"` (ascending row indices
 - duplicate keys in an object, and keys that are not exactly a member name (encoding/json matches keys case-insensitively and keeps the last duplicate); keys inside `json` cells are data and are not checked;
 - a `\u` escape of a UTF-16 surrogate that is not part of a high-low pair, in any string or key, `json` cells included (encoding/json would replace it with U+FFFD); `NewBuilder` rejects such `json` cells too;
 - input that is not valid UTF-8, data after the frame, unknown versions and unknown members;
-- a statistic the library derives itself that differs from the value it recomputes: `stats.rows` must equal the length of every field's `values` (or be non-negative without fields), and `stats.bytes` must equal the estimated size of the decoded cells (0 without fields). Decoding never overwrites wire data. `MarshalJSON` writes the size of the frame the wire decodes to, which counts `json` cells as written: compacted, with `<`, `>` and `&` escaped.
+- a statistic the library derives itself that differs from the value it recomputes: `stats.rows` must equal the length of every field's `values` (or be non-negative without fields), and `stats.bytes` must equal the estimated size of the decoded cells (0 without fields). Decoding never overwrites wire data. `MarshalJSON` writes the size of the frame the wire decodes to.
 
-It then validates the result. Its errors name the field, path, row or kind but never quote the input (cell values, statuses, times, numbers, kinds or keys), which may hold secrets. The `frametest` package compares frames in tests; it treats a nil and an empty non-null `bytes` value as equal, since JSON decodes one as the other, and compares `json` values by what they decode to, so whitespace and escaping (`<` versus `\u003c`) do not matter.
+It then validates the result. Its errors name the field, path, row or kind but never quote the input (cell values, statuses, times, numbers, kinds or keys), which may hold secrets. The `frametest` package compares frames in tests; it treats a nil and an empty non-null `bytes` value as equal, since JSON decodes one as the other, and compares `json` values by their stored bytes, which are canonical.

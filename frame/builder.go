@@ -170,7 +170,7 @@ func (b *Builder) AppendRow(vals ...any) error {
 	}
 
 	// Check and measure every value before changing anything, so a bad row
-	// leaves no trace. Byte payloads are copied only once the row fits.
+	// leaves no trace. Bytes payloads are copied only once the row fits.
 	norm := make([]any, len(vals))
 	var size int64
 	for i, v := range vals {
@@ -253,7 +253,7 @@ func (b *Builder) appendValue(f *Field, v any) {
 	case [][]byte:
 		f.values = append(s, slices.Clone(v.([]byte))) // the caller may reuse its buffer
 	case []json.RawMessage:
-		f.values = append(s, slices.Clone(v.(json.RawMessage)))
+		f.values = append(s, v.(json.RawMessage)) // normalize made a canonical copy
 	}
 }
 
@@ -279,8 +279,10 @@ func appendZero(values any) any {
 	panic("frame: unknown storage")
 }
 
-// normalize converts v to the Go type of kind k. It does not copy byte
-// slices: appendValue does, once the row is within the limits.
+// normalize converts v to the Go type of kind k. It does not copy bytes
+// values: appendValue does, once the row is within the limits. A json value
+// is rewritten in its canonical form (see [canonicalJSON]), a new slice the
+// frame can keep: its size depends on that form.
 func normalize(k Kind, v any) (any, error) {
 	switch k {
 	case Bool:
@@ -338,7 +340,7 @@ func normalize(k Kind, v any) (any, error) {
 		if !json.Valid(raw) || !utf8.Valid(raw) || !pairedSurrogates(raw) {
 			return nil, fmt.Errorf("%w: invalid JSON value", ErrInvalid)
 		}
-		return json.RawMessage(raw), nil
+		return canonicalJSON(raw), nil
 	}
 	return nil, fmt.Errorf("%w: got %T for kind %s", ErrTypeMismatch, v, k)
 }
@@ -429,4 +431,23 @@ func isJSONNull(v any) bool {
 		return false
 	}
 	return string(bytes.Trim(raw, " \t\n\r")) == "null"
+}
+
+// canonicalJSON returns the valid JSON value raw in the one form a frame
+// stores: compacted, with <, >, &, U+2028 and U+2029 escaped, which is how
+// encoding/json writes a json.RawMessage with HTML escaping on. Every wire
+// form of a value (indented or not, escaped or not) has the same canonical
+// form, so [Frame.Size] and stats.bytes do not depend on how a frame was
+// written. It never changes the JSON value, and canonicalJSON of a
+// canonical value returns the same bytes. The result is a new slice.
+func canonicalJSON(raw []byte) json.RawMessage {
+	var compact bytes.Buffer
+	compact.Grow(len(raw))
+	if err := json.Compact(&compact, raw); err != nil {
+		panic("frame: canonicalJSON of invalid JSON") // callers check json.Valid first
+	}
+	var out bytes.Buffer
+	out.Grow(compact.Len())
+	json.HTMLEscape(&out, compact.Bytes())
+	return out.Bytes()
 }

@@ -3,8 +3,6 @@ package frametest
 
 import (
 	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -17,7 +15,9 @@ import (
 
 // Equal fails the test if got and want differ in name, schema, values
 // (including missing versus null), status or reason codes. Stats, lineage and reason messages are ignored;
-// check them directly when they matter.
+// check them directly when they matter. json values compare by their bytes:
+// frames store them in one canonical form, so values that differ only in
+// whitespace or escaping are equal.
 func Equal(t testing.TB, got, want *frame.Frame) {
 	t.Helper()
 	if err := Diff(got, want); err != nil {
@@ -97,32 +97,6 @@ func valueEqual(a, b any) bool {
 	case float64:
 		y, ok := b.(float64)
 		return ok && (x == y || (math.IsNaN(x) && math.IsNaN(y)))
-	case json.RawMessage:
-		y, ok := b.(json.RawMessage)
-		return ok && jsonEqual(x, y)
 	}
 	return reflect.DeepEqual(a, b)
-}
-
-// jsonEqual compares JSON values by what they decode to, so encodings that
-// differ only in whitespace or escaping are equal: json.Marshal writes "<"
-// as "<". Numbers compare by their text. Invalid JSON compares by bytes.
-func jsonEqual(a, b []byte) bool {
-	x, errA := decodeJSON(a)
-	y, errB := decodeJSON(b)
-	if errA != nil || errB != nil {
-		return bytes.Equal(a, b)
-	}
-	return reflect.DeepEqual(x, y)
-}
-
-func decodeJSON(data []byte) (any, error) {
-	if !json.Valid(data) {
-		return nil, errors.New("invalid JSON")
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v any
-	err := dec.Decode(&v)
-	return v, err
 }

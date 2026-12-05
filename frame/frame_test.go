@@ -739,6 +739,7 @@ func FuzzBuildRoundTrip(f *testing.F) {
 	f.Add("", "\u00e9", int64(math.MaxInt64), math.Inf(1), []byte(nil), int64(253402300799), int64(0), 1)
 	f.Add("", "<>&", int64(math.MinInt64), math.Copysign(0, -1), []byte(nil), int64(253402300800), int64(0), -3600)
 	f.Add("", "x", int64(0), 0.0, []byte(nil), int64(-62135596801), int64(0), 25*3600)
+	f.Add("", "x", int64(0), 0.0, []byte(" { \"a\" : [\"<\u2028>&\", 1.0, {}] } "), int64(0), int64(0), 0)
 	f.Fuzz(func(t *testing.T, name, str string, i int64, x float64, raw []byte, sec, nsec int64, offset int) {
 		ts := time.Unix(sec, nsec).In(time.FixedZone("z", offset))
 		defs := []frame.FieldDef{
@@ -772,6 +773,9 @@ func FuzzBuildRoundTrip(f *testing.F) {
 		if err != nil {
 			return // not a valid frame
 		}
+		if j, _ := fr.Field("j"); !j.IsNull(0) {
+			checkCanonicalJSON(t, raw, j)
+		}
 		data, err := json.Marshal(fr)
 		if err != nil {
 			t.Fatalf("marshal of a valid frame: %v", err)
@@ -790,15 +794,41 @@ func FuzzBuildRoundTrip(f *testing.F) {
 }
 
 // comparableMeta returns m with its times in UTC, so reflect.DeepEqual
-// compares instants, and without the byte estimate, which counts JSON
-// values as written (the wire format may escape them differently).
+// compares instants.
 func comparableMeta(m frame.Meta) frame.Meta {
-	m.Stats.Bytes = 0
 	m.AsOf = m.AsOf.UTC()
 	for i := range m.Lineage {
 		m.Lineage[i].FetchedAt = m.Lineage[i].FetchedAt.UTC()
 	}
 	return m
+}
+
+// checkCanonicalJSON checks that the json cell in row 0 of j, built from
+// in, holds the same JSON value as in, and that storing it again changes
+// nothing: canonicalising is idempotent.
+func checkCanonicalJSON(t *testing.T, in []byte, j *frame.Field) {
+	t.Helper()
+	stored, _ := frame.At[json.RawMessage](j, 0)
+	decode := func(data []byte) any {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("decode %q: %v", data, err)
+		}
+		return v
+	}
+	if g, w := decode(stored), decode(in); !reflect.DeepEqual(g, w) {
+		t.Fatalf("stored json value %s differs from %s", stored, in)
+	}
+	again := build(t, []frame.FieldDef{{Name: "j", Type: frame.NonNull(frame.JSON)}}, [][]any{{stored}})
+	f, _ := again.Field("j")
+	if twice, _ := frame.At[json.RawMessage](f, 0); !bytes.Equal(twice, stored) {
+		t.Fatalf("canonical form is not idempotent: %s, then %s", stored, twice)
+	}
+	if want := 24 + 1 + int64(len(stored)); again.Size() != want {
+		t.Fatalf("Size = %d, want %d", again.Size(), want)
+	}
 }
 
 // FuzzNullBitmap appends a pattern of nulls and values and checks every
@@ -1880,8 +1910,8 @@ func TestUnmarshalChecksStats(t *testing.T) {
 }
 
 // TestMarshalWritesDecodedSize checks that stats.bytes on the wire is the
-// size of the frame it decodes to, which counts json cells as written:
-// compacted, with <, > and & escaped.
+// size of the frame it decodes to, which counts json cells in their stored,
+// canonical form: compacted, with <, > and & escaped.
 func TestMarshalWritesDecodedSize(t *testing.T) {
 	f := build(t, []frame.FieldDef{{Name: "j", Type: frame.NonNull(frame.JSON)}}, [][]any{{json.RawMessage(`{ "a" : "<&>" }`)}})
 	data, err := json.Marshal(f)
@@ -1953,5 +1983,152 @@ func TestCollectRejectingMetaAllocatesLittle(t *testing.T) {
 		if got := res.AllocedBytesPerOp(); got > 16<<10 {
 			t.Errorf("%s: rejecting the batch allocated %d bytes per Collect", name, got)
 		}
+	}
+}
+
+// TestMarshalJSONValueAndPointer checks that a Frame encodes the same as a
+// value, a pointer, and inside slices, maps and structs: a pointer-receiver
+// MarshalJSON made json.Marshal write {} for a Frame value.
+func TestMarshalJSONValueAndPointer(t *testing.T) {
+	f := sampleAllKinds(t)
+	want, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := string(want)
+	type holder struct {
+		F frame.Frame
+		P *frame.Frame
+	}
+	tests := map[string]struct {
+		v    any
+		want string
+	}{
+		"value":       {*f, w},
+		"pointer":     {f, w},
+		"value slice": {[]frame.Frame{*f}, "[" + w + "]"},
+		"ptr slice":   {[]*frame.Frame{f}, "[" + w + "]"},
+		"value map":   {map[string]frame.Frame{"a": *f}, `{"a":` + w + `}`},
+		"ptr map":     {map[string]*frame.Frame{"a": f}, `{"a":` + w + `}`},
+		"struct":      {holder{F: *f, P: f}, `{"F":` + w + `,"P":` + w + `}`},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := json.Marshal(tc.v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got  %s\nwant %s", got, tc.want)
+			}
+		})
+	}
+
+	// Containers of frames decode back through UnmarshalJSON.
+	var m map[string]frame.Frame
+	if err := json.Unmarshal([]byte(tests["value map"].want), &m); err != nil {
+		t.Fatal(err)
+	}
+	a := m["a"]
+	frametest.Equal(t, &a, f)
+	var s []frame.Frame
+	if err := json.Unmarshal([]byte(tests["value slice"].want), &s); err != nil {
+		t.Fatal(err)
+	}
+	frametest.Equal(t, &s[0], f)
+
+	// Status encodes as its name as a value, a pointer and a map key.
+	st := frame.StatusPartial
+	for _, v := range []any{st, &st, map[frame.Status]int{st: 1}} {
+		got, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(got, []byte(`"partial"`)) {
+			t.Errorf("json.Marshal(%T) = %s", v, got)
+		}
+	}
+}
+
+// jsonCellFrame returns a frame whose json cells are objects and arrays with
+// whitespace and characters encoding/json escapes.
+func jsonCellFrame(t *testing.T) *frame.Frame {
+	return build(t, []frame.FieldDef{{Name: "j", Type: frame.NullableOf(frame.JSON)}}, [][]any{
+		{json.RawMessage(`{ "a" : [1, 2, {"b": "<&>"}], "c": {} }`)},
+		{json.RawMessage(`[ "\u2028\u2029", "` + "\u2028\u2029" + `", "\u003c", [] ]`)},
+		{json.RawMessage(" \"x\" ")},
+		{nil},
+		{json.RawMessage(`1.50`)},
+	})
+}
+
+// TestJSONCellsRoundTripIndented checks that json cells survive every way
+// encoding/json can write a frame: compact or indented, with or without
+// HTML escaping. Indentation and escaping change the bytes of a json cell
+// on the wire, so decoding must count them as the frame stores them.
+func TestJSONCellsRoundTripIndented(t *testing.T) {
+	f := jsonCellFrame(t)
+	encode := func(indent, escape bool) func() ([]byte, error) {
+		return func() ([]byte, error) {
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			if indent {
+				enc.SetIndent("", "\t")
+			}
+			enc.SetEscapeHTML(escape)
+			err := enc.Encode(f)
+			return buf.Bytes(), err
+		}
+	}
+	for name, enc := range map[string]func() ([]byte, error){
+		"Marshal":          func() ([]byte, error) { return json.Marshal(f) },
+		"MarshalIndent":    func() ([]byte, error) { return json.MarshalIndent(f, "", "  ") },
+		"Encoder":          encode(false, true),
+		"Encoder indent":   encode(true, true),
+		"Encoder noescape": encode(false, false),
+		"Encoder both":     encode(true, false),
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := enc()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var back frame.Frame
+			if err := json.Unmarshal(data, &back); err != nil {
+				t.Fatalf("%v\n%s", err, data)
+			}
+			if err := frametest.Diff(&back, f); err != nil {
+				t.Fatal(err)
+			}
+			if back.Size() != f.Size() {
+				t.Errorf("Size = %d, want %d", back.Size(), f.Size())
+			}
+		})
+	}
+}
+
+// TestJSONCellsStoredCanonical checks that a json cell is stored as
+// encoding/json writes a RawMessage: compacted, with <, >, &, U+2028 and
+// U+2029 escaped. Size counts the stored form.
+func TestJSONCellsStoredCanonical(t *testing.T) {
+	f := jsonCellFrame(t)
+	j, _ := f.Field("j")
+	got := frame.Values[json.RawMessage](j)
+	want := []string{
+		`{"a":[1,2,{"b":"\u003c\u0026\u003e"}],"c":{}}`,
+		`["\u2028\u2029","\u2028\u2029","\u003c",[]]`,
+		`"x"`,
+		``,
+		`1.50`,
+	}
+	var size int64
+	for i, w := range want {
+		if string(got[i]) != w {
+			t.Errorf("row %d = %s, want %s", i, got[i], w)
+		}
+		size += 24 + 1 + int64(len(w))
+	}
+	if f.Size() != size {
+		t.Errorf("Size = %d, want %d", f.Size(), size)
 	}
 }
