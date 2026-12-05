@@ -1,0 +1,69 @@
+package frametest_test
+
+import (
+	"encoding/json"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yesoreyeram/waft/frame"
+	"github.com/yesoreyeram/waft/frame/frametest"
+)
+
+func mk(t *testing.T, name string, status frame.Status, defs []frame.FieldDef, rows ...[]any) *frame.Frame {
+	t.Helper()
+	b, err := frame.NewBuilder(defs, frame.WithName(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if err := b.AppendRow(r...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := f.Meta()
+	m.Status = status
+	return f.WithMeta(m)
+}
+
+func TestDiff(t *testing.T) {
+	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	defs := []frame.FieldDef{
+		{Name: "t", Type: frame.NonNull(frame.Time)},
+		{Name: "f", Type: frame.NullableOf(frame.Float64)},
+		{Name: "j", Type: frame.NonNull(frame.JSON)},
+	}
+	base := mk(t, "a", frame.StatusComplete, defs, []any{ts, math.NaN(), json.RawMessage(`{"a": 1}`)})
+	same := mk(t, "a", frame.StatusComplete, defs, []any{ts.In(time.FixedZone("x", 3600)), math.NaN(), json.RawMessage(`{"a":1}`)})
+	frametest.Equal(t, same, base)
+
+	tests := map[string]struct {
+		got  *frame.Frame
+		want string
+	}{
+		"name":   {mk(t, "b", frame.StatusComplete, defs, []any{ts, math.NaN(), json.RawMessage(`{}`)}), "name"},
+		"status": {mk(t, "a", frame.StatusPartial, defs, []any{ts, math.NaN(), json.RawMessage(`{}`)}), "status"},
+		"schema": {mk(t, "a", frame.StatusComplete, defs[:1], []any{ts}), "schema"},
+		"rows":   {mk(t, "a", frame.StatusComplete, defs), "rows"},
+		"value":  {mk(t, "a", frame.StatusComplete, defs, []any{ts, 1.0, json.RawMessage(`{"a":1}`)}), `field "f"`},
+		"json":   {mk(t, "a", frame.StatusComplete, defs, []any{ts, math.NaN(), json.RawMessage(`{"a":2}`)}), `field "j"`},
+		"reason": {base.WithMeta(frame.Meta{Reasons: []frame.Reason{{Code: "x"}}}), "reason codes"},
+		"nil":    {nil, "frame"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := frametest.Diff(tt.got, base)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Diff error = %v, want it to mention %q", err, tt.want)
+			}
+		})
+	}
+	if err := frametest.Diff(nil, nil); err != nil {
+		t.Errorf("Diff(nil, nil) = %v", err)
+	}
+}

@@ -1,0 +1,336 @@
+package frame
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// Missing marks a value that was absent in the source (for example a JSON
+// key that was not present). It is stored as null and counted in
+// [Field.MissingCount]. Use nil for an explicit null.
+var Missing = missing{}
+
+type missing struct{}
+
+// Limits bound the size of a frame. Zero means no limit.
+type Limits struct {
+	MaxRows  int
+	MaxBytes int64
+}
+
+// Option configures a [Builder].
+type Option func(*Builder)
+
+// WithName sets the frame name.
+func WithName(name string) Option { return func(b *Builder) { b.name = name } }
+
+// WithLimits sets the row and byte limits. When a limit is reached the
+// builder stops accepting rows, returns [ErrTruncated] and marks the frame
+// [StatusTruncated] with a reason.
+func WithLimits(l Limits) Option { return func(b *Builder) { b.limits = l } }
+
+// WithCapacity preallocates room for n rows.
+func WithCapacity(n int) Option { return func(b *Builder) { b.capacity = n } }
+
+// Lenient makes the builder accept a null in a non-nullable field: the field
+// becomes nullable and the frame gets a [ReasonNullabilityWidened] reason.
+// By default the builder is strict and rejects the row with
+// [ErrNullNotAllowed].
+func Lenient() Option { return func(b *Builder) { b.lenient = true } }
+
+// Builder builds a frame row by row. It is not safe for concurrent use.
+// Set Meta to record status, reasons, stats and lineage; the builder adds its
+// own reasons (limits, widening) and the row and byte counts.
+type Builder struct {
+	Meta Meta
+
+	name     string
+	limits   Limits
+	capacity int
+	lenient  bool
+
+	fields    []*Field
+	rows      int
+	bytes     int64
+	truncated bool
+	widened   map[string]int // field name -> nulls received while declared non-nullable
+	built     bool
+}
+
+// NewBuilder returns a builder for frames with the given fields.
+// Field names must be unique and non-empty, and every kind valid.
+func NewBuilder(defs []FieldDef, opts ...Option) (*Builder, error) {
+	b := &Builder{widened: map[string]int{}}
+	for _, o := range opts {
+		o(b)
+	}
+	seen := map[string]bool{}
+	for _, d := range defs {
+		if d.Name == "" {
+			return nil, fmt.Errorf("%w: empty field name", ErrInvalid)
+		}
+		if seen[d.Name] {
+			return nil, fmt.Errorf("%w: duplicate field name %q", ErrInvalid, d.Name)
+		}
+		if !d.Type.Kind.Valid() {
+			return nil, fmt.Errorf("%w: field %q has invalid kind %s", ErrInvalid, d.Name, d.Type.Kind)
+		}
+		seen[d.Name] = true
+		b.fields = append(b.fields, &Field{
+			name:   d.Name,
+			typ:    d.Type,
+			meta:   d.Meta,
+			values: newStorage(d.Type.Kind, b.capacity),
+		})
+	}
+	return b, nil
+}
+
+// Len returns the number of rows appended so far.
+func (b *Builder) Len() int { return b.rows }
+
+// AppendRow appends one row. vals must have one value per field, in field
+// order. A value is nil for null, [Missing] for an absent value, or a value
+// of the field's Go type (see [Value]); Int64 fields also accept int, and
+// Float64 fields accept float32.
+//
+// A row is appended entirely or not at all. After a limit is reached,
+// AppendRow returns [ErrTruncated] for every further row.
+func (b *Builder) AppendRow(vals ...any) error {
+	if b.built {
+		return ErrBuilt
+	}
+	if b.truncated {
+		return ErrTruncated
+	}
+	if len(vals) != len(b.fields) {
+		return fmt.Errorf("%w: row has %d values, frame has %d fields", ErrInvalid, len(vals), len(b.fields))
+	}
+
+	// Check every value before changing anything, so a bad row leaves no trace.
+	norm := make([]any, len(vals))
+	var size int64
+	for i, v := range vals {
+		f := b.fields[i]
+		if f.typ.Kind == JSON && isJSONNull(v) {
+			v = nil // the JSON value null is a null, so the wire format stays unambiguous
+		}
+		if v == nil || v == Missing {
+			if !f.typ.Nullable && !b.lenient {
+				return fmt.Errorf("%w: field %q", ErrNullNotAllowed, f.name)
+			}
+			norm[i] = v
+			continue
+		}
+		n, err := normalize(f.typ.Kind, v)
+		if err != nil {
+			return fmt.Errorf("field %q: %w", f.name, err)
+		}
+		norm[i] = n
+		size += valueSize(n)
+	}
+	size += int64(len(b.fields)) // validity bits, rounded up generously
+
+	if b.limits.MaxRows > 0 && b.rows+1 > b.limits.MaxRows {
+		return b.truncate(ReasonRowCap, fmt.Sprintf("row limit %d reached", b.limits.MaxRows))
+	}
+	if b.limits.MaxBytes > 0 && b.bytes+size > b.limits.MaxBytes {
+		return b.truncate(ReasonByteCap, fmt.Sprintf("byte limit %d reached", b.limits.MaxBytes))
+	}
+
+	for i, v := range norm {
+		b.appendValue(b.fields[i], v)
+	}
+	b.rows++
+	b.bytes += size
+	return nil
+}
+
+func (b *Builder) truncate(code, msg string) error {
+	b.truncated = true
+	b.Meta.Status = Worse(b.Meta.Status, StatusTruncated)
+	b.Meta.Reasons = append(b.Meta.Reasons, Reason{Code: code, Message: msg})
+	return ErrTruncated
+}
+
+func (b *Builder) appendValue(f *Field, v any) {
+	row := b.rows
+	if v == nil || v == Missing {
+		if !f.typ.Nullable {
+			f.typ.Nullable = true // lenient mode: widen
+			b.widened[f.name]++
+		} else if _, ok := b.widened[f.name]; ok {
+			b.widened[f.name]++
+		}
+		if f.validity == nil {
+			f.validity = allValid(row)
+		}
+		f.validity.set(row, false)
+		f.nulls++
+		if v == Missing {
+			f.missing++
+		}
+		f.values = appendZero(f.values)
+		return
+	}
+	if f.validity != nil {
+		f.validity.set(row, true)
+	}
+	switch s := f.values.(type) {
+	case []bool:
+		f.values = append(s, v.(bool))
+	case []int64:
+		f.values = append(s, v.(int64))
+	case []float64:
+		f.values = append(s, v.(float64))
+	case []string:
+		f.values = append(s, v.(string))
+	case []time.Time:
+		f.values = append(s, v.(time.Time))
+	case []time.Duration:
+		f.values = append(s, v.(time.Duration))
+	case [][]byte:
+		f.values = append(s, v.([]byte))
+	case []json.RawMessage:
+		f.values = append(s, v.(json.RawMessage))
+	}
+}
+
+func appendZero(values any) any {
+	switch s := values.(type) {
+	case []bool:
+		return append(s, false)
+	case []int64:
+		return append(s, 0)
+	case []float64:
+		return append(s, 0)
+	case []string:
+		return append(s, "")
+	case []time.Time:
+		return append(s, time.Time{})
+	case []time.Duration:
+		return append(s, 0)
+	case [][]byte:
+		return append(s, nil)
+	case []json.RawMessage:
+		return append(s, nil)
+	}
+	panic("frame: unknown storage")
+}
+
+// normalize converts v to the Go type of kind k, copying byte slices so the
+// caller can reuse its buffers.
+func normalize(k Kind, v any) (any, error) {
+	switch k {
+	case Bool:
+		if x, ok := v.(bool); ok {
+			return x, nil
+		}
+	case Int64:
+		switch x := v.(type) {
+		case int64:
+			return x, nil
+		case int:
+			return int64(x), nil
+		}
+	case Float64:
+		switch x := v.(type) {
+		case float64:
+			return x, nil
+		case float32:
+			return float64(x), nil
+		}
+	case String:
+		if x, ok := v.(string); ok {
+			return x, nil
+		}
+	case Time:
+		if x, ok := v.(time.Time); ok {
+			return x, nil
+		}
+	case Duration:
+		if x, ok := v.(time.Duration); ok {
+			return x, nil
+		}
+	case Bytes:
+		if x, ok := v.([]byte); ok {
+			return slices.Clone(x), nil
+		}
+	case JSON:
+		var raw []byte
+		switch x := v.(type) {
+		case json.RawMessage:
+			raw = x
+		case []byte:
+			raw = x
+		default:
+			return nil, fmt.Errorf("%w: got %T, want json.RawMessage", ErrTypeMismatch, v)
+		}
+		if !json.Valid(raw) {
+			return nil, fmt.Errorf("%w: invalid JSON value", ErrInvalid)
+		}
+		return json.RawMessage(slices.Clone(raw)), nil
+	}
+	return nil, fmt.Errorf("%w: got %T for kind %s", ErrTypeMismatch, v, k)
+}
+
+// valueSize estimates the in-memory size of a normalized value in bytes.
+func valueSize(v any) int64 {
+	switch x := v.(type) {
+	case bool:
+		return 1
+	case int64, float64, time.Duration:
+		return 8
+	case time.Time:
+		return 24
+	case string:
+		return 16 + int64(len(x))
+	case []byte:
+		return 24 + int64(len(x))
+	case json.RawMessage:
+		return 24 + int64(len(x))
+	}
+	return 8
+}
+
+// Build returns the frame. The builder cannot be used afterwards.
+func (b *Builder) Build() (*Frame, error) {
+	if b.built {
+		return nil, ErrBuilt
+	}
+	b.built = true
+
+	meta := b.Meta.clone()
+	for _, f := range b.fields {
+		if n := b.widened[f.name]; n > 0 {
+			meta.Reasons = append(meta.Reasons, Reason{
+				Code:    ReasonNullabilityWidened,
+				Message: fmt.Sprintf("field %q is declared non-nullable but received nulls", f.name),
+				Count:   n,
+			})
+		}
+	}
+	meta.Stats.Rows = b.rows
+	meta.Stats.Bytes = b.bytes
+
+	f := &Frame{name: b.name, fields: b.fields, meta: meta}
+	b.fields = nil
+	return f, nil
+}
+
+// isJSONNull reports whether v is the JSON literal null.
+func isJSONNull(v any) bool {
+	var raw []byte
+	switch x := v.(type) {
+	case json.RawMessage:
+		raw = x
+	case []byte:
+		raw = x
+	default:
+		return false
+	}
+	return string(bytes.TrimSpace(raw)) == "null"
+}

@@ -1,0 +1,782 @@
+package frame_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"iter"
+	"log/slog"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yesoreyeram/waft/frame"
+	"github.com/yesoreyeram/waft/frame/frametest"
+)
+
+var t0 = time.Date(2026, 12, 5, 10, 0, 0, 123, time.UTC)
+
+// allKinds is a schema with one nullable field of every kind.
+func allKinds() []frame.FieldDef {
+	return []frame.FieldDef{
+		{Name: "b", Type: frame.NullableOf(frame.Bool)},
+		{Name: "i", Type: frame.NullableOf(frame.Int64)},
+		{Name: "f", Type: frame.NullableOf(frame.Float64), Meta: frame.FieldMeta{Unit: "ms", Role: frame.RoleMetric}},
+		{Name: "s", Type: frame.NullableOf(frame.String), Meta: frame.FieldMeta{Classification: frame.ClassPII}},
+		{Name: "t", Type: frame.NullableOf(frame.Time), Meta: frame.FieldMeta{Role: frame.RoleTime}},
+		{Name: "d", Type: frame.NullableOf(frame.Duration)},
+		{Name: "y", Type: frame.NullableOf(frame.Bytes)},
+		{Name: "j", Type: frame.NullableOf(frame.JSON)},
+	}
+}
+
+func build(t testing.TB, defs []frame.FieldDef, rows [][]any, opts ...frame.Option) *frame.Frame {
+	t.Helper()
+	b, err := frame.NewBuilder(defs, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if err := b.AppendRow(r...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func sampleAllKinds(t testing.TB) *frame.Frame {
+	return build(t, allKinds(), [][]any{
+		{true, int64(1), 1.5, "a", t0, time.Second, []byte{1, 2}, json.RawMessage(`{"a": 1}`)},
+		{nil, nil, nil, nil, nil, nil, nil, nil},
+		{false, 3, math.NaN(), "", time.Time{}, time.Duration(0), []byte{}, json.RawMessage(`[1, 2]`)},
+		{frame.Missing, int64(-4), math.Inf(-1), "c", t0.Add(time.Hour), -time.Minute, []byte("x"), json.RawMessage(`null`)},
+	}, frame.WithName("sample"))
+}
+
+func TestTypeStringAndParse(t *testing.T) {
+	tests := []struct {
+		typ  frame.Type
+		name string
+	}{
+		{frame.NonNull(frame.Int64), "int64"},
+		{frame.NullableOf(frame.Float64), "float64?"},
+		{frame.NonNull(frame.JSON), "json"},
+		{frame.NullableOf(frame.Time), "time?"},
+	}
+	for _, tt := range tests {
+		if got := tt.typ.String(); got != tt.name {
+			t.Errorf("String() = %q, want %q", got, tt.name)
+		}
+		got, err := frame.ParseType(tt.name)
+		if err != nil || got != tt.typ {
+			t.Errorf("ParseType(%q) = %v, %v; want %v", tt.name, got, err, tt.typ)
+		}
+	}
+	for _, bad := range []string{"", "?", "invalid", "int32", "int64??"} {
+		if _, err := frame.ParseType(bad); !errors.Is(err, frame.ErrInvalid) {
+			t.Errorf("ParseType(%q) error = %v, want ErrInvalid", bad, err)
+		}
+	}
+	if s := frame.Kind(200).String(); s != "kind(200)" {
+		t.Errorf("unknown kind String() = %q", s)
+	}
+}
+
+func TestNewBuilderRejectsBadSchemas(t *testing.T) {
+	tests := map[string][]frame.FieldDef{
+		"empty name":   {{Name: "", Type: frame.NonNull(frame.Int64)}},
+		"duplicate":    {{Name: "a", Type: frame.NonNull(frame.Int64)}, {Name: "a", Type: frame.NonNull(frame.String)}},
+		"invalid kind": {{Name: "a", Type: frame.Type{Kind: frame.KindInvalid}}},
+	}
+	for name, defs := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, err := frame.NewBuilder(defs); !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
+func TestAppendRowErrors(t *testing.T) {
+	defs := []frame.FieldDef{
+		{Name: "id", Type: frame.NonNull(frame.Int64)},
+		{Name: "j", Type: frame.NullableOf(frame.JSON)},
+	}
+	tests := []struct {
+		name string
+		row  []any
+		want error
+	}{
+		{"wrong arity", []any{int64(1)}, frame.ErrInvalid},
+		{"wrong type", []any{"1", nil}, frame.ErrTypeMismatch},
+		{"null in non-nullable", []any{nil, nil}, frame.ErrNullNotAllowed},
+		{"missing in non-nullable", []any{frame.Missing, nil}, frame.ErrNullNotAllowed},
+		{"invalid json", []any{int64(1), json.RawMessage(`{`)}, frame.ErrInvalid},
+		{"json wrong go type", []any{int64(1), "{}"}, frame.ErrTypeMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, _ := frame.NewBuilder(defs)
+			if err := b.AppendRow(tt.row...); !errors.Is(err, tt.want) {
+				t.Fatalf("AppendRow error = %v, want %v", err, tt.want)
+			}
+			if b.Len() != 0 {
+				t.Fatalf("a rejected row was appended")
+			}
+		})
+	}
+}
+
+func TestBuilderAcceptsConvenientGoTypes(t *testing.T) {
+	f := build(t, []frame.FieldDef{
+		{Name: "i", Type: frame.NonNull(frame.Int64)},
+		{Name: "f", Type: frame.NonNull(frame.Float64)},
+		{Name: "j", Type: frame.NonNull(frame.JSON)},
+	}, [][]any{{7, float32(0.5), []byte(`{}`)}})
+	fi, _ := f.Field("i")
+	ff, _ := f.Field("f")
+	if v, _ := frame.At[int64](fi, 0); v != 7 {
+		t.Errorf("int converted to %d", v)
+	}
+	if v, _ := frame.At[float64](ff, 0); v != 0.5 {
+		t.Errorf("float32 converted to %v", v)
+	}
+}
+
+func TestNullsAndAccessors(t *testing.T) {
+	f := sampleAllKinds(t)
+	if f.Len() != 4 || f.Name() != "sample" || f.Status() != frame.StatusComplete {
+		t.Fatalf("Len=%d Name=%q Status=%s", f.Len(), f.Name(), f.Status())
+	}
+	b, _ := f.Field("b")
+	if b.NullCount() != 2 || b.MissingCount() != 1 {
+		t.Errorf("b NullCount=%d MissingCount=%d, want 2 and 1", b.NullCount(), b.MissingCount())
+	}
+	if !b.IsNull(1) || !b.IsNull(3) || b.IsNull(0) || b.IsNull(2) {
+		t.Error("IsNull wrong for field b")
+	}
+
+	// Zero values are not null.
+	s, _ := f.Field("s")
+	if v, ok := frame.At[string](s, 2); !ok || v != "" {
+		t.Errorf("empty string read as %q, %v", v, ok)
+	}
+	tf, _ := f.Field("t")
+	if v, ok := frame.At[time.Time](tf, 2); !ok || !v.IsZero() {
+		t.Errorf("zero time read as %v, %v", v, ok)
+	}
+	fl, _ := f.Field("f")
+	if v, ok := frame.At[float64](fl, 2); !ok || !math.IsNaN(v) {
+		t.Errorf("NaN read as %v, %v", v, ok)
+	}
+	if _, ok := frame.At[float64](fl, 1); ok {
+		t.Error("null read as valid")
+	}
+
+	// Values returns zero values for nulls and is a copy.
+	i, _ := f.Field("i")
+	vals := frame.Values[int64](i)
+	if want := []int64{1, 0, 3, -4}; !equalInts(vals, want) {
+		t.Errorf("Values = %v, want %v", vals, want)
+	}
+	vals[0] = 99
+	if v, _ := frame.At[int64](i, 0); v != 1 {
+		t.Error("Values did not return a copy")
+	}
+
+	// All yields validity and stops early.
+	var seen []frame.Null[int64]
+	for r, v := range frame.All[int64](i) {
+		seen = append(seen, v)
+		if r == 1 {
+			break
+		}
+	}
+	if len(seen) != 2 || !seen[0].Valid || seen[1].Valid || seen[1].V != 0 {
+		t.Errorf("All yielded %+v", seen)
+	}
+
+	// Value returns copies of byte slices.
+	y, _ := f.Field("y")
+	got := y.Value(0).([]byte)
+	got[0] = 9
+	if again := y.Value(0).([]byte); again[0] != 1 {
+		t.Error("Value did not copy bytes")
+	}
+	if y.Value(1) != nil {
+		t.Error("Value of null is not nil")
+	}
+}
+
+func equalInts(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestNonNullableFieldHasNoNulls(t *testing.T) {
+	f := build(t, []frame.FieldDef{{Name: "id", Type: frame.NonNull(frame.Int64)}}, [][]any{{int64(1)}, {int64(2)}})
+	id, _ := f.Field("id")
+	if id.NullCount() != 0 || id.IsNull(0) {
+		t.Fatal("non-nullable field reports nulls")
+	}
+}
+
+func TestAccessorPanics(t *testing.T) {
+	f := build(t, []frame.FieldDef{{Name: "id", Type: frame.NonNull(frame.Int64)}}, [][]any{{int64(1)}})
+	id, _ := f.Field("id")
+	mustPanic(t, "wrong type", func() { frame.At[string](id, 0) })
+	mustPanic(t, "out of range", func() { id.IsNull(5) })
+	mustPanic(t, "bad slice", func() { f.Slice(1, 0) })
+}
+
+func mustPanic(t *testing.T, name string, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Errorf("%s: did not panic", name)
+		}
+	}()
+	fn()
+}
+
+func TestLenientWidensNullability(t *testing.T) {
+	f := build(t, []frame.FieldDef{{Name: "id", Type: frame.NonNull(frame.Int64)}},
+		[][]any{{int64(1)}, {nil}, {frame.Missing}, {int64(4)}}, frame.Lenient())
+	id, _ := f.Field("id")
+	if !id.Type().Nullable || id.NullCount() != 2 || id.MissingCount() != 1 {
+		t.Fatalf("type=%s nulls=%d missing=%d", id.Type(), id.NullCount(), id.MissingCount())
+	}
+	reasons := f.Meta().Reasons
+	if len(reasons) != 1 || reasons[0].Code != frame.ReasonNullabilityWidened || reasons[0].Count != 2 {
+		t.Fatalf("reasons = %+v", reasons)
+	}
+	if f.Status() != frame.StatusComplete {
+		t.Errorf("widening is a warning, status = %s", f.Status())
+	}
+}
+
+func TestLimits(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "s", Type: frame.NonNull(frame.String)}}
+	tests := []struct {
+		name     string
+		limits   frame.Limits
+		wantRows int
+		wantCode string
+	}{
+		{"row cap", frame.Limits{MaxRows: 2}, 2, frame.ReasonRowCap},
+		{"byte cap", frame.Limits{MaxBytes: 60}, 2, frame.ReasonByteCap},
+		{"no cap", frame.Limits{}, 5, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, _ := frame.NewBuilder(defs, frame.WithLimits(tt.limits))
+			var err error
+			for range 5 {
+				if err = b.AppendRow("0123456789"); err != nil {
+					break
+				}
+			}
+			if tt.wantCode == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantCode != "" {
+				if !errors.Is(err, frame.ErrTruncated) {
+					t.Fatalf("error = %v, want ErrTruncated", err)
+				}
+				if err := b.AppendRow("more"); !errors.Is(err, frame.ErrTruncated) {
+					t.Fatalf("append after truncation = %v", err)
+				}
+			}
+			f, _ := b.Build()
+			if f.Len() != tt.wantRows {
+				t.Fatalf("rows = %d, want %d", f.Len(), tt.wantRows)
+			}
+			if tt.wantCode != "" {
+				m := f.Meta()
+				if f.Status() != frame.StatusTruncated || len(m.Reasons) != 1 || m.Reasons[0].Code != tt.wantCode {
+					t.Fatalf("status=%s reasons=%+v", f.Status(), m.Reasons)
+				}
+			}
+			if f.Size() <= 0 || f.Meta().Stats.Rows != f.Len() {
+				t.Errorf("Size=%d Stats.Rows=%d", f.Size(), f.Meta().Stats.Rows)
+			}
+		})
+	}
+}
+
+func TestBuilderAfterBuild(t *testing.T) {
+	b, _ := frame.NewBuilder(nil)
+	if _, err := b.Build(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Build(); !errors.Is(err, frame.ErrBuilt) {
+		t.Errorf("second Build error = %v", err)
+	}
+	if err := b.AppendRow(); !errors.Is(err, frame.ErrBuilt) {
+		t.Errorf("AppendRow after Build error = %v", err)
+	}
+}
+
+func TestBuilderMetaIsKept(t *testing.T) {
+	b, _ := frame.NewBuilder([]frame.FieldDef{{Name: "a", Type: frame.NonNull(frame.Int64)}})
+	b.Meta.Status = frame.StatusStale
+	b.Meta.AsOf = t0
+	b.Meta.Lineage = []frame.Source{{Connector: "conn_1", Operation: "list"}}
+	_ = b.AppendRow(int64(1))
+	f, _ := b.Build()
+	m := f.Meta()
+	if m.Status != frame.StatusStale || !m.AsOf.Equal(t0) || len(m.Lineage) != 1 || m.Stats.Rows != 1 {
+		t.Fatalf("meta = %+v", m)
+	}
+	m.Lineage[0].Connector = "changed"
+	if f.Meta().Lineage[0].Connector != "conn_1" {
+		t.Error("Meta() is not a copy")
+	}
+}
+
+func TestSlice(t *testing.T) {
+	f := sampleAllKinds(t)
+	s := f.Slice(1, 3)
+	if s.Len() != 2 || s.Meta().Stats.Rows != 2 {
+		t.Fatalf("Len=%d", s.Len())
+	}
+	i, _ := s.Field("i")
+	if !i.IsNull(0) || i.IsNull(1) || i.NullCount() != 1 {
+		t.Error("slice nulls wrong")
+	}
+	if v, _ := frame.At[int64](i, 1); v != 3 {
+		t.Errorf("slice value = %d", v)
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	empty := f.Slice(2, 2)
+	if empty.Len() != 0 || empty.Size() != 0 {
+		t.Errorf("empty slice Len=%d Size=%d", empty.Len(), empty.Size())
+	}
+}
+
+func TestMergeMeta(t *testing.T) {
+	old, newer := t0, t0.Add(time.Hour)
+	src := frame.Source{Connector: "a"}
+	m := frame.MergeMeta(
+		frame.Meta{Status: frame.StatusStale, AsOf: newer, Reasons: []frame.Reason{{Code: "x", Node: "n1"}},
+			Stats: frame.Stats{Rows: 1, Pages: 1, CacheHit: true}, Lineage: []frame.Source{src}, Shape: frame.ShapeLogs},
+		frame.Meta{Status: frame.StatusPartial, AsOf: old, Reasons: []frame.Reason{{Code: "y", Node: "n2"}},
+			Stats: frame.Stats{Rows: 2, Requests: 3, Duration: time.Second}, Lineage: []frame.Source{src}, Shape: frame.ShapeLogs},
+		frame.Meta{Shape: frame.ShapeTable},
+	)
+	if m.Status != frame.StatusPartial {
+		t.Errorf("status = %s", m.Status)
+	}
+	if len(m.Reasons) != 2 || len(m.Lineage) != 1 {
+		t.Errorf("reasons=%v lineage=%v", m.Reasons, m.Lineage)
+	}
+	if m.Stats.Rows != 3 || m.Stats.Pages != 1 || m.Stats.Requests != 3 || m.Stats.Duration != time.Second || m.Stats.CacheHit {
+		t.Errorf("stats = %+v", m.Stats)
+	}
+	if !m.AsOf.Equal(old) || m.Shape != frame.ShapeTable {
+		t.Errorf("asOf=%v shape=%s", m.AsOf, m.Shape)
+	}
+	if z := frame.MergeMeta(); z.Status != frame.StatusComplete {
+		t.Error("empty merge")
+	}
+	if frame.Worse(frame.StatusFailed, frame.StatusStale) != frame.StatusFailed {
+		t.Error("Worse")
+	}
+}
+
+func TestStatusText(t *testing.T) {
+	for s := frame.StatusComplete; s <= frame.StatusFailed; s++ {
+		b, err := s.MarshalText()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back frame.Status
+		if err := back.UnmarshalText(b); err != nil || back != s {
+			t.Errorf("round trip %s: %v %v", s, back, err)
+		}
+	}
+	if _, err := frame.Status(9).MarshalText(); err == nil {
+		t.Error("invalid status marshalled")
+	}
+	var s frame.Status
+	if err := s.UnmarshalText([]byte("bogus")); err == nil {
+		t.Error("bogus status parsed")
+	}
+	if frame.Status(9).String() != "status(9)" {
+		t.Error("unknown status String")
+	}
+}
+
+func TestConcatWidens(t *testing.T) {
+	a := build(t, []frame.FieldDef{
+		{Name: "id", Type: frame.NonNull(frame.Int64)},
+		{Name: "v", Type: frame.NonNull(frame.Int64)},
+		{Name: "only_a", Type: frame.NonNull(frame.String)},
+	}, [][]any{{int64(1), int64(10), "x"}})
+	b := build(t, []frame.FieldDef{
+		{Name: "id", Type: frame.NullableOf(frame.String)},
+		{Name: "v", Type: frame.NonNull(frame.Float64)},
+	}, [][]any{{"two", 2.5}, {nil, 3.5}})
+
+	got, err := frame.Concat(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := build(t, []frame.FieldDef{
+		{Name: "id", Type: frame.NullableOf(frame.JSON)},
+		{Name: "v", Type: frame.NonNull(frame.Float64)},
+		{Name: "only_a", Type: frame.NullableOf(frame.String)},
+	}, [][]any{
+		{json.RawMessage(`1`), 10.0, "x"},
+		{json.RawMessage(`"two"`), 2.5, frame.Missing},
+		{nil, 3.5, frame.Missing},
+	})
+	want = want.WithMeta(frame.Meta{Reasons: []frame.Reason{
+		{Code: frame.ReasonTypeWidened}, {Code: frame.ReasonTypeWidened}, {Code: frame.ReasonFieldMissingInBatch},
+	}})
+	frametest.Equal(t, got, want)
+	onlyA, _ := got.Field("only_a")
+	if onlyA.MissingCount() != 2 {
+		t.Errorf("MissingCount = %d", onlyA.MissingCount())
+	}
+	if _, err := frame.Concat(); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("empty Concat error = %v", err)
+	}
+}
+
+func TestConcatJSONWidensEveryKind(t *testing.T) {
+	f := sampleAllKinds(t)
+	other := build(t, []frame.FieldDef{
+		{Name: "b", Type: frame.NonNull(frame.String)}, {Name: "i", Type: frame.NonNull(frame.String)},
+		{Name: "f", Type: frame.NonNull(frame.String)}, {Name: "s", Type: frame.NonNull(frame.Int64)},
+		{Name: "t", Type: frame.NonNull(frame.String)}, {Name: "d", Type: frame.NonNull(frame.String)},
+		{Name: "y", Type: frame.NonNull(frame.String)}, {Name: "j", Type: frame.NonNull(frame.String)},
+	}, [][]any{{"b", "i", "f", int64(1), "t", "d", "y", "j"}})
+	got, err := frame.Concat(f, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range got.Fields() {
+		if fd.Type().Kind != frame.JSON {
+			t.Errorf("field %s kind %s, want json", fd.Name(), fd.Type().Kind)
+		}
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stream(frames []*frame.Frame, failAt int) frame.Stream {
+	return func(yield func(*frame.Frame, error) bool) {
+		for i, f := range frames {
+			if i == failAt {
+				yield(nil, errors.New("upstream 503 with secret token abc"))
+				return
+			}
+			if !yield(f, nil) {
+				return
+			}
+		}
+	}
+}
+
+func batches(t *testing.T) []*frame.Frame {
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	return []*frame.Frame{
+		build(t, defs, [][]any{{int64(1)}, {int64(2)}}),
+		build(t, defs, [][]any{{int64(3)}, {int64(4)}}),
+		build(t, defs, [][]any{{int64(5)}}),
+	}
+}
+
+func TestCollect(t *testing.T) {
+	t.Run("all", func(t *testing.T) {
+		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{})
+		if err != nil || f.Len() != 5 || f.Status() != frame.StatusComplete {
+			t.Fatalf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
+		}
+	})
+	t.Run("row cap", func(t *testing.T) {
+		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{MaxRows: 3})
+		if err != nil || f.Len() != 3 || f.Status() != frame.StatusTruncated {
+			t.Fatalf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
+		}
+	})
+	t.Run("byte cap", func(t *testing.T) {
+		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{MaxBytes: 20})
+		if err != nil || f.Len() != 2 || f.Status() != frame.StatusTruncated {
+			t.Fatalf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
+		}
+	})
+	t.Run("stream error", func(t *testing.T) {
+		f, err := frame.Collect(stream(batches(t), 1), frame.Limits{})
+		if err == nil || f.Len() != 2 || f.Status() != frame.StatusPartial {
+			t.Fatalf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
+		}
+		for _, r := range f.Meta().Reasons {
+			if strings.Contains(r.Message, "secret") {
+				t.Error("stream error text leaked into a reason")
+			}
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		f, err := frame.Collect(stream(nil, -1), frame.Limits{})
+		if err != nil || f.Len() != 0 {
+			t.Fatalf("Len=%d err=%v", f.Len(), err)
+		}
+	})
+}
+
+func TestJSONRoundTrip(t *testing.T) {
+	f := sampleAllKinds(t)
+	f = f.WithMeta(frame.Meta{
+		Status:  frame.StatusPartial,
+		Reasons: []frame.Reason{{Code: "rate_limited", Node: "flags", Count: 2}},
+		Lineage: []frame.Source{{Connector: "conn_1", Version: "1.0.0", FetchedAt: t0}},
+		AsOf:    t0,
+		Shape:   frame.ShapeTable,
+	})
+	data, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"frameVersion":1`, `"NaN"`, `"-Inf"`, `"type":"float64","nullable":true`, `"missingCount":1`, `"status":"partial"`} {
+		if !bytes.Contains(data, []byte(want)) {
+			t.Errorf("JSON lacks %s:\n%s", want, data)
+		}
+	}
+	var back frame.Frame
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	frametest.Equal(t, &back, f)
+	b, _ := back.Field("b")
+	if b.MissingCount() != 1 {
+		t.Errorf("MissingCount after round trip = %d", b.MissingCount())
+	}
+	if m := back.Meta(); len(m.Lineage) != 1 || !m.AsOf.Equal(t0) {
+		t.Errorf("meta after round trip = %+v", m)
+	}
+}
+
+func TestUnmarshalRejectsInvalid(t *testing.T) {
+	tests := map[string]string{
+		"not json":         `{`,
+		"version":          `{"frameVersion":2,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"unknown field":    `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}},"x":1}`,
+		"bad kind":         `{"frameVersion":1,"fields":[{"name":"a","type":"int32","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"length mismatch":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[1]},{"name":"b","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"null in non-null": `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[null]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad value":        `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":["x"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad float string": `{"frameVersion":1,"fields":[{"name":"a","type":"float64","values":["Infinity"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad time":         `{"frameVersion":1,"fields":[{"name":"a","type":"time","values":["yesterday"]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"missing > nulls":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missingCount":1,"values":[1]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+		"bad status":       `{"frameVersion":1,"fields":[],"meta":{"status":"great","stats":{"rows":0,"bytes":0}}}`,
+		"duplicate field":  `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[]},{"name":"a","type":"int64","values":[]}],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`,
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			if err := json.Unmarshal([]byte(in), &f); err == nil {
+				t.Fatal("no error")
+			}
+		})
+	}
+}
+
+func TestValidate(t *testing.T) {
+	if err := sampleAllKinds(t).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sampleAllKinds(t).WithMeta(frame.Meta{Status: 42}).Validate(); !errors.Is(err, frame.ErrInvalid) {
+		t.Errorf("bad status Validate = %v", err)
+	}
+}
+
+func TestLogValueHidesValues(t *testing.T) {
+	f := build(t, []frame.FieldDef{{Name: "email", Type: frame.NonNull(frame.String)}}, [][]any{{"alice@example.com"}}, frame.WithName("users"))
+	f = f.WithMeta(frame.Meta{Status: frame.StatusPartial, Reasons: []frame.Reason{{Code: "rate_limited"}}})
+	var buf bytes.Buffer
+	slog.New(slog.NewTextHandler(&buf, nil)).Info("result", "frame", f)
+	out := buf.String()
+	if strings.Contains(out, "alice") {
+		t.Fatalf("log contains a value: %s", out)
+	}
+	for _, want := range []string{"frame.name=users", "frame.rows=1", "frame.status=partial", "rate_limited"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q: %s", want, out)
+		}
+	}
+}
+
+func TestSchemaAndFieldsAreCopies(t *testing.T) {
+	f := sampleAllKinds(t)
+	fs := f.Fields()
+	fs[0] = nil
+	if f.Fields()[0] == nil {
+		t.Error("Fields() is not a copy")
+	}
+	if len(f.Schema()) != 8 {
+		t.Error("Schema length")
+	}
+	if _, ok := f.Field("nope"); ok {
+		t.Error("unknown field found")
+	}
+}
+
+func TestConcurrentReads(t *testing.T) {
+	f := sampleAllKinds(t)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for _, fd := range f.Fields() {
+				for r := range f.Len() {
+					_ = fd.Value(r)
+				}
+			}
+			_, _ = json.Marshal(f)
+		})
+	}
+	wg.Wait()
+}
+
+// Property: for every nullable field, Len - NullCount equals the number of
+// valid values yielded by All.
+func TestNullCountProperty(t *testing.T) {
+	f := sampleAllKinds(t)
+	i, _ := f.Field("i")
+	valid := 0
+	for _, v := range frame.All[int64](i) {
+		if v.Valid {
+			valid++
+		}
+	}
+	if i.Len()-i.NullCount() != valid {
+		t.Fatalf("Len-NullCount=%d valid=%d", i.Len()-i.NullCount(), valid)
+	}
+}
+
+func FuzzJSONRoundTrip(f *testing.F) {
+	data, _ := json.Marshal(sampleAllKinds(f))
+	f.Add(data)
+	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`))
+	f.Fuzz(func(t *testing.T, in []byte) {
+		var fr frame.Frame
+		if err := json.Unmarshal(in, &fr); err != nil {
+			return
+		}
+		if err := fr.Validate(); err != nil {
+			t.Fatalf("decoded frame is invalid: %v", err)
+		}
+		out, err := json.Marshal(&fr)
+		if err != nil {
+			t.Fatalf("re-encode: %v", err)
+		}
+		var again frame.Frame
+		if err := json.Unmarshal(out, &again); err != nil {
+			t.Fatalf("decode of re-encoded frame: %v\n%s", err, out)
+		}
+		if err := frametest.Diff(&again, &fr); err != nil {
+			t.Fatalf("round trip changed the frame: %v", err)
+		}
+	})
+}
+
+// FuzzNullBitmap appends a pattern of nulls and values and checks every
+// accessor agrees with the pattern.
+func FuzzNullBitmap(f *testing.F) {
+	f.Add([]byte{0, 1, 1, 0, 2})
+	f.Add(bytes.Repeat([]byte{1}, 130))
+	f.Fuzz(func(t *testing.T, pattern []byte) {
+		b, _ := frame.NewBuilder([]frame.FieldDef{{Name: "v", Type: frame.NullableOf(frame.Int64)}})
+		nulls, missing := 0, 0
+		for i, p := range pattern {
+			var v any = int64(i)
+			switch p % 3 {
+			case 0:
+				v, nulls = nil, nulls+1
+			case 1:
+				v, nulls, missing = frame.Missing, nulls+1, missing+1
+			}
+			if err := b.AppendRow(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fr, _ := b.Build()
+		fd, _ := fr.Field("v")
+		if fd.NullCount() != nulls || fd.MissingCount() != missing || fd.Len() != len(pattern) {
+			t.Fatalf("counts: nulls %d/%d missing %d/%d len %d/%d", fd.NullCount(), nulls, fd.MissingCount(), missing, fd.Len(), len(pattern))
+		}
+		for i, p := range pattern {
+			if fd.IsNull(i) != (p%3 != 2) {
+				t.Fatalf("row %d: IsNull=%v pattern=%d", i, fd.IsNull(i), p)
+			}
+		}
+		if err := fr.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func BenchmarkAppendRow(b *testing.B) {
+	defs := []frame.FieldDef{
+		{Name: "t", Type: frame.NonNull(frame.Time)},
+		{Name: "v", Type: frame.NullableOf(frame.Float64)},
+		{Name: "s", Type: frame.NonNull(frame.String)},
+	}
+	bld, _ := frame.NewBuilder(defs, frame.WithCapacity(b.N))
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		_ = bld.AppendRow(t0, float64(i), "label")
+	}
+}
+
+func BenchmarkAt(b *testing.B) {
+	bld, _ := frame.NewBuilder([]frame.FieldDef{{Name: "v", Type: frame.NullableOf(frame.Float64)}}, frame.WithCapacity(1024))
+	for i := range 1024 {
+		_ = bld.AppendRow(float64(i))
+	}
+	f, _ := bld.Build()
+	v, _ := f.Field("v")
+	b.ReportAllocs()
+	var sum float64
+	for i := 0; b.Loop(); i++ {
+		x, _ := frame.At[float64](v, i%1024)
+		sum += x
+	}
+	_ = sum
+}
+
+func BenchmarkAll(b *testing.B) {
+	bld, _ := frame.NewBuilder([]frame.FieldDef{{Name: "v", Type: frame.NullableOf(frame.Int64)}}, frame.WithCapacity(1024))
+	for i := range 1024 {
+		_ = bld.AppendRow(int64(i))
+	}
+	f, _ := bld.Build()
+	v, _ := f.Field("v")
+	b.ReportAllocs()
+	for b.Loop() {
+		var sum int64
+		for _, x := range frame.All[int64](v) {
+			sum += x.V
+		}
+		_ = sum
+	}
+}
+
+var _ iter.Seq2[*frame.Frame, error] = frame.Stream(nil)
