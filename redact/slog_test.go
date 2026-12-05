@@ -274,3 +274,21 @@ func TestNewHandlerPanics(t *testing.T) {
 		})
 	}
 }
+
+func TestZeroAttrStaysOmitted(t *testing.T) {
+	r := newDefault(t)
+	if got := r.Attr(slog.Attr{}); !got.Equal(slog.Attr{}) {
+		t.Errorf("Attr(zero) = %v, want the zero Attr", got)
+	}
+	var buf bytes.Buffer
+	log := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r))
+	log.Info("x", slog.Attr{}, slog.Group("g", slog.Attr{}, "k", "v"))
+	log.WithGroup("password").Info("y", slog.Attr{}, "k", "v")
+	out := buf.String()
+	if strings.Contains(out, `"":`) || strings.Contains(out, "<nil>") {
+		t.Errorf("zero attribute became a field: %s", out)
+	}
+	if !strings.Contains(out, `"g":{"k":"v"}`) || !strings.Contains(out, `"password":{"k":"[redacted]"}`) {
+		t.Errorf("unexpected output: %s", out)
+	}
+}

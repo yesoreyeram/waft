@@ -17,7 +17,8 @@ All notable changes to this module are documented here. The format follows
 - `NewHandler`, a `slog.Handler` wrapper that redacts messages, attributes,
   nested groups and `slog.LogValuer` values. Errors and other `slog.KindAny`
   values reach the next handler only as their checked text, never as the
-  original value.
+  original value. The zero `slog.Attr`, an omission marker, is passed through
+  unchanged.
 - `WithHashKey` for keyed HMAC-SHA256 masks and `WithClasses` to keep only
   some classes of rules.
 - Idempotent redaction (linear in the number of existing masks): text wholly inside an existing mask is not redacted

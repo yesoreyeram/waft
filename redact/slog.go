@@ -23,8 +23,11 @@ import (
 //     [slog.LogValuer] to control how a type is logged.
 //
 // Numbers, booleans, times and durations are kept unless their key is
-// sensitive.
+// sensitive. The zero Attr, which handlers omit, is returned unchanged.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
+	if a.Equal(slog.Attr{}) {
+		return a // the zero Attr tells handlers to omit it
+	}
 	v := a.Value.Resolve()
 	if r.SensitiveKey(a.Key) {
 		return slog.String(a.Key, r.mask(v.String()))
@@ -125,6 +128,9 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 }
 
 func (h *Handler) attr(a slog.Attr) slog.Attr {
+	if a.Equal(slog.Attr{}) {
+		return a // the zero Attr tells handlers to omit it
+	}
 	if h.maskAll {
 		return slog.String(a.Key, h.r.mask(a.Value.Resolve().String()))
 	}
