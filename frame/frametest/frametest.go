@@ -4,6 +4,7 @@ package frametest
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -98,11 +99,30 @@ func valueEqual(a, b any) bool {
 		return ok && (x == y || (math.IsNaN(x) && math.IsNaN(y)))
 	case json.RawMessage:
 		y, ok := b.(json.RawMessage)
-		if !ok {
-			return false
-		}
-		var cx, cy bytes.Buffer
-		return json.Compact(&cx, x) == nil && json.Compact(&cy, y) == nil && bytes.Equal(cx.Bytes(), cy.Bytes())
+		return ok && jsonEqual(x, y)
 	}
 	return reflect.DeepEqual(a, b)
+}
+
+// jsonEqual compares JSON values by what they decode to, so encodings that
+// differ only in whitespace or escaping are equal: json.Marshal writes "<"
+// as "<". Numbers compare by their text. Invalid JSON compares by bytes.
+func jsonEqual(a, b []byte) bool {
+	x, errA := decodeJSON(a)
+	y, errB := decodeJSON(b)
+	if errA != nil || errB != nil {
+		return bytes.Equal(a, b)
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+func decodeJSON(data []byte) (any, error) {
+	if !json.Valid(data) {
+		return nil, errors.New("invalid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	err := dec.Decode(&v)
+	return v, err
 }

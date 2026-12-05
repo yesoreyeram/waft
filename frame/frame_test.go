@@ -683,6 +683,7 @@ func FuzzJSONRoundTrip(f *testing.F) {
 	f.Add(data)
 	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`))
 	f.Add([]byte(invalidUTF8String))
+	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"s":"<>&"}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		var fr frame.Frame
 		if err := json.Unmarshal(in, &fr); err != nil {
@@ -1303,6 +1304,74 @@ func TestCollectRejectsSchemaChange(t *testing.T) {
 			}
 			if got.Size() > max {
 				t.Errorf("Size() = %d exceeds MaxBytes %d", got.Size(), max)
+			}
+		})
+	}
+}
+
+func TestNullableJSONRejectsNonJSONWhitespace(t *testing.T) {
+	b, _ := frame.NewBuilder([]frame.FieldDef{{Name: "j", Type: frame.NullableOf(frame.JSON)}})
+	if err := b.AppendRow(json.RawMessage(" \t\r\nnull\n")); err != nil {
+		t.Fatalf("null with JSON whitespace: %v", err)
+	}
+	for _, in := range []string{"\vnull\v", "\fnull", "null\u0085", " null"} {
+		if err := b.AppendRow(json.RawMessage(in)); !errors.Is(err, frame.ErrInvalid) {
+			t.Errorf("AppendRow(%q) = %v, want ErrInvalid", in, err)
+		}
+	}
+}
+
+func TestCollectKeepsSchemaWhenFirstBatchOverBudget(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64), Meta: frame.FieldMeta{Unit: "ms"}}}
+	batch := build(t, defs, [][]any{{int64(1)}}, frame.WithName("orders")).
+		WithMeta(frame.Meta{Status: frame.StatusStale, Lineage: []frame.Source{{Connector: "api"}}})
+	got, err := frame.Collect(stream([]*frame.Frame{batch}, -1), frame.Limits{MaxBytes: 63})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name() != "orders" || got.Len() != 0 || got.Status() != frame.StatusTruncated {
+		t.Fatalf("got name=%q len=%d status=%s", got.Name(), got.Len(), got.Status())
+	}
+	if s := got.Schema(); len(s) != 1 || s[0].Name != "n" || s[0].Meta.Unit != "ms" {
+		t.Errorf("schema = %v", s)
+	}
+	if l := got.Meta().Lineage; len(l) != 0 {
+		t.Errorf("lineage = %v, want none", l)
+	}
+}
+
+func TestUnmarshalErrorsHideInputValues(t *testing.T) {
+	const secret = "SECRET"
+	const digits = "41111111111111111111111"
+	field := func(typ, values string) string {
+		return `{"frameVersion":1,"fields":[{"name":"a","type":"` + typ + `","values":` + values + `}],"meta":{"status":"complete","stats":{}}}`
+	}
+	meta := func(m string) string {
+		return `{"frameVersion":1,"fields":[],"meta":{` + m + `}}`
+	}
+	tests := map[string]string{
+		"status":       meta(`"status":"` + secret + `","stats":{}`),
+		"asOf":         meta(`"status":"complete","stats":{},"asOf":"` + secret + `"`),
+		"fetchedAt":    meta(`"status":"complete","stats":{},"lineage":[{"fetchedAt":"` + secret + `"}]`),
+		"rows":         meta(`"status":"complete","stats":{"rows":` + digits + `}`),
+		"frameVersion": `{"frameVersion":` + digits + `,"fields":[],"meta":{"status":"complete","stats":{}}}`,
+		"missing":      `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missing":[` + digits + `],"values":[]}],"meta":{"status":"complete","stats":{}}}`,
+		"kind":         field(secret, `[]`),
+		"unknown key":  `{"frameVersion":1,"` + secret + `":1}`,
+		"int cell":     field("int64", `["`+secret+`"]`),
+		"big int cell": field("int64", `[`+digits+`]`),
+		"string cell":  field("string", `[`+digits+`]`),
+		"syntax":       `{"frameVersion":1,"name":"` + secret + `" ` + secret + `}`,
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			err := f.UnmarshalJSON([]byte(in)) // json.Unmarshal checks syntax first
+			if !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+			if msg := err.Error(); strings.Contains(msg, secret) || strings.Contains(msg, "4111") {
+				t.Errorf("error exposes the input: %q", msg)
 			}
 		})
 	}

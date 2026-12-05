@@ -80,3 +80,25 @@ func TestDiff(t *testing.T) {
 		t.Errorf("Diff(nil, nil) = %v", err)
 	}
 }
+
+func TestDiffJSONAfterWireRoundTrip(t *testing.T) {
+	defs := []frame.FieldDef{{Name: "j", Type: frame.NonNull(frame.JSON)}}
+	want := mk(t, "a", frame.StatusComplete, defs, []any{json.RawMessage(`{"s":"<>&"}`)})
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got frame.Frame
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	frametest.Equal(t, &got, want)
+
+	for _, pair := range [][2]string{{`{"s":"<>"}`, `{"s":"<>&"}`}, {`1`, `1.0`}, {`[1,2]`, `[2,1]`}} {
+		a := mk(t, "a", frame.StatusComplete, defs, []any{json.RawMessage(pair[0])})
+		b := mk(t, "a", frame.StatusComplete, defs, []any{json.RawMessage(pair[1])})
+		if frametest.Diff(a, b) == nil {
+			t.Errorf("Diff(%s, %s) = nil", pair[0], pair[1])
+		}
+	}
+}

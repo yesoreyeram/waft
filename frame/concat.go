@@ -177,7 +177,9 @@ func convertValue(f *Field, r int, to Kind) (any, error) {
 // Every batch is kept until the end, so besides its cells each batch counts
 // a fixed overhead plus the size of its reasons and lineage toward
 // MaxBytes. With MaxBytes set, a stream of empty batches therefore stops
-// too; with only MaxRows set, only rows are bounded. The overhead is not
+// too; with only MaxRows set, only rows are bounded. If even the first
+// batch's metadata is over MaxBytes, the result keeps that batch's name and
+// schema, without rows, reasons or lineage. The overhead is not
 // part of the result's [Frame.Size].
 func Collect(s Stream, limits Limits) (*Frame, error) {
 	var batches []*Frame
@@ -205,6 +207,9 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 		overhead := batch.meta.size()
 		if limits.MaxBytes > 0 && overhead > limits.MaxBytes-bytes {
 			truncated = ReasonByteCap
+			if len(batches) == 0 {
+				batches = append(batches, schemaOnly(batch))
+			}
 			break
 		}
 		if limits.MaxBytes > 0 && batch.Size() > limits.MaxBytes-bytes-overhead {
@@ -243,6 +248,14 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 		m.Reasons = append(m.Reasons, Reason{Code: ReasonStreamError, Message: "the stream stopped with an error; rows read so far are kept"})
 	}
 	return out.WithMeta(m), streamErr
+}
+
+// schemaOnly returns f without rows, reasons or lineage: what [Collect]
+// keeps of a first batch whose metadata alone is over the byte budget.
+func schemaOnly(f *Frame) *Frame {
+	m := f.Meta()
+	m.Reasons, m.Lineage = nil, nil
+	return f.Slice(0, 0).WithMeta(m)
 }
 
 // sameShape reports whether a and b have the same field names, in the same

@@ -411,7 +411,8 @@ func (b *Builder) Build() (*Frame, error) {
 	return f, nil
 }
 
-// isJSONNull reports whether v is the JSON literal null.
+// isJSONNull reports whether v is the JSON literal null, allowing only the
+// whitespace JSON allows around it.
 func isJSONNull(v any) bool {
 	var raw []byte
 	switch x := v.(type) {
@@ -422,5 +423,5 @@ func isJSONNull(v any) bool {
 	default:
 		return false
 	}
-	return string(bytes.TrimSpace(raw)) == "null"
+	return string(bytes.Trim(raw, " \t\n\r")) == "null"
 }

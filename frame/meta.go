@@ -96,7 +96,10 @@ func (s Status) MarshalText() ([]byte, error) {
 	return []byte(s.String()), nil
 }
 
-// UnmarshalText implements encoding.TextUnmarshaler.
+var errUnknownStatus = fmt.Errorf("%w: unknown status", ErrInvalid)
+
+// UnmarshalText implements encoding.TextUnmarshaler. Its error does not
+// quote b, which may be untrusted input.
 func (s *Status) UnmarshalText(b []byte) error {
 	for i, n := range statusNames {
 		if n == string(b) {
@@ -104,7 +107,7 @@ func (s *Status) UnmarshalText(b []byte) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: unknown status %q", ErrInvalid, b)
+	return errUnknownStatus
 }
 
 // Worse returns the worse of two statuses.

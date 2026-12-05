@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -116,7 +118,7 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&w); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalid, err)
+		return decodeError(err)
 	}
 	if w.FrameVersion != FrameVersion {
 		return fmt.Errorf("%w: unsupported frameVersion %d", ErrInvalid, w.FrameVersion)
@@ -126,7 +128,7 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 	for i, wf := range w.Fields {
 		k, err := ParseKind(wf.Type)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: field %q: unknown type", ErrInvalid, wf.Name)
 		}
 		defs[i] = FieldDef{Name: wf.Name, Type: Type{Kind: k, Nullable: wf.Nullable}}
 		if wf.Meta != nil {
@@ -190,6 +192,28 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 	}
 	*f = *out.WithMeta(w.Meta)
 	return nil
+}
+
+// decodeError describes a failure to decode the wire format without quoting
+// the input, which may hold secrets: encoding/json, time.Parse and
+// [Status.UnmarshalText] errors can include the offending value or key.
+func decodeError(err error) error {
+	var syntax *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	var badTime *time.ParseError
+	switch {
+	case errors.As(err, &syntax):
+		return fmt.Errorf("%w: malformed JSON at offset %d", ErrInvalid, syntax.Offset)
+	case errors.As(err, &typ):
+		return fmt.Errorf("%w: %s: wrong JSON type or out of range", ErrInvalid, typ.Field)
+	case errors.As(err, &badTime):
+		return fmt.Errorf("%w: meta: invalid time (asOf or fetchedAt)", ErrInvalid)
+	case errors.Is(err, errUnknownStatus):
+		return fmt.Errorf("%w: meta.status: unknown status", ErrInvalid)
+	case strings.HasPrefix(err.Error(), "json: unknown field"):
+		return fmt.Errorf("%w: unknown field", ErrInvalid)
+	}
+	return fmt.Errorf("%w: malformed frame JSON", ErrInvalid)
 }
 
 func unmarshalValue(k Kind, raw json.RawMessage) (any, error) {
