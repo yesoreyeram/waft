@@ -53,7 +53,8 @@ client := &http.Client{Transport: rt}
 - A request without an unused match fails with an error naming method, URL and body hash.
 - The values of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and any names in `Options.RedactHeaders` are written as `[redacted]`.
 - Bodies are bounded (`Options.MaxBodyBytes`, default 10 MiB) in both modes. Text bodies are stored as text, binary bodies as base64. The original `Content-Length` is kept, so HEAD responses replay faithfully.
-- `Save` replaces the file atomically and is safe to call concurrently. It refuses to write a cassette larger than replay reads (256 MiB).
+- Response trailers are recorded and replayed, redacted like headers.
+- `Save` replaces the file atomically and is safe to call concurrently. It refuses to write a cassette larger than replay reads (256 MiB). In record mode, a request whose interaction would push the cassette past that limit fails instead of being kept.
 
 ## Golden files
 
@@ -71,7 +72,7 @@ func TestRender(t *testing.T) {
 }
 ```
 
-`go test ./... -update` rewrites the files. Importing `golden` registers no flags by itself.
+`go test ./... -update` rewrites the files. Importing `golden` registers no flags by itself. Files are read and written through an `os.Root` on `testdata`, so a symlink pointing outside `testdata` is an error.
 
 ## Non-goals
 

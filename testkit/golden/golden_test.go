@@ -101,3 +101,28 @@ func TestAssertRejectsBadNames(t *testing.T) {
 		})
 	}
 }
+
+func TestAssertRejectsSymlinkEscape(t *testing.T) {
+	inTempDir(t)
+	if err := os.MkdirAll("testdata", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("outside", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("outside", "out.golden"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "outside"), filepath.Join("testdata", "link")); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+	if err := assert("link/out", []byte("secret"), false); err == nil {
+		t.Error("read through an escaping symlink succeeded")
+	}
+	if err := assert("link/out", []byte("overwritten"), true); err == nil {
+		t.Error("write through an escaping symlink succeeded")
+	}
+	if data, _ := os.ReadFile(filepath.Join("outside", "out.golden")); string(data) != "secret" {
+		t.Errorf("file outside testdata = %q, want it unchanged", data)
+	}
+}

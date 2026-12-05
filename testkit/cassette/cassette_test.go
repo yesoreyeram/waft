@@ -272,6 +272,7 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte(`{"version":1}`))
 	f.Add([]byte(`[]`))
 	f.Add([]byte(`{"version":1}]`))
+	f.Add([]byte(`{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x"},"response":{"status_code":200,"trailer":{"X-Digest":["abc"]}}}]}`))
 	f.Add([]byte(`{"version":1,"interactions":[{"request":{"method":"HEAD","url":"http://x"},"response":{"status_code":200,"content_length":42}}]}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		c, err := Parse(data)
@@ -457,5 +458,154 @@ func TestReplayContentLength(t *testing.T) {
 	}
 	if resp.ContentLength != 2 {
 		t.Errorf("legacy ContentLength = %d, want 2", resp.ContentLength)
+	}
+}
+
+// funcTransport adapts a function to http.RoundTripper.
+type funcTransport func(*http.Request) (*http.Response, error)
+
+func (f funcTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// countingBody fails on every Close after the first.
+type countingBody struct {
+	io.Reader
+	closes int
+}
+
+func (b *countingBody) Close() error {
+	b.closes++
+	if b.closes > 1 {
+		return errors.New("closed twice")
+	}
+	return nil
+}
+
+func TestRecordClosesResponseBodyOnce(t *testing.T) {
+	body := &countingBody{Reader: strings.NewReader("ok")}
+	next := funcTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: body, ContentLength: 2, Request: r}, nil
+	})
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := do(t, rec, "GET", "http://x", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if body.closes != 1 {
+		t.Errorf("response body closed %d times, want 1", body.closes)
+	}
+}
+
+func TestRecordKeepsNoBody(t *testing.T) {
+	var got io.ReadCloser
+	next := funcTransport(func(r *http.Request) (*http.Response, error) {
+		got = r.Body
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("POST", "http://x", strings.NewReader(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Body != http.NoBody {
+		t.Fatal("test setup: want an http.NoBody request")
+	}
+	resp, err := rec.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got != http.NoBody {
+		t.Errorf("forwarded body = %T, want http.NoBody so Content-Length: 0 is sent", got)
+	}
+}
+
+func TestRecordContentLengthNotAliased(t *testing.T) {
+	srv := server(t)
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := do(t, rec, "GET", srv.URL, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := resp.ContentLength
+	resp.ContentLength = 12345
+	if got := *rec.interactions[0].Response.ContentLength; got != want {
+		t.Errorf("recorded ContentLength = %d after the caller changed the response, want %d", got, want)
+	}
+}
+
+func TestTrailers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Digest, X-Api-Key")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "chunk")
+		w.(http.Flusher).Flush() // forces chunked encoding
+		w.Header().Set("X-Digest", "sha-256=abc")
+		w.Header().Set("X-Api-Key", "k3y")
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "c.json")
+	rec, err := New(Options{Path: path, Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, body, err := do(t, rec, "GET", srv.URL, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "chunk" || resp.Trailer.Get("X-Digest") != "sha-256=abc" || resp.Trailer.Get("X-Api-Key") != "k3y" {
+		t.Fatalf("record: body %q, trailer %v", body, resp.Trailer)
+	}
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); bytes.Contains(data, []byte("k3y")) {
+		t.Error("cassette contains a secret trailer value")
+	}
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err = do(t, play, "GET", srv.URL, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Trailer.Get("X-Digest") != "sha-256=abc" || resp.Trailer.Get("X-Api-Key") != Redacted {
+		t.Errorf("replayed trailer = %v", resp.Trailer)
+	}
+}
+
+func TestRecordBudget(t *testing.T) {
+	srv := server(t)
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.maxFile = 2000
+	var n int
+	for ; n < 100; n++ {
+		if _, _, err = do(t, rec, "POST", srv.URL, strings.Repeat("x", 100), nil); err != nil {
+			break
+		}
+	}
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("after %d requests: err = %v, want a budget error", n, err)
+	}
+	if n == 0 || len(rec.interactions) != n {
+		t.Errorf("retained %d interactions after %d successful requests", len(rec.interactions), n)
+	}
+	// What was retained still fits the file limit.
+	if err := rec.Save(); err != nil {
+		t.Fatalf("Save after the budget error: %v", err)
+	}
+	if info, err := os.Stat(rec.path); err != nil || info.Size() != rec.size {
+		t.Errorf("cassette is %v bytes (%v), budget counted %d", info.Size(), err, rec.size)
 	}
 }

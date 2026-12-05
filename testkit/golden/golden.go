@@ -43,7 +43,9 @@ const Dir = "testdata"
 // Assert compares got with the golden file testdata/<name>.golden and
 // reports a difference with t.Errorf. If [Update] is true it writes got to
 // the file instead. name may contain slashes to use subdirectories, but it
-// must be a relative path that stays inside testdata.
+// must be a relative path that stays inside testdata. Golden files are read
+// and written through an [os.Root], so a symlink that points outside
+// testdata is an error, not a way out.
 func Assert(t testing.TB, name string, got []byte) {
 	t.Helper()
 	if err := assert(name, got, Update); err != nil {
@@ -61,13 +63,24 @@ func assert(name string, got []byte, update bool) error {
 		return fmt.Errorf("invalid name %q: want a relative path inside %s", name, Dir)
 	}
 	path := Path(name)
+	// rel is opened through an os.Root on testdata, so neither ".." nor a
+	// symlink can make it reach a file outside testdata.
+	rel := filepath.FromSlash(name) + ".golden"
 	if update {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(Dir, 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(path, got, 0o644)
+		root, err := os.OpenRoot(Dir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+			return err
+		}
+		return root.WriteFile(rel, got, 0o644)
 	}
-	want, err := os.ReadFile(path)
+	want, err := readFile(rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%s does not exist; run the test with -update to create it", path)
 	}
@@ -78,6 +91,16 @@ func assert(name string, got []byte, update bool) error {
 		return nil
 	}
 	return fmt.Errorf("%s differs from the output (run with -update to accept it):\n%s", path, diff(want, got))
+}
+
+// readFile reads rel inside testdata.
+func readFile(rel string) ([]byte, error) {
+	root, err := os.OpenRoot(Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(rel)
 }
 
 // diff describes the first line where want and got differ, with the line

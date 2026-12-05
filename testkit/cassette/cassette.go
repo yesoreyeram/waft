@@ -12,7 +12,8 @@
 // Credentials never reach the cassette. The values of the headers
 // Authorization, Proxy-Authorization, Cookie, Set-Cookie and X-Api-Key, and
 // of any header named in [Options.RedactHeaders], are replaced with
-// [Redacted] before anything is written. Request and response bodies, and
+// [Redacted] before anything is written; the same applies to response
+// trailers, which are recorded and replayed too. Request and response bodies, and
 // URL query parameters, are written as they are: keep secrets out of them in
 // recorded tests.
 package cassette
@@ -44,6 +45,17 @@ const DefaultMaxBodyBytes = 10 << 20
 // maxCassetteBytes bounds the size of a cassette file: Replay mode refuses
 // to read a larger one, so Save refuses to write one.
 const maxCassetteBytes = 256 << 20
+
+// emptyCassetteBytes starts the Record mode size budget: the encoded
+// cassette around its interactions, less the comma the first one lacks.
+const emptyCassetteBytes = int64(len("{\n  \"version\": 1,\n  \"interactions\": [\n  ]\n}\n")) - 1
+
+// encodedSize approximates the bytes an interaction adds to an encoded
+// cassette: its indented JSON plus the separator before it.
+func encodedSize(in Interaction) int64 {
+	data, _ := json.MarshalIndent(in, "    ", "  ") // strings and headers always encode
+	return int64(len(data)) + int64(len(",\n    "))
+}
 
 // formatVersion is written to every cassette so the format can evolve.
 const formatVersion = 1
@@ -107,6 +119,7 @@ type Transport struct {
 
 	mu           sync.Mutex
 	interactions []Interaction
+	size         int64  // Record mode: approximate encoded size of the cassette
 	used         []bool // Replay mode: interactions already served
 }
 
@@ -123,6 +136,7 @@ func New(opts Options) (*Transport, error) {
 		redact:  make(map[string]bool),
 		maxBody: opts.MaxBodyBytes,
 		maxFile: maxCassetteBytes,
+		size:    emptyCassetteBytes,
 	}
 	if t.next == nil {
 		t.next = http.DefaultTransport
@@ -172,6 +186,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // same directory and renamed, so readers never see a partial cassette.
 // Concurrent calls are serialised, and the last one writes the latest
 // interactions. A cassette larger than Replay mode would read is an error.
+// Record mode also tracks the encoded size as it goes: a RoundTrip whose
+// interaction would push the cassette past that limit returns an error and
+// is not kept, so a long recording cannot exhaust memory first.
 func (t *Transport) Save() error {
 	if t.mode != Record {
 		return nil
@@ -225,7 +242,7 @@ func writeFileAtomic(path string, data []byte) error {
 
 func (t *Transport) record(req *http.Request, body []byte) (*http.Response, error) {
 	out := req.Clone(req.Context())
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		out.Body = io.NopCloser(bytes.NewReader(body))
 		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	}
@@ -233,12 +250,12 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
-	respBody, err := readBody(resp.Body, t.maxBody)
-	resp.Body.Close()
+	respBody, err := readBody(resp.Body, t.maxBody) // closes resp.Body
 	if err != nil {
 		return nil, fmt.Errorf("cassette: response body: %w", err)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+	contentLength := resp.ContentLength // a copy: the caller owns resp
 
 	in := Interaction{
 		Request: Request{
@@ -250,15 +267,23 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 		Response: Response{
 			StatusCode:    resp.StatusCode,
 			Header:        t.redactHeader(resp.Header),
-			ContentLength: &resp.ContentLength,
+			ContentLength: &contentLength,
 		},
+	}
+	if len(resp.Trailer) > 0 {
+		in.Response.Trailer = t.redactHeader(resp.Trailer)
 	}
 	in.Request.Body, in.Request.BodyEncoding = encodeBody(body)
 	in.Response.Body, in.Response.BodyEncoding = encodeBody(respBody)
+	size := encodedSize(in)
 
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.size+size > t.maxFile {
+		return nil, fmt.Errorf("cassette: recording %s %s would make the cassette larger than the %d bytes replay accepts", req.Method, in.Request.URL, t.maxFile)
+	}
+	t.size += size
 	t.interactions = append(t.interactions, in)
-	t.mu.Unlock()
 	return resp, nil
 }
 
@@ -289,6 +314,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			ProtoMajor:    1,
 			ProtoMinor:    1,
 			Header:        in.Response.Header.Clone(),
+			Trailer:       in.Response.Trailer.Clone(),
 			Body:          io.NopCloser(bytes.NewReader(respBody)),
 			ContentLength: contentLength,
 			Request:       req,
@@ -346,6 +372,8 @@ type Response struct {
 	Body string `json:"body,omitempty"`
 	// BodyEncoding is "" for UTF-8 text or "base64" for binary bodies.
 	BodyEncoding string `json:"body_encoding,omitempty"`
+	// Trailer holds the response trailers, redacted like Header.
+	Trailer http.Header `json:"trailer,omitempty"`
 	// ContentLength is the original Content-Length of the response, or -1
 	// if it was unknown. It differs from the body length for responses such
 	// as HEAD. If absent, replay uses the body length.
