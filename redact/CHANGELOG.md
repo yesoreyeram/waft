@@ -42,6 +42,19 @@ All notable changes to this module are documented here. The format follows
   100 levels and 10,000 visits in all, and values past it are masked. A
   `LogValuer` that returns a group holding itself no longer recurses without
   end.
+- Values of kind `slog.KindAny`, and hashed values of sensitive keys, are
+  written as text by the package's own formatter, never by `fmt` or
+  `slog.Value.String`, so a map, slice or pointer that holds itself, or one
+  nested 100,000 deep, no longer overflows the stack. The formatter walks
+  structs, maps (sorted keys), slices, arrays, pointers and interfaces under
+  the same budget (each element, field, map entry and `Error`/`String` call
+  is a visit; 1 MiB of text per value), calls `Error` or `String` but never
+  `Format`, and writes the mask for a cycle, a channel, function or unsafe
+  pointer, and any part past the budget. Its text is close to `%+v`; nested
+  pointers are written as `&` and their target rather than an address.
+- A sensitive key, or a sensitive `WithGroup`, masks its value without
+  looking into it. With `WithHashKey` the value is hashed over the bounded
+  formatter's text, or given the plain mask if a part of it was cut.
 - `URL` fails closed: a query or fragment parameter whose key or value is not
   validly percent-encoded is masked (the whole parameter if the key is
   malformed). Fragment parameters are decoded as paths, keeping `+`. Userinfo
@@ -53,7 +66,7 @@ All notable changes to this module are documented here. The format follows
 - The `url-credentials` pattern accepts complete masks in the user name, so
   `postgres://[redacted]:hunter2@db/x` (also with a hashed mask) still has its
   password masked.
-- Calls into code outside the package (`Error`, `String`, `Format` and
-  `LogValue` methods) are guarded in `Error`, `Attr` and `Handler`: a method
+- Calls into code outside the package (`Error`, `String` and `LogValue`
+  methods) are guarded in `Error`, `Attr` and `Handler`: a method
   that panics, as one may for a typed nil pointer, yields the mask, with no
   panic message or stack trace.

@@ -1,6 +1,8 @@
 package redact
 
 import (
+	"bytes"
+	"errors"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -167,10 +169,17 @@ func (s wideSelfValuer) LogValue() slog.Value {
 	return slog.GroupValue(attrs...)
 }
 
-// TestTraversalBudget checks that self-referential, very wide and very
-// deep values finish quickly with bounded allocation.
+// node is a linked list node; a node that points to itself is a cycle.
+type node struct {
+	Secret string
+	Next   *node
+}
+
+// TestTraversalBudget checks that self-referential, cyclic, very wide and
+// very deep values finish quickly with bounded allocation and leak no
+// secret, through Attr, the handler and a sensitive WithGroup, with and
+// without a hash key.
 func TestTraversalBudget(t *testing.T) {
-	r := newDefault(t)
 	deep := slog.StringValue("password=hunter2")
 	for range 100_000 {
 		deep = slog.GroupValue(slog.Attr{Key: "g", Value: deep})
@@ -178,6 +187,29 @@ func TestTraversalBudget(t *testing.T) {
 	wide := make([]slog.Attr, 100_000)
 	for i := range wide {
 		wide[i] = slog.String("k", "password=hunter2")
+	}
+	selfMap := map[string]any{"k": "password=hunter2"}
+	selfMap["self"] = selfMap
+	selfSlice := []any{"password=hunter2", nil}
+	selfSlice[1] = selfSlice
+	loop := &node{Secret: "password=hunter2"}
+	loop.Next = loop
+	var deepSlice any = "password=hunter2"
+	for range 100_000 {
+		deepSlice = []any{deepSlice}
+	}
+	wideSlice := make([]string, 1_000_000)
+	for i := range wideSlice {
+		wideSlice[i] = "x"
+	}
+	wideSlice[len(wideSlice)-1] = "password=hunter2" // past the budget
+	bigMap := make(map[int]string, 100_000)
+	for i := range 100_000 {
+		bigMap[i] = "password=hunter2"
+	}
+	var shared any = "password=hunter2" // 2^60 leaves, if not for the budget
+	for range 60 {
+		shared = []any{shared, shared}
 	}
 	tests := []struct {
 		name      string
@@ -187,37 +219,199 @@ func TestTraversalBudget(t *testing.T) {
 		{"self", slog.Any("v", selfValuer{}), 2_000},
 		{"wide self", slog.Any("v", wideSelfValuer{}), 100_000},
 		{"deep", slog.Attr{Key: "v", Value: deep}, 2_000},
-		{"wide", slog.Attr{Key: "v", Value: slog.GroupValue(wide...)}, 200_000}, // about 20 per redacted string, for the 10,000 visits of the budget,
+		// About 20 per redacted string (hashed, 30), for the 10,000 visits of
+		// the budget.
+		{"wide", slog.Attr{Key: "v", Value: slog.GroupValue(wide...)}, 300_000},
+		{"self map", slog.Any("v", selfMap), 500},
+		{"self slice", slog.Any("v", selfSlice), 500},
+		{"pointer cycle", slog.Any("v", loop), 500},
+		{"deep slices", slog.Any("v", deepSlice), 500},
+		{"wide slice", slog.Any("v", wideSlice), 500},
+		{"big map", slog.Any("v", bigMap), 500},
+		{"shared slices", slog.Any("v", shared), 500},
+		// Sensitive keys: the value is masked, or hashed with a key.
+		{"sensitive deep", slog.Attr{Key: "password", Value: deep}, 500},
+		{"sensitive self", slog.Any("password", selfValuer{}), 500},
+		{"sensitive self map", slog.Group("password", slog.Any("m", selfMap)), 500},
+		{"sensitive pointer cycle", slog.Any("token", loop), 500},
+		{"sensitive deep slices", slog.Any("secret", deepSlice), 500},
+		{"sensitive shared slices", slog.Any("secret", shared), 500},
+	}
+	for _, rd := range []struct {
+		name string
+		r    *Redactor
+	}{
+		{"plain", newDefault(t)},
+		{"hashed", newDefault(t, WithHashKey([]byte("k")))},
+	} {
+		r := rd.r
+		for _, tt := range tests {
+			t.Run(rd.name+"/"+tt.name, func(t *testing.T) {
+				done := make(chan slog.Attr, 1)
+				go func() { done <- r.Attr(tt.attr) }()
+				var got slog.Attr
+				select {
+				case got = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("Attr did not finish")
+				}
+				if got.Value.Kind() == slog.KindGroup {
+					// Only check the start of a group, without walking it
+					// all: the masked tail of a deep group is shallow.
+					if s := got.String(); strings.Contains(s, "hunter2") {
+						t.Errorf("secret survived: %.200s", s)
+					}
+				} else if strings.Contains(got.Value.String(), "hunter2") {
+					t.Errorf("secret survived: %.200s", got.Value.String())
+				}
+				if allocs := testing.AllocsPerRun(3, func() { r.Attr(tt.attr) }); allocs > tt.maxAllocs {
+					t.Errorf("Attr made %v allocations, want at most %v", allocs, tt.maxAllocs)
+				}
+				// The handler shares one budget across a record or a
+				// WithAttrs call; a sensitive WithGroup masks or hashes
+				// every attribute.
+				var buf bytes.Buffer
+				done2 := make(chan struct{})
+				go func() {
+					defer close(done2)
+					l := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r))
+					l.With(tt.attr, tt.attr).WithGroup("g").Info("m", tt.attr, tt.attr)
+					l.WithGroup("password").Info("m", tt.attr, tt.attr)
+					l.WithGroup("password").With(tt.attr).Info("m")
+				}()
+				select {
+				case <-done2:
+				case <-time.After(10 * time.Second):
+					t.Fatal("handler did not finish")
+				}
+				if strings.Contains(buf.String(), "hunter2") {
+					t.Errorf("secret survived in handler output: %.200s", buf.String())
+				}
+			})
+		}
+	}
+}
+
+// TestFormatAny checks the text that values of kind slog.KindAny are
+// logged as: close to fmt's %+v, with cycles and unsupported kinds masked.
+func TestFormatAny(t *testing.T) {
+	type inner struct {
+		N int
+		s string
+	}
+	type outer struct {
+		Name  string
+		In    inner
+		P     *inner
+		Err   error
+		Any   any
+		Tags  []string
+		M     map[string]int
+		Bytes []byte
+	}
+	loop := &node{Secret: "x"}
+	loop.Next = loop
+	selfMap := map[string]any{"a": 1}
+	selfMap["self"] = selfMap
+	selfSlice := []any{1, nil}
+	selfSlice[1] = selfSlice
+	shared := &inner{N: 1}
+	tests := []struct {
+		in   any
+		want string
+		cut  bool
+	}{
+		{nil, "<nil>", false},
+		{true, "true", false},
+		{-42, "-42", false},
+		{uint8(7), "7", false},
+		{1.5, "1.5", false},
+		{float32(0.1), "0.1", false},
+		{complex(1, -2), "(1-2i)", false},
+		{"text", "text", false},
+		{[]int{1, 2, 3}, "[1 2 3]", false},
+		{[2]string{"a", "b"}, "[a b]", false},
+		{[]int(nil), "[]", false},
+		{map[string]int(nil), "map[]", false},
+		{map[int]string{10: "b", 2: "a", -1: "c"}, "map[-1:c 2:a 10:b]", false},
+		{map[string]bool{"b": true, "a": false}, "map[a:false b:true]", false},
+		{map[any]int{"b": 1, 2: 2, nil: 0, 1: 3}, "map[<nil>:0 1:3 2:2 b:1]", false},
+		{
+			outer{
+				Name: "n", In: inner{1, "x"}, P: &inner{2, "y"}, Any: 3,
+				Tags: []string{"t"}, M: map[string]int{"k": 1}, Bytes: []byte("hi"),
+			},
+			"{Name:n In:{N:1 s:x} P:&{N:2 s:y} Err:<nil> Any:3 Tags:[t] M:map[k:1] Bytes:[104 105]}",
+			false,
+		},
+		{&inner{N: 1}, "&{N:1 s:}", false},
+		{(*inner)(nil), "<nil>", false},
+		{[]*inner{shared, shared}, "[&{N:1 s:} &{N:1 s:}]", false}, // shared is not a cycle
+		{errors.New("boom"), "boom", false},
+		{time.Duration(1500) * time.Millisecond, "1.5s", false},
+		{struct{ D time.Duration }{time.Second}, "{D:1s}", false},
+		{struct{ d time.Duration }{time.Second}, "{d:1000000000}", false}, // methods of unexported fields are not called
+		{leakyError{}, "boom", false},                                     // Error, not Format
+		{loop, "&{Secret:x Next:[redacted]}", true},
+		{selfMap, "map[a:1 self:[redacted]]", true},
+		{selfSlice, "[1 [redacted]]", true},
+		{make(chan int), Mask, true},
+		{func() {}, Mask, true},
+		{struct{ F func() }{}, "{F:[redacted]}", true},
+		{(*derefStringer)(nil), Mask, true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			done := make(chan slog.Attr, 1)
-			go func() { done <- r.Attr(tt.attr) }()
-			var got slog.Attr
-			select {
-			case got = <-done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("Attr did not finish")
+		b := budget{left: maxVisits}
+		got, cut := formatAny(tt.in, &b, 0)
+		if got != tt.want || cut != tt.cut {
+			t.Errorf("formatAny(%T) = %q, %v; want %q, %v", tt.in, got, cut, tt.want, tt.cut)
+		}
+	}
+	// Past the depth, a value is masked.
+	var deep any = 1
+	for range 200 {
+		deep = []any{deep}
+	}
+	b := budget{left: maxVisits}
+	got, cut := formatAny(deep, &b, 0)
+	if !cut || !strings.Contains(got, Mask) || strings.Count(got, "[") > 2*maxDepth+2 {
+		t.Errorf("formatAny(deep) = %.300q, %v", got, cut)
+	}
+}
+
+// TestFormattedSecretsMasked checks that a secret inside a struct, map,
+// slice or pointer is found in the formatted text, so the value is masked
+// whole, and that hashing a sensitive value gives a stable hash.
+func TestFormattedSecretsMasked(t *testing.T) {
+	type creds struct {
+		User string
+		Conn *string
+	}
+	for _, rd := range []*Redactor{newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		for i, sample := range fuzzSamples() {
+			secrets := isolatedSecrets(t, fuzzSamples())[i]
+			for _, v := range []any{
+				creds{User: "bob", Conn: &sample},
+				map[string]any{"a": []any{1, sample}},
+				[]*string{&sample},
+				&struct{ Any any }{[1]string{sample}},
+			} {
+				got := rd.Attr(slog.Any("v", v)).Value.String()
+				if !isMask(got) {
+					t.Errorf("Attr(%T holding %q) = %q, want a mask", v, sample, got)
+				}
+				for _, secret := range secrets {
+					if strings.Contains(unmasked(got), secret) {
+						t.Errorf("secret %q survived: %q", secret, got)
+					}
+				}
 			}
-			if strings.Contains(got.String(), "hunter2") {
-				t.Errorf("secret survived: %.200s", got.String())
-			}
-			if allocs := testing.AllocsPerRun(3, func() { r.Attr(tt.attr) }); allocs > tt.maxAllocs {
-				t.Errorf("Attr made %v allocations, want at most %v", allocs, tt.maxAllocs)
-			}
-			// The handler shares one budget across a record or a
-			// WithAttrs call.
-			done2 := make(chan struct{})
-			go func() {
-				l := slog.New(NewHandler(slog.DiscardHandler, r))
-				l.With(tt.attr, tt.attr).WithGroup("g").Info("m", tt.attr, tt.attr)
-				close(done2)
-			}()
-			select {
-			case <-done2:
-			case <-time.After(10 * time.Second):
-				t.Fatal("handler did not finish")
-			}
-		})
+		}
+	}
+	hashed := newDefault(t, WithHashKey([]byte("k")))
+	a := hashed.Attr(slog.Group("password", slog.Any("m", map[string]int{"b": 2, "a": 1})))
+	b := hashed.Attr(slog.Group("password", slog.Any("m", map[string]int{"a": 1, "b": 2})))
+	if a.Value.String() != b.Value.String() || a.Value.String() == Mask || !isMask(a.Value.String()) {
+		t.Errorf("hashed group = %q and %q, want the same hashed mask", a.Value, b.Value)
 	}
 }

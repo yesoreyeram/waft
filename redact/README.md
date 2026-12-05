@@ -26,9 +26,15 @@ error messages before anything leaves the process. Standard library only.
   or inside a run of adjacent masks, is never redacted again, while text glued
   to a mask (`[redacted]hunter2`) still is. A URL whose user name is already a
   mask (`postgres://[redacted]:hunter2@db`) still has its password masked.
-- The slog traversal is bounded (100 levels, 10,000 attributes and
-  `LogValue` calls per record or call); a self-referential `LogValuer` is
-  masked rather than recursing forever.
+- The slog traversal is bounded (100 levels; 10,000 attributes, `LogValue`
+  calls and formatted elements, fields and map entries per record or call);
+  a self-referential `LogValuer`, or a map, slice or pointer that holds
+  itself, is masked rather than recursing forever.
+- Values are never handed to `fmt` or to `slog.Value.String`, whose
+  recursion has no bound and no cycle check. Under a sensitive key (or in a
+  sensitive `WithGroup`) a value is masked without being looked into; with
+  `WithHashKey` it is hashed over the text of the package's own bounded
+  formatter, or masked plainly if a part of it was cut.
 - URLs fail closed: a query or fragment parameter that is not validly
   percent-encoded is masked, since it cannot be checked. Fragments are decoded
   as paths, so a `+` stays a `+`. Userinfo passwords are always masked when
@@ -40,11 +46,17 @@ error messages before anything leaves the process. Standard library only.
 - Empty groups, which slog handlers omit, stay omitted, even under a
   sensitive key.
 - The slog handler logs errors as their redacted `Error()` text, and other
-  values of kind `slog.KindAny` as their checked `%+v` text, so the next
+  values of kind `slog.KindAny` as checked text close to `%+v`, so the next
   handler never sees another form of the value such as its `MarshalText` or
-  `MarshalJSON` output. A `LogValue`, `Error`, `String` or `Format` method
-  that panics, as one may for a typed nil pointer, is logged as the mask,
-  without the panic message; it never crashes the handler.
+  `MarshalJSON` output. The text is written by the package's own formatter:
+  `Error()` or `String()` if the type has one (`Format` is never called),
+  structs as `{Name:value}`, slices as `[a b]`, maps as `map[k:v]` with
+  sorted keys, pointers as `&` and what they point to. A cycle, a channel or
+  function, or a part past the traversal budget is written as the mask. A
+  `LogValue`, `Error` or `String` method that panics, as one may for a typed
+  nil pointer, is logged as the mask, without the panic message; it never
+  crashes the handler. A method that never returns is user code and is not
+  bounded.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.
 
@@ -93,8 +105,8 @@ machine.
 - **Detecting every secret.** Patterns are a safety net; keep secrets out of
   logs in the first place.
 - **Redacting arbitrary structs.** Values of kind `slog.KindAny` are checked
-  through their `%+v` text, passed on as that string, and masked as a whole
-  if it contains a match.
+  through their text (close to `%+v`), passed on as that string, and masked
+  as a whole if it contains a match.
   Implement `slog.LogValuer` to control what a type logs.
 - **URL paths.** Tokens embedded in paths are not removed.
 - **Reversible masking or tokenisation.** Hashes are one-way and truncated to

@@ -2,50 +2,70 @@ package redact
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 )
 
 // Attr returns a redacted copy of a; a itself is not changed. It resolves
 // [slog.LogValuer] values first. Every method of a value that Attr calls
-// (LogValue, Error, String, Format) is guarded: if it panics, as it may for
-// a typed nil pointer, the value is replaced with the mask, and the panic
+// (LogValue, Error, String) is guarded: if it panics, as it may for a
+// typed nil pointer, the value is replaced with the mask, and the panic
 // message is not passed on. Then:
 //
 //   - if the key is sensitive, the whole value (a group included) is
-//     replaced with the mask;
+//     replaced with the mask, without being looked into. With
+//     [WithHashKey] the mask is the hash of the value's text, written by
+//     the package's own bounded formatter (see below); if a part of the
+//     value had to be masked to write it (a cycle, or a part past the
+//     budget), the plain [Mask] is used instead;
 //   - strings are redacted with [Redactor.String];
 //   - groups are redacted attribute by attribute;
 //   - errors are replaced with their redacted message, a string, so the next
 //     handler never sees another form of the error (MarshalText, MarshalJSON
 //     or Format output);
-//   - other values of kind [slog.KindAny] are formatted with %+v and passed
-//     on as that string, replaced with the mask as a whole if it contains a
-//     pattern match; the value itself never reaches the next handler, so its
-//     MarshalJSON or MarshalText output cannot leak. Implement
-//     [slog.LogValuer] to control how a type is logged.
+//   - other values of kind [slog.KindAny] are written as text by the
+//     package's own formatter and passed on as that string, replaced with
+//     the mask as a whole if it contains a pattern match; the value itself
+//     never reaches the next handler, so its MarshalJSON or MarshalText
+//     output cannot leak. Implement [slog.LogValuer] to control how a type
+//     is logged.
+//
+// The formatter never hands a value to fmt. Its text is close to %+v:
+// "<nil>", numbers, booleans and strings as %v writes them; the result of
+// Error or String for a type that has one (never Format); structs as
+// "{Name:value Other:value}", slices and arrays as "[a b]", maps as
+// "map[k:v k2:v2]" with sorted keys, and non-nil pointers as "&" and what
+// they point to, at any depth. It fails closed one part at a time: a
+// channel, a function, an unsafe pointer, a pointer, map or slice that
+// holds itself (a cycle), and any part past the budget below is written
+// as the mask. An Error, String or LogValue method that never returns is
+// user code, and is not bounded.
 //
 // Numbers, booleans, times and durations are kept unless their key is
 // sensitive. The zero Attr and empty groups, which handlers omit, are
 // passed on unchanged, even under a sensitive key: they hold no data.
 //
-// The traversal is bounded, so a LogValuer that returns itself, or very
-// deep or wide groups, cannot make it run without end. Each call has one
-// budget, shared by every nested group and LogValue call: at most
-// 100 levels of groups and LogValuers on any path, and at most
-// 10,000 attributes and LogValue calls in all. An attribute reached
-// after the budget runs out keeps its key, and its value is replaced with
-// the mask.
+// The traversal is bounded, so a LogValuer that returns itself, a map
+// that holds itself, or very deep or wide values, cannot make it run
+// without end. Each call has one budget, shared by every nested group,
+// LogValue call and formatted value: at most 100 levels of groups,
+// LogValuers and nested values on any path, and at most 10,000
+// attributes, LogValue calls and formatted values (each element, field,
+// map entry and method call counts) in all, and at most 1 MiB of text for
+// one formatted value. An attribute reached after the budget runs out
+// keeps its key, and its value is replaced with the mask; inside a
+// formatted value, the rest of the value is.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 	b := budget{left: maxVisits}
 	return r.attr(a, &b, 0)
 }
 
-// maxDepth is the deepest level of nested groups and LogValuer calls that
-// [Redactor.Attr] and [Handler] look into. A value below it is masked.
+// maxDepth is the deepest level of nested groups, LogValuer calls and
+// formatted values that [Redactor.Attr] and [Handler] look into. A value
+// below it is masked.
 const maxDepth = 100
 
-// maxVisits is the number of attributes and LogValue calls that one call
+// maxVisits is the number of attributes, LogValue calls and formatted
+// values (elements, fields, map entries, Error and String calls) that one call
 // to [Redactor.Attr], or one [Handler.Handle] or [Handler.WithAttrs] call,
 // visits. Values reached after that are masked.
 const maxVisits = 10_000
@@ -73,12 +93,12 @@ func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
 	if depth > maxDepth || !b.take() {
 		return slog.String(a.Key, Mask)
 	}
-	v, depth := resolve(a.Value, b, depth)
+	v, depth, _ := resolve(a.Value, b, depth)
 	if isEmptyGroup(v) {
 		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
 	}
 	if r.SensitiveKey(a.Key) {
-		return slog.String(a.Key, r.mask(text(v.String)))
+		return slog.String(a.Key, r.maskValue(v, b, depth))
 	}
 	return slog.Attr{Key: a.Key, Value: r.value(v, b, depth)}
 }
@@ -108,8 +128,9 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		}
 		// Pass on only the checked text, never the value itself: the next
 		// handler might log another form of it, such as its MarshalJSON or
-		// MarshalText output.
-		s := text(func() string { return fmt.Sprintf("%+v", v.Any()) })
+		// MarshalText output. The value is never handed to fmt, whose
+		// recursion has no bound and no cycle check.
+		s, _ := formatAny(v.Any(), b, depth)
 		if r.String(s) != s {
 			return slog.StringValue(r.mask(s))
 		}
@@ -169,7 +190,8 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 }
 
 // WithGroup returns a Handler that opens group name on the next handler. If
-// name is a sensitive key, every attribute added to the group is masked.
+// name is a sensitive key, every attribute added to the group is masked as
+// the value of a sensitive key is by [Redactor.Attr].
 func (h *Handler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
@@ -193,27 +215,54 @@ func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
 	if !b.take() {
 		return slog.String(a.Key, Mask)
 	}
-	v, _ := resolve(a.Value, b, 0)
+	v, depth, _ := resolve(a.Value, b, 0)
 	if isEmptyGroup(v) {
 		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
 	}
-	return slog.String(a.Key, h.r.mask(text(v.String)))
+	return slog.String(a.Key, h.r.maskValue(v, b, depth))
+}
+
+// maskValue returns the mask for the resolved value v of a sensitive key,
+// found at the given depth. Without a hash key it is [Mask], and v is not
+// looked into at all. With one, it is the hash of the text of v, written
+// by a [formatter] that uses up budget b; if some part of v was not
+// looked into (a cycle, or a value past the depth or the budget) it is
+// [Mask], since that text does not stand for v alone.
+func (r *Redactor) maskValue(v slog.Value, b *budget, depth int) string {
+	if r.hashKey == nil {
+		return Mask
+	}
+	f := formatter{b: b}
+	f.slogValue(v, depth)
+	if f.cut {
+		return Mask
+	}
+	return r.mask(string(f.buf))
 }
 
 // resolve is like [slog.Value.Resolve], but it counts each LogValue call
 // as one level of depth and one visit of budget b, and gives [Mask] once
 // maxDepth or the budget is reached, or if a LogValue method panics,
 // instead of an error value that holds the panic and a stack trace. It
-// returns the depth after the calls.
-func resolve(v slog.Value, b *budget, depth int) (slog.Value, int) {
+// returns the depth after the calls, and false if it gave the mask.
+func resolve(v slog.Value, b *budget, depth int) (slog.Value, int, bool) {
 	for v.Kind() == slog.KindLogValuer {
 		depth++
 		if depth > maxDepth || !b.take() {
-			return slog.StringValue(Mask), depth
+			return slog.StringValue(Mask), depth, false
 		}
-		v = guard(v.LogValuer().LogValue, slog.StringValue(Mask))
+		type result struct {
+			v  slog.Value
+			ok bool // false if LogValue panicked
+		}
+		lv := v.LogValuer()
+		res := guard(func() result { return result{lv.LogValue(), true} }, result{})
+		if !res.ok {
+			return slog.StringValue(Mask), depth, false
+		}
+		v = res.v
 	}
-	return v, depth
+	return v, depth, true
 }
 
 // isEmptyGroup reports whether the resolved value v is a group with no

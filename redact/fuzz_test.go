@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
@@ -226,6 +227,22 @@ func FuzzString(f *testing.F) {
 			}
 			if again := rd.String(got); again != got {
 				t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", in, got, again)
+			}
+
+			// The same text inside a value of kind slog.KindAny, written
+			// by the package's own formatter, is masked whole if it
+			// holds a match.
+			anyIn := struct {
+				L []any
+				M map[string]*string
+			}{[]any{1, in}, map[string]*string{"k": &in}}
+			anyGot := rd.Attr(slog.Any("v", anyIn)).Value.String()
+			if got != in && !isMask(anyGot) {
+				t.Fatalf("formatted value holding %q not masked: %q", in, anyGot)
+			}
+			if !strings.Contains(before, "hunter2") && !strings.Contains(after, "hunter2") &&
+				strings.Contains(anyGot, "hunter2") {
+				t.Fatalf("planted secret survived in formatted %q: %q", in, anyGot)
 			}
 
 			// Redacted output with a secret glued to masks on both sides
