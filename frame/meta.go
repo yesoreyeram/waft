@@ -167,6 +167,46 @@ type Meta struct {
 	Shape   Shape     `json:"shape,omitempty"`
 }
 
+// check reports metadata the wire format cannot carry exactly: an unknown
+// status, strings that are not valid UTF-8 and times outside years 0 to
+// 9999. Errors name the part, never its value.
+func (m Meta) check() error {
+	if m.Status > StatusFailed {
+		return fmt.Errorf("%w: meta: unknown status", ErrInvalid)
+	}
+	if !validUTF8(string(m.Shape)) {
+		return fmt.Errorf("%w: meta.shape is not valid UTF-8", ErrInvalid)
+	}
+	if !validTime(m.AsOf) {
+		return fmt.Errorf("%w: meta.asOf is outside years 0 to 9999", ErrInvalid)
+	}
+	for i, r := range m.Reasons {
+		if !validUTF8(r.Code, r.Message, r.Node) {
+			return fmt.Errorf("%w: meta.reasons[%d] is not valid UTF-8", ErrInvalid, i)
+		}
+	}
+	for i, s := range m.Lineage {
+		if !validUTF8(s.Connector, s.Version, s.Operation, s.CredentialID) {
+			return fmt.Errorf("%w: meta.lineage[%d] is not valid UTF-8", ErrInvalid, i)
+		}
+		if !validTime(s.FetchedAt) {
+			return fmt.Errorf("%w: meta.lineage[%d].fetchedAt is outside years 0 to 9999", ErrInvalid, i)
+		}
+	}
+	return nil
+}
+
+// wire returns a copy of m with its times as the wire format writes them
+// (see [wireTime]); m itself is not changed.
+func (m Meta) wire() Meta {
+	m = m.clone()
+	m.AsOf = wireTime(m.AsOf)
+	for i := range m.Lineage {
+		m.Lineage[i].FetchedAt = wireTime(m.Lineage[i].FetchedAt)
+	}
+	return m
+}
+
 // clone returns a deep copy of m, so frames never share mutable slices.
 func (m Meta) clone() Meta {
 	m.Reasons = append([]Reason(nil), m.Reasons...)

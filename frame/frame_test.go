@@ -8,6 +8,7 @@ import (
 	"iter"
 	"log/slog"
 	"math"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -684,6 +685,8 @@ func FuzzJSONRoundTrip(f *testing.F) {
 	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`))
 	f.Add([]byte(invalidUTF8String))
 	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"s":"<>&"}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`))
+	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"t","type":"time","values":["9999-12-31T23:59:59-23:59"]}],"meta":{"status":"stale","reasons":[{"code":"\ufffd"}],"stats":{"rows":1,"bytes":0},"lineage":[{"fetchedAt":"0000-01-01T00:00:00+23:59"}],"asOf":"2026-01-01T00:00:00+00:01","shape":"x"}} `))
+	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}} {}`))
 	f.Fuzz(func(t *testing.T, in []byte) {
 		var fr frame.Frame
 		if err := json.Unmarshal(in, &fr); err != nil {
@@ -704,6 +707,80 @@ func FuzzJSONRoundTrip(f *testing.F) {
 			t.Fatalf("round trip changed the frame: %v", err)
 		}
 	})
+}
+
+// FuzzBuildRoundTrip builds frames from arbitrary strings, numbers and
+// times, and checks that every frame Build accepts survives
+// MarshalJSON and UnmarshalJSON unchanged: cells and schema by
+// frametest.Diff, metadata field by field.
+func FuzzBuildRoundTrip(f *testing.F) {
+	f.Add("sample", "api", int64(1), 1.5, []byte("x"), int64(1767225600), int64(123), 0)
+	f.Add("sample", "api\xff", int64(1), 1.5, []byte(nil), int64(1767225600), int64(0), 0)
+	f.Add("n\xff", "api", int64(1), 1.5, []byte{}, int64(1767225600), int64(0), 0)
+	f.Add("", "", int64(-1), math.NaN(), []byte(nil), int64(1767225600), int64(999999999), 61)
+	f.Add("", "\u00e9", int64(math.MaxInt64), math.Inf(1), []byte(nil), int64(253402300799), int64(0), 1)
+	f.Add("", "<>&", int64(math.MinInt64), math.Copysign(0, -1), []byte(nil), int64(253402300800), int64(0), -3600)
+	f.Add("", "x", int64(0), 0.0, []byte(nil), int64(-62135596801), int64(0), 25*3600)
+	f.Fuzz(func(t *testing.T, name, str string, i int64, x float64, raw []byte, sec, nsec int64, offset int) {
+		ts := time.Unix(sec, nsec).In(time.FixedZone("z", offset))
+		defs := []frame.FieldDef{
+			{Name: "s" + name, Type: frame.NullableOf(frame.String), Meta: frame.FieldMeta{Unit: str, DisplayName: name}},
+			{Name: "i", Type: frame.NonNull(frame.Int64)},
+			{Name: "f", Type: frame.NonNull(frame.Float64)},
+			{Name: "t", Type: frame.NonNull(frame.Time)},
+			{Name: "b", Type: frame.NonNull(frame.Bytes)},
+			{Name: "j", Type: frame.NullableOf(frame.JSON)},
+		}
+		b, err := frame.NewBuilder(defs, frame.WithName(name))
+		if err != nil {
+			return
+		}
+		b.Meta = frame.Meta{
+			Status:  frame.StatusStale,
+			Reasons: []frame.Reason{{Code: str, Message: name, Node: str, Count: int(i % 1000)}},
+			Lineage: []frame.Source{{Connector: str, Version: name, Operation: str, CredentialID: name, FetchedAt: ts}},
+			AsOf:    ts,
+			Shape:   frame.Shape(str),
+		}
+		for _, row := range [][]any{
+			{str, i, x, ts, raw, json.RawMessage(raw)},
+			{nil, i, x, ts, []byte(str), frame.Missing},
+		} {
+			if err := b.AppendRow(row...); err != nil && !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("AppendRow: %v", err)
+			}
+		}
+		fr, err := b.Build()
+		if err != nil {
+			return // not a valid frame
+		}
+		data, err := json.Marshal(fr)
+		if err != nil {
+			t.Fatalf("marshal of a valid frame: %v", err)
+		}
+		var back frame.Frame
+		if err := json.Unmarshal(data, &back); err != nil {
+			t.Fatalf("unmarshal: %v\n%s", err, data)
+		}
+		if err := frametest.Diff(&back, fr); err != nil {
+			t.Fatalf("round trip changed the frame: %v", err)
+		}
+		if g, w := comparableMeta(back.Meta()), comparableMeta(fr.Meta()); !reflect.DeepEqual(g, w) {
+			t.Fatalf("metadata changed:\n got  %+v\n want %+v", g, w)
+		}
+	})
+}
+
+// comparableMeta returns m with its times in UTC, so reflect.DeepEqual
+// compares instants, and without the byte estimate, which counts JSON
+// values as written (the wire format may escape them differently).
+func comparableMeta(m frame.Meta) frame.Meta {
+	m.Stats.Bytes = 0
+	m.AsOf = m.AsOf.UTC()
+	for i := range m.Lineage {
+		m.Lineage[i].FetchedAt = m.Lineage[i].FetchedAt.UTC()
+	}
+	return m
 }
 
 // FuzzNullBitmap appends a pattern of nulls and values and checks every
@@ -981,11 +1058,134 @@ func TestAccessorsDoNotExposeBuffers(t *testing.T) {
 	}
 }
 
-func TestMarshalRejectsUnrepresentableTime(t *testing.T) {
-	f := build(t, []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}},
-		[][]any{{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}})
-	if _, err := json.Marshal(f); err == nil {
-		t.Fatal("marshal of year 10000 succeeded")
+func TestUnrepresentableTimesRejected(t *testing.T) {
+	// RFC 3339 needs a four-digit year, in UTC when the offset is not a
+	// whole minute: 23:59:59.5 at -00:00:01 is year 10000 in UTC.
+	bad := map[string]time.Time{
+		"year 10000":      time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		"year -1":         time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC),
+		"10000 after UTC": time.Date(9999, 12, 31, 23, 59, 59, 5e8, time.FixedZone("x", -1)),
+	}
+	defs := []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}}
+	for name, ts := range bad {
+		t.Run(name, func(t *testing.T) {
+			b, _ := frame.NewBuilder(defs)
+			if err := b.AppendRow(ts); !errors.Is(err, frame.ErrInvalid) {
+				t.Errorf("AppendRow error = %v, want ErrInvalid", err)
+			}
+			for where, m := range map[string]frame.Meta{
+				"asOf":      {AsOf: ts},
+				"fetchedAt": {Lineage: []frame.Source{{FetchedAt: ts}}},
+			} {
+				b, _ := frame.NewBuilder(defs)
+				b.Meta = m
+				if _, err := b.Build(); !errors.Is(err, frame.ErrInvalid) {
+					t.Errorf("%s: Build error = %v, want ErrInvalid", where, err)
+				}
+				f := build(t, defs, nil).WithMeta(m)
+				if err := f.Validate(); !errors.Is(err, frame.ErrInvalid) {
+					t.Errorf("%s: Validate error = %v, want ErrInvalid", where, err)
+				}
+				if _, err := json.Marshal(f); err == nil {
+					t.Errorf("%s: marshal succeeded", where)
+				}
+			}
+		})
+	}
+}
+
+func TestTimesRoundTripExactly(t *testing.T) {
+	times := map[string]time.Time{
+		"sub-minute offset": time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("x", 61)),
+		"offset past 24h":   time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("y", 25*3600)),
+		"monotonic":         time.Now(),
+		"year 9999 at +1s":  time.Date(9999, 12, 31, 23, 59, 59, 0, time.FixedZone("z", 1)),
+	}
+	defs := []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}}
+	for name, ts := range times {
+		t.Run(name, func(t *testing.T) {
+			f := build(t, defs, [][]any{{ts}}).WithMeta(frame.Meta{
+				AsOf:    ts,
+				Lineage: []frame.Source{{Connector: "c", FetchedAt: ts}},
+			})
+			data, err := json.Marshal(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var back frame.Frame
+			if err := json.Unmarshal(data, &back); err != nil {
+				t.Fatal(err)
+			}
+			frametest.Equal(t, &back, f)
+			got, _ := frame.At[time.Time](back.Fields()[0], 0)
+			m := back.Meta()
+			for what, g := range map[string]time.Time{"cell": got, "asOf": m.AsOf, "fetchedAt": m.Lineage[0].FetchedAt} {
+				if !g.Equal(ts) {
+					t.Errorf("%s = %v, want %v", what, g, ts)
+				}
+			}
+			if f.Meta().AsOf != ts {
+				t.Error("MarshalJSON changed the frame's metadata")
+			}
+		})
+	}
+}
+
+func TestBuilderDropsMonotonicClock(t *testing.T) {
+	now := time.Now()
+	f := build(t, []frame.FieldDef{{Name: "t", Type: frame.NonNull(frame.Time)}}, [][]any{{now}})
+	if got, _ := frame.At[time.Time](f.Fields()[0], 0); got != now.Round(0) {
+		t.Errorf("stored %v, want %v without the monotonic reading", got, now.Round(0))
+	}
+}
+
+func TestMetaStringsMustBeUTF8(t *testing.T) {
+	const bad = "api\xff"
+	tests := map[string]frame.Meta{
+		"reason code":       {Reasons: []frame.Reason{{Code: bad}}},
+		"reason message":    {Reasons: []frame.Reason{{Code: "c", Message: bad}}},
+		"reason node":       {Reasons: []frame.Reason{{Code: "c", Node: bad}}},
+		"lineage connector": {Lineage: []frame.Source{{Connector: bad}}},
+		"lineage version":   {Lineage: []frame.Source{{Version: bad}}},
+		"lineage operation": {Lineage: []frame.Source{{Operation: bad}}},
+		"lineage cred":      {Lineage: []frame.Source{{CredentialID: bad}}},
+		"shape":             {Shape: bad},
+	}
+	for name, m := range tests {
+		t.Run(name, func(t *testing.T) {
+			b, _ := frame.NewBuilder(nil)
+			b.Meta = m
+			if _, err := b.Build(); !errors.Is(err, frame.ErrInvalid) {
+				t.Errorf("Build error = %v, want ErrInvalid", err)
+			}
+			f := zeroColumn(t, 1).WithMeta(m)
+			if err := f.Validate(); !errors.Is(err, frame.ErrInvalid) {
+				t.Errorf("Validate error = %v, want ErrInvalid", err)
+			}
+			if _, err := json.Marshal(f); err == nil {
+				t.Error("marshal succeeded; the round trip would turn the byte into U+FFFD")
+			}
+		})
+	}
+}
+
+func TestUnmarshalRejectsTrailingData(t *testing.T) {
+	valid := `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`
+	for _, trailing := range []string{" x", "{}", `{"frameVersion":1}`, "]"} {
+		var f frame.Frame
+		if err := f.UnmarshalJSON([]byte(valid + trailing)); !errors.Is(err, frame.ErrInvalid) {
+			t.Errorf("trailing %q: error = %v, want ErrInvalid", trailing, err)
+		}
+	}
+	var f frame.Frame
+	if err := f.UnmarshalJSON([]byte(valid + " \n\t")); err != nil {
+		t.Errorf("trailing whitespace: %v", err)
+	}
+}
+
+func TestParseKindHidesInput(t *testing.T) {
+	if _, err := frame.ParseType("SECRET?"); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("error = %v", err)
 	}
 }
 
@@ -1350,18 +1550,20 @@ func TestUnmarshalErrorsHideInputValues(t *testing.T) {
 		return `{"frameVersion":1,"fields":[],"meta":{` + m + `}}`
 	}
 	tests := map[string]string{
-		"status":       meta(`"status":"` + secret + `","stats":{}`),
-		"asOf":         meta(`"status":"complete","stats":{},"asOf":"` + secret + `"`),
-		"fetchedAt":    meta(`"status":"complete","stats":{},"lineage":[{"fetchedAt":"` + secret + `"}]`),
-		"rows":         meta(`"status":"complete","stats":{"rows":` + digits + `}`),
-		"frameVersion": `{"frameVersion":` + digits + `,"fields":[],"meta":{"status":"complete","stats":{}}}`,
-		"missing":      `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missing":[` + digits + `],"values":[]}],"meta":{"status":"complete","stats":{}}}`,
-		"kind":         field(secret, `[]`),
-		"unknown key":  `{"frameVersion":1,"` + secret + `":1}`,
-		"int cell":     field("int64", `["`+secret+`"]`),
-		"big int cell": field("int64", `[`+digits+`]`),
-		"string cell":  field("string", `[`+digits+`]`),
-		"syntax":       `{"frameVersion":1,"name":"` + secret + `" ` + secret + `}`,
+		"status":                meta(`"status":"` + secret + `","stats":{}`),
+		"asOf":                  meta(`"status":"complete","stats":{},"asOf":"` + secret + `"`),
+		"fetchedAt":             meta(`"status":"complete","stats":{},"lineage":[{"fetchedAt":"` + secret + `"}]`),
+		"rows":                  meta(`"status":"complete","stats":{"rows":` + digits + `}`),
+		"frameVersion":          `{"frameVersion":` + digits + `,"fields":[],"meta":{"status":"complete","stats":{}}}`,
+		"frameVersion in range": `{"frameVersion":4111111111,"fields":[],"meta":{"status":"complete","stats":{}}}`,
+		"trailing data":         `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{}}} "` + secret + `"`,
+		"missing":               `{"frameVersion":1,"fields":[{"name":"a","type":"int64","missing":[` + digits + `],"values":[]}],"meta":{"status":"complete","stats":{}}}`,
+		"kind":                  field(secret, `[]`),
+		"unknown key":           `{"frameVersion":1,"` + secret + `":1}`,
+		"int cell":              field("int64", `["`+secret+`"]`),
+		"big int cell":          field("int64", `[`+digits+`]`),
+		"string cell":           field("string", `[`+digits+`]`),
+		"syntax":                `{"frameVersion":1,"name":"` + secret + `" ` + secret + `}`,
 	}
 	for name, in := range tests {
 		t.Run(name, func(t *testing.T) {

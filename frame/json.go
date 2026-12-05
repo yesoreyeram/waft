@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -43,15 +44,21 @@ type wireField struct {
 //   - int64 as a JSON number (JavaScript readers lose precision above 2^53)
 //   - float64 as a JSON number, with NaN, +Inf and -Inf as the strings
 //     "NaN", "+Inf" and "-Inf"
-//   - time as an RFC 3339 string with nanoseconds
+//   - time as an RFC 3339 string with nanoseconds, in UTC when its zone
+//     offset is not a whole number of minutes within ±24 hours (see [wireTime])
 //   - duration as an integer number of nanoseconds
 //   - bytes as a standard base64 string
 //   - json as the raw JSON value
 //
 // The rows of each field that hold [Missing] are listed in "missing".
-// A time outside years 0 to 9999 cannot be encoded and is an error.
+// Metadata times are encoded like time values. MarshalJSON validates the
+// frame first (see [Frame.Validate]), so it never writes what
+// [Frame.UnmarshalJSON] would decode differently.
 func (f *Frame) MarshalJSON() ([]byte, error) {
-	w := wireFrame{FrameVersion: FrameVersion, Name: f.name, Fields: make([]wireField, len(f.fields)), Meta: f.meta}
+	if err := f.Validate(); err != nil {
+		return nil, err
+	}
+	w := wireFrame{FrameVersion: FrameVersion, Name: f.name, Fields: make([]wireField, len(f.fields)), Meta: f.meta.wire()}
 	for i, fd := range f.fields {
 		wf := wireField{Name: fd.name, Type: fd.typ.Kind.String(), Nullable: fd.typ.Nullable}
 		if fd.meta != (FieldMeta{}) {
@@ -76,6 +83,24 @@ func (f *Frame) MarshalJSON() ([]byte, error) {
 
 var jsonNull = json.RawMessage("null")
 
+// wireTime returns t as the wire format writes it. RFC 3339 offsets have
+// whole minutes and fewer than 24 hours, so a time with another offset is
+// written in UTC; the monotonic reading is dropped. The instant is kept.
+func wireTime(t time.Time) time.Time {
+	t = t.Round(0)
+	if _, off := t.Zone(); off%60 != 0 || off <= -24*3600 || off >= 24*3600 {
+		t = t.UTC()
+	}
+	return t
+}
+
+// validTime reports whether the wire format can encode t: RFC 3339 needs a
+// four-digit year.
+func validTime(t time.Time) bool {
+	y := wireTime(t).Year()
+	return y >= 0 && y <= 9999
+}
+
 func marshalValue(k Kind, v any) (json.RawMessage, error) {
 	if v == nil {
 		return jsonNull, nil
@@ -92,7 +117,7 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 			return json.RawMessage(`"-Inf"`), nil
 		}
 	case Time:
-		return v.(time.Time).MarshalJSON() // RFC 3339 with nanoseconds; rejects years past 9999
+		return wireTime(v.(time.Time)).MarshalJSON() // RFC 3339 with nanoseconds
 	case Duration:
 		return json.RawMessage(strconv.FormatInt(int64(v.(time.Duration)), 10)), nil
 	case Bytes:
@@ -108,7 +133,8 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 }
 
 // UnmarshalJSON decodes a frame from the wire format and validates it.
-// Input that is not valid UTF-8 and unknown frame versions are rejected.
+// Input that is not valid UTF-8, data after the frame and unknown frame
+// versions are rejected.
 func (f *Frame) UnmarshalJSON(data []byte) error {
 	if !utf8.Valid(data) {
 		// encoding/json would silently replace it with U+FFFD.
@@ -120,8 +146,12 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 	if err := dec.Decode(&w); err != nil {
 		return decodeError(err)
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		// json.Unmarshal checks this itself, but direct calls do not.
+		return fmt.Errorf("%w: data after the frame", ErrInvalid)
+	}
 	if w.FrameVersion != FrameVersion {
-		return fmt.Errorf("%w: unsupported frameVersion %d", ErrInvalid, w.FrameVersion)
+		return fmt.Errorf("%w: unsupported frameVersion", ErrInvalid) // never quote input
 	}
 
 	defs := make([]FieldDef, len(w.Fields))
@@ -187,10 +217,11 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 		}
 		out.meta.Stats.Rows = w.Meta.Stats.Rows
 	}
+	out = out.WithMeta(w.Meta)
 	if err := out.Validate(); err != nil {
 		return err
 	}
-	*f = *out.WithMeta(w.Meta)
+	*f = *out
 	return nil
 }
 

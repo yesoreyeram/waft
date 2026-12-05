@@ -47,14 +47,15 @@ func (k Kind) String() string {
 // Valid reports whether k is one of the declared kinds.
 func (k Kind) Valid() bool { return k > KindInvalid && k <= JSON }
 
-// ParseKind returns the kind with the given name.
+// ParseKind returns the kind with the given name. Its error does not quote
+// name, which may be untrusted input.
 func ParseKind(name string) (Kind, error) {
 	for k, n := range kindNames {
 		if n == name && Kind(k) != KindInvalid {
 			return Kind(k), nil
 		}
 	}
-	return KindInvalid, fmt.Errorf("%w: unknown kind %q", ErrInvalid, name)
+	return KindInvalid, fmt.Errorf("%w: unknown kind", ErrInvalid) // name may be untrusted input
 }
 
 // Type is the type of a field: its kind and whether it may hold nulls.

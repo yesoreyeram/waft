@@ -93,11 +93,9 @@ func NewBuilder(defs []FieldDef, opts ...Option) (*Builder, error) {
 
 // checkSchema checks a frame name and field definitions: field names must
 // be unique and non-empty, every kind valid, and the frame name, field names
-// and field metadata valid UTF-8. JSON cannot carry invalid UTF-8: the wire
-// format would replace it with U+FFFD, so two distinct names could decode
-// as one.
+// and field metadata valid UTF-8 (see [validUTF8]).
 func checkSchema(name string, defs []FieldDef) error {
-	if !utf8.ValidString(name) {
+	if !validUTF8(name) {
 		return fmt.Errorf("%w: frame name is not valid UTF-8", ErrInvalid)
 	}
 	seen := map[string]bool{}
@@ -106,13 +104,13 @@ func checkSchema(name string, defs []FieldDef) error {
 		switch {
 		case d.Name == "":
 			return fmt.Errorf("%w: empty field name", ErrInvalid)
-		case !utf8.ValidString(d.Name):
+		case !validUTF8(d.Name):
 			return fmt.Errorf("%w: field name %q is not valid UTF-8", ErrInvalid, d.Name)
 		case seen[d.Name]:
 			return fmt.Errorf("%w: duplicate field name %q", ErrInvalid, d.Name)
 		case !d.Type.Kind.Valid():
 			return fmt.Errorf("%w: field %q has invalid kind %s", ErrInvalid, d.Name, d.Type.Kind)
-		case !allUTF8(m.Unit, string(m.Role), m.Entity, string(m.Classification), m.DisplayName, m.Origin):
+		case !validUTF8(m.Unit, string(m.Role), m.Entity, string(m.Classification), m.DisplayName, m.Origin):
 			return fmt.Errorf("%w: field %q metadata is not valid UTF-8", ErrInvalid, d.Name)
 		}
 		seen[d.Name] = true
@@ -120,8 +118,11 @@ func checkSchema(name string, defs []FieldDef) error {
 	return nil
 }
 
-// allUTF8 reports whether every string is valid UTF-8.
-func allUTF8(ss ...string) bool {
+// validUTF8 reports whether every string is valid UTF-8. Every string a
+// frame holds is checked with it: JSON cannot carry invalid UTF-8, and the
+// wire format would replace it with U+FFFD, so two distinct strings could
+// decode as one.
+func validUTF8(ss ...string) bool {
 	for _, s := range ss {
 		if !utf8.ValidString(s) {
 			return false
@@ -302,15 +303,17 @@ func normalize(k Kind, v any) (any, error) {
 		}
 	case String:
 		if x, ok := v.(string); ok {
-			if !utf8.ValidString(x) {
-				// JSON cannot carry it: the wire format would replace it with U+FFFD.
+			if !validUTF8(x) {
 				return nil, fmt.Errorf("%w: string is not valid UTF-8", ErrInvalid)
 			}
 			return x, nil
 		}
 	case Time:
 		if x, ok := v.(time.Time); ok {
-			return x, nil
+			if !validTime(x) {
+				return nil, fmt.Errorf("%w: time outside years 0 to 9999", ErrInvalid)
+			}
+			return x.Round(0), nil // the monotonic reading cannot be encoded
 		}
 	case Duration:
 		if x, ok := v.(time.Duration); ok {

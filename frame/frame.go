@@ -146,9 +146,12 @@ func sliceStorage(values any, start, end int) any {
 }
 
 // Validate checks the frame rules: unique, non-empty field names, valid
-// UTF-8 in the frame name, field names and field metadata, valid kinds, equal field lengths, no nulls in non-nullable fields and a valid
-// status. Frames from a [Builder] are always valid; call Validate on frames
-// received across a trust boundary.
+// kinds, equal field lengths, no nulls in non-nullable fields, a valid
+// status, valid UTF-8 in every string (frame name, field names, field
+// metadata and metadata) and metadata times that the wire format can encode
+// (see [Frame.MarshalJSON]). Cells are checked as they are appended. Frames
+// from a [Builder] are always valid, but [Frame.WithMeta] does not check its
+// argument: call Validate on frames received across a trust boundary.
 func (f *Frame) Validate() error {
 	if err := checkSchema(f.name, f.Schema()); err != nil {
 		return err
@@ -167,10 +170,7 @@ func (f *Frame) Validate() error {
 			return fmt.Errorf("%w: field %q counts more missing values than nulls", ErrInvalid, fd.name)
 		}
 	}
-	if f.meta.Status > StatusFailed {
-		return fmt.Errorf("%w: unknown status %d", ErrInvalid, f.meta.Status)
-	}
-	return nil
+	return f.meta.check()
 }
 
 // LogValue implements slog.LogValuer. It logs a summary and never the values.
