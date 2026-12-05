@@ -18,8 +18,7 @@ const Mask = "[redacted]"
 const maskPrefix = "[redacted"
 
 // isMask reports whether s is a complete replacement: [Mask] or a hashed
-// mask "[redacted:" followed by 8 lower-case hex digits and "]". Such text
-// is never redacted again, so redaction is idempotent, hashed or not.
+// mask "[redacted:" followed by 8 lower-case hex digits and "]".
 func isMask(s string) bool {
 	if s == Mask {
 		return true
@@ -33,6 +32,25 @@ func isMask(s string) bool {
 		}
 	}
 	return true
+}
+
+// maskSpans returns the [start, end) ranges of the complete masks in s.
+func maskSpans(s string) [][2]int {
+	var spans [][2]int
+	for i := 0; ; {
+		j := strings.Index(s[i:], maskPrefix)
+		if j < 0 {
+			return spans
+		}
+		start := i + j
+		for _, n := range []int{len(Mask), len(maskPrefix) + 10} {
+			if start+n <= len(s) && isMask(s[start:start+n]) {
+				spans = append(spans, [2]int{start, start + n})
+				break
+			}
+		}
+		i = start + len(maskPrefix)
+	}
 }
 
 // Class is a classification tag carried by every rule.
@@ -64,6 +82,11 @@ type KeyRule struct {
 // If Regexp has capturing groups, only the text of the first group that
 // took part in the match is replaced, which keeps context such as "Bearer "
 // or "password=". Otherwise the whole match is replaced.
+//
+// Text that lies wholly inside a mask already in the input, such as
+// "redacted" in "[redacted]", is never replaced, so redacting twice gives
+// the same result as redacting once. Text that extends beyond a mask, such
+// as "[redacted]hunter2", is replaced.
 type PatternRule struct {
 	// Name identifies the rule, for example "jwt".
 	Name string
@@ -213,6 +236,7 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 	if matches == nil {
 		return s
 	}
+	masks := maskSpans(s)
 	var b strings.Builder
 	last := 0
 	for _, m := range matches {
@@ -227,7 +251,7 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 			continue
 		}
 		text := s[start:end]
-		if isMask(text) || (p.Check != nil && !p.Check(text)) {
+		if insideMask(masks, start, end) || (p.Check != nil && !p.Check(text)) {
 			continue
 		}
 		b.WriteString(s[last:start])
@@ -239,6 +263,16 @@ func (r *Redactor) replace(p *PatternRule, s string) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+// insideMask reports whether [start, end) lies wholly inside one of masks.
+func insideMask(masks [][2]int, start, end int) bool {
+	for _, m := range masks {
+		if m[0] <= start && end <= m[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // mask returns the replacement for a sensitive value. A value that already

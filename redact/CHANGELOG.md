@@ -18,3 +18,5 @@ All notable changes to this module are documented here. The format follows
   nested groups and `slog.LogValuer` values.
 - `WithHashKey` for keyed HMAC-SHA256 masks and `WithClasses` to keep only
   some classes of rules.
+- Idempotent redaction: text wholly inside an existing mask is not redacted
+  again, also by custom patterns.

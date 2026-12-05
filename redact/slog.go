@@ -13,8 +13,9 @@ import (
 //     replaced with the mask;
 //   - strings are redacted with [Redactor.String];
 //   - groups are redacted attribute by attribute;
-//   - errors are replaced with their redacted message if it contains a
-//     pattern match;
+//   - errors are replaced with their redacted message, a string, so the next
+//     handler never sees another form of the error (MarshalText, MarshalJSON
+//     or Format output);
 //   - other values of kind [slog.KindAny] are formatted with %+v and replaced
 //     with the mask as a whole if that text contains a pattern match.
 //     Implement [slog.LogValuer] to control how a type is logged.
@@ -46,11 +47,10 @@ func (r *Redactor) value(v slog.Value) slog.Value {
 		return slog.GroupValue(out...)
 	case slog.KindAny:
 		if err, ok := v.Any().(error); ok {
-			s := err.Error()
-			if red := r.String(s); red != s {
-				return slog.StringValue(red)
-			}
-			return v
+			// Always pass on the checked message: the next handler
+			// might log another form of the error, such as its
+			// MarshalText or MarshalJSON output.
+			return slog.StringValue(r.String(err.Error()))
 		}
 		s := fmt.Sprintf("%+v", v.Any())
 		if r.String(s) != s {

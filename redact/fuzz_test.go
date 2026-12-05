@@ -2,6 +2,7 @@ package redact
 
 import (
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -20,6 +21,12 @@ var plantedLines = []string{
 	`{"password": "abc\\\"hunter2"}`,
 	`secret: 'it\'s hunter2'`,
 	`token='abc hunter2`,
+	`postgres://u:alpha@hunter2@db:5432/x`,
+	`http://bob@corp:hunter2@host/x?next=a@b`,
+	`postgres://u:[redacted]@hunter2@db/x`,
+	`Bearer password=hunter2`,
+	`Bearer password="a hunter2"`,
+	`access_token: Bearer hunter2abcdefgh`,
 }
 
 func FuzzString(f *testing.F) {
@@ -37,16 +44,41 @@ func FuzzString(f *testing.F) {
 	f.Add(`password="abc `, "hunter2", uint8(10))
 	f.Add("password=[redacted:0123abcd]", "", uint8(11))
 	f.Add("bearer", "password=x", uint8(12))
+	f.Add("postgres://u:alpha@", "hunter2@db:5432/x", uint8(13))
+	f.Add("Bearer ", "password=hunter2", uint8(14))
+	f.Add("token: Bearer ", "abcdefgh12345678", uint8(15))
+	f.Add("abc", "123", uint8(16))
+	f.Add("[redacted]", "[redacted:0123abcd]", uint8(17))
 	secrets := []string{testJWT, testAWS, testGitHub, testGitPAT, testGitLab, testSlack, testStripe, testGoogle, testSK, testPEM, testCard, "alice@example.com"}
 	r := newDefault(f)
 	hashed := newDefault(f, WithHashKey([]byte("fuzz")))
 	unfiltered := newUnfiltered(f)
+	// Custom patterns that match the text of masks.
+	customRules := DefaultRules()
+	customRules.Patterns = append(customRules.Patterns,
+		PatternRule{Name: "letters", Regexp: regexp.MustCompile(`[a-z]+`)},
+		PatternRule{Name: "digits", Regexp: regexp.MustCompile(`\d+`)},
+	)
+	custom, err := New(customRules)
+	if err != nil {
+		f.Fatal(err)
+	}
+	customHashed, err := New(customRules, WithHashKey([]byte("fuzz")))
+	if err != nil {
+		f.Fatal(err)
+	}
 
 	f.Fuzz(func(t *testing.T, before, after string, pick uint8) {
 		// Prefilters are an optimisation only: they must never change the
 		// result.
 		if got, want := r.String(before+after), unfiltered.String(before+after); got != want {
 			t.Fatalf("prefilter changed the result for %q: %q, want %q", before+after, got, want)
+		}
+		for _, rd := range []*Redactor{custom, customHashed} {
+			once := rd.String(before + after)
+			if twice := rd.String(once); twice != once {
+				t.Fatalf("custom rules not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
+			}
 		}
 		for _, rd := range []*Redactor{r, hashed} {
 			once := rd.String(before + after)

@@ -16,6 +16,12 @@ error messages before anything leaves the process. Standard library only.
 - Redacted text becomes `[redacted]`, or with `WithHashKey` a keyed
   HMAC-SHA256 digest such as `[redacted:1a2b3c4d]`, so equal values can be
   correlated without being exposed.
+- Redaction is idempotent: text inside an existing mask is never redacted
+  again, even by custom patterns that match it, while text glued to a mask
+  (`[redacted]hunter2`) still is.
+- The slog handler logs errors as their redacted `Error()` text, so the next
+  handler never sees another form of the error such as its `MarshalText`
+  output.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.
 

@@ -101,6 +101,17 @@ func TestString(t *testing.T) {
 		{"card timestamp", "ts 1733400000000005", "ts 1733400000000005"},
 		{"card too long", "id 41111111111111111111111", "id 41111111111111111111111"},
 		{"url credentials", "dial postgres://app:hunter2@db:5432/x failed", "dial postgres://app:[redacted]@db:5432/x failed"},
+		{"url credentials at in password", "postgres://u:alpha@hunter2@db:5432/x", "postgres://u:[redacted]@db:5432/x"},
+		{"url credentials at in user", "http://bob@corp:pw@host/x", "http://bob@corp:[redacted]@host/x"},
+		{"url credentials masked before", "postgres://u:[redacted]@hunter2@db/x", "postgres://u:[redacted]@db/x"},
+		{"url port then at in path", "https://host:8080/a?u=x:y@z", "https://host:8080/a?u=x:y@z"},
+		{"url at in query", "https://u:pw@h?next=a@b", "https://u:[redacted]@h?next=a@b"},
+		{"url at in fragment", "https://u:pw@h#x@y", "https://u:[redacted]@h#x@y"},
+		{"url mask in user", "a://[redacted:0123abcd]x@h", "a://[redacted:0123abcd]x@h"},
+		{"url two on a line", "a://u:p@h b://v:q@i", "a://u:[redacted]@h b://v:[redacted]@i"},
+		{"bearer assignment", "Bearer password=hunter2", "Bearer [redacted][redacted]"},
+		{"bearer assignment quoted", `Bearer password="hunter 2"`, `Bearer [redacted]"[redacted]"`},
+		{"assignment bearer value", "access_token: Bearer abcdefgh12345678", "access_token: [redacted]"},
 		{"assignment", "password=hunter2 user=bob", "password=[redacted] user=bob"},
 		{"assignment json", `{"client_secret": "s3cr3t", "id": 1}`, `{"client_secret": "[redacted]", "id": 1}`},
 		{"assignment single quotes", "api_key: 'abc def'", "api_key: '[redacted]'"},
@@ -137,6 +148,40 @@ func TestStringIdempotent(t *testing.T) {
 		if twice := r.String(once); twice != once {
 			t.Errorf("not idempotent:\n once %q\ntwice %q", once, twice)
 		}
+	}
+}
+
+// TestCustomRulesIdempotent checks that custom patterns that match the text
+// of a mask do not redact it again, while text glued to a mask is still
+// redacted.
+func TestCustomRulesIdempotent(t *testing.T) {
+	letters := PatternRule{Name: "letters", Regexp: regexp.MustCompile(`[a-z]+`)}
+	digits := PatternRule{Name: "digits", Regexp: regexp.MustCompile(`\d+`)}
+	for _, opts := range [][]Option{nil, {WithHashKey([]byte("k"))}} {
+		for _, p := range []PatternRule{letters, digits} {
+			r, err := New(Rules{Patterns: []PatternRule{p}}, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value := map[string]string{"letters": "xyz", "digits": "789"}[p.Name]
+			for _, in := range []string{"xyz", "789", "xyz 789 [redacted] [redacted:0123abcd]", "[redacted]xyz", "[redacted:0123abcd]789"} {
+				once := r.String(in)
+				if strings.Contains(once, value) {
+					t.Errorf("%s: String(%q) = %q, value not redacted", p.Name, in, once)
+				}
+				if twice := r.String(once); twice != once {
+					t.Errorf("%s: not idempotent for %q:\n once %q\ntwice %q", p.Name, in, once, twice)
+				}
+			}
+		}
+	}
+	// A match that extends beyond a mask is still redacted.
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "x", Regexp: regexp.MustCompile(`\[redacted\]\w+`)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.String("[redacted]hunter2"); got != Mask {
+		t.Errorf("mask followed by text = %q, want %q", got, Mask)
 	}
 }
 
@@ -308,6 +353,11 @@ func TestError(t *testing.T) {
 	}
 	err := fmt.Errorf("connect: %w", errors.New("auth failed for bob@example.com with token="+testGitHub))
 	want := "connect: auth failed for [redacted] with token=[redacted]"
+	if got := r.Error(err); got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
+	}
+	err = errors.New("dial postgres://u:alpha@hunter2@db:5432/x: timeout")
+	want = "dial postgres://u:[redacted]@db:5432/x: timeout"
 	if got := r.Error(err); got != want {
 		t.Errorf("Error() = %q, want %q", got, want)
 	}

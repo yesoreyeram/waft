@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -140,6 +141,57 @@ func TestHandlerWithAttrsAndGroups(t *testing.T) {
 	creds := got["credentials"].(map[string]any)
 	if creds["user"] != "[redacted]" || creds["id"] != "[redacted]" {
 		t.Errorf("sensitive group = %v", creds)
+	}
+}
+
+func TestHandlerURLCredentials(t *testing.T) {
+	r := newDefault(t)
+	log, buf := newJSONLogger(t, r)
+	dsn := "postgres://u:alpha@hunter2@db:5432/x"
+	log.Info("dial "+dsn, "dsn", dsn, "err", errors.New("dial "+dsn))
+	got := decode(t, buf)
+	want := "postgres://u:[redacted]@db:5432/x"
+	if got["msg"] != "dial "+want || got["dsn"] != want || got["err"] != "dial "+want {
+		t.Errorf("got %v", got)
+	}
+}
+
+// leakyError has a clean Error message but leaks a secret through every
+// other representation a handler might use.
+type leakyError struct{}
+
+func (leakyError) Error() string                { return "boom" }
+func (leakyError) MarshalText() ([]byte, error) { return []byte("password=hunter2"), nil }
+func (leakyError) MarshalJSON() ([]byte, error) { return []byte(`"password=hunter2"`), nil }
+func (leakyError) Format(f fmt.State, _ rune)   { fmt.Fprint(f, "password=hunter2") }
+
+// valuerError logs itself as text with a secret.
+type valuerError struct{}
+
+func (valuerError) Error() string        { return "boom" }
+func (valuerError) LogValue() slog.Value { return slog.StringValue("password=hunter2") }
+
+func TestHandlerErrorRepresentation(t *testing.T) {
+	r := newDefault(t)
+	for name, newHandler := range map[string]func(*bytes.Buffer) slog.Handler{
+		"text": func(b *bytes.Buffer) slog.Handler { return slog.NewTextHandler(b, nil) },
+		"json": func(b *bytes.Buffer) slog.Handler { return slog.NewJSONHandler(b, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log := slog.New(NewHandler(newHandler(&buf), r))
+			log.Info("x", "err", leakyError{}, "valuer", valuerError{}, slog.Group("g", "err", leakyError{}))
+			out := buf.String()
+			if strings.Contains(out, "hunter2") {
+				t.Errorf("secret leaked: %s", out)
+			}
+			if !strings.Contains(out, "boom") || !strings.Contains(out, "password=[redacted]") {
+				t.Errorf("unexpected output: %s", out)
+			}
+		})
+	}
+	if v := r.Attr(slog.Any("err", leakyError{})).Value; v.Kind() != slog.KindString || v.String() != "boom" {
+		t.Errorf("Attr(error) = %v (%v), want string %q", v, v.Kind(), "boom")
 	}
 }
 
