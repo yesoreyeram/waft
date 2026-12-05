@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 )
 
 // Stream is a sequence of frame batches with one schema, for results too
-// large to hold at once. A paginated source yields one batch per page.
+// large to hold at once. A paginated source yields one batch per page. Every
+// batch has the same field names, in the same order, with the same kinds;
+// nullability may differ. [Collect] enforces this.
 type Stream = iter.Seq2[*Frame, error]
 
 // Concat appends frames into one frame. Schemas are merged by field name in
@@ -166,7 +169,10 @@ func convertValue(f *Field, r int, to Kind) (any, error) {
 // Collect reads a stream into one frame, applying limits. When a limit is
 // reached it stops reading and returns a frame marked [StatusTruncated].
 // When the stream yields an error, Collect returns the rows read so far
-// marked [StatusPartial], together with the error.
+// marked [StatusPartial], together with the error. A batch whose schema
+// differs from the first batch's (see [Stream]) stops the stream the same
+// way, with [ErrSchemaMismatch], so the limits always apply to the schema of
+// the result.
 //
 // Every batch is kept until the end, so besides its cells each batch counts
 // a fixed overhead plus the size of its reasons and lineage toward
@@ -183,6 +189,10 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 	for batch, err := range s {
 		if err != nil {
 			streamErr = err
+			break
+		}
+		if len(batches) > 0 && !sameShape(batches[0], batch) {
+			streamErr = fmt.Errorf("%w: batch %d", ErrSchemaMismatch, len(batches))
 			break
 		}
 		// Find how many rows fit both limits, then slice once. Compare with
@@ -233,6 +243,14 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 		m.Reasons = append(m.Reasons, Reason{Code: ReasonStreamError, Message: "the stream stopped with an error; rows read so far are kept"})
 	}
 	return out.WithMeta(m), streamErr
+}
+
+// sameShape reports whether a and b have the same field names, in the same
+// order, with the same kinds, so concatenating them adds or widens nothing.
+func sameShape(a, b *Frame) bool {
+	return slices.EqualFunc(a.fields, b.fields, func(x, y *Field) bool {
+		return x.name == y.name && x.typ.Kind == y.typ.Kind
+	})
 }
 
 // fitRows returns how many of the first n rows of f fit in max bytes. It

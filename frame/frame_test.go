@@ -1279,3 +1279,31 @@ func TestBuildKeepsTruncation(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectRejectsSchemaChange(t *testing.T) {
+	rows := func(n int) [][]any {
+		out := make([][]any, n)
+		for i := range out {
+			out[i] = []any{int64(i)}
+		}
+		return out
+	}
+	a := build(t, []frame.FieldDef{{Name: "a", Type: frame.NonNull(frame.Int64)}}, rows(1000))
+	b := build(t, []frame.FieldDef{{Name: "b", Type: frame.NonNull(frame.Int64)}}, rows(1000))
+	f := build(t, []frame.FieldDef{{Name: "a", Type: frame.NonNull(frame.Float64)}}, [][]any{{1.5}})
+	for name, second := range map[string]*frame.Frame{"other column": b, "other kind": f} {
+		t.Run(name, func(t *testing.T) {
+			const max = 18_128 // both batches fit by their own schemas
+			got, err := frame.Collect(stream([]*frame.Frame{a, second}, -1), frame.Limits{MaxBytes: max})
+			if !errors.Is(err, frame.ErrSchemaMismatch) {
+				t.Fatalf("err = %v, want ErrSchemaMismatch", err)
+			}
+			if got == nil || got.Len() != 1000 || got.Status() != frame.StatusPartial {
+				t.Fatalf("result = %v, want the first batch marked partial", got)
+			}
+			if got.Size() > max {
+				t.Errorf("Size() = %d exceeds MaxBytes %d", got.Size(), max)
+			}
+		})
+	}
+}

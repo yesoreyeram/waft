@@ -15,6 +15,9 @@ var (
 	ErrTruncated = errors.New("frame: limit reached, frame truncated")
 	// ErrBuilt reports use of a builder after Build.
 	ErrBuilt = errors.New("frame: builder already built")
+	// ErrSchemaMismatch reports a stream batch whose fields (names, order
+	// or kinds) differ from the first batch's.
+	ErrSchemaMismatch = errors.New("frame: stream batch schema differs from the first batch")
 )
 
 // Reason codes set by this package.
