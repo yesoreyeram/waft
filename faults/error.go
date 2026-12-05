@@ -106,13 +106,14 @@ func (e *Error) ErrorCode() string {
 	return e.Code
 }
 
-// ErrorCategory returns e's category as a string, or "" on a nil *Error.
-// See [Error.ErrorCode].
+// ErrorCategory returns e's category as a string, normalised like
+// [CategoryOf]: an empty or unknown category reads as "internal". It
+// returns "" on a nil *Error. See [Error.ErrorCode].
 func (e *Error) ErrorCategory() string {
 	if e == nil {
 		return ""
 	}
-	return string(e.Category)
+	return string(categoryOrInternal(e.Category))
 }
 
 // Unwrap returns the cause, so [errors.Is] and [errors.As] see through e.

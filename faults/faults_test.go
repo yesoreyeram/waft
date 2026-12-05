@@ -228,6 +228,12 @@ func TestAccessors(t *testing.T) {
 	if e.ErrorCode() != "connector.rate_limited" || e.ErrorCategory() != "limit" {
 		t.Errorf("accessors = %q, %q", e.ErrorCode(), e.ErrorCategory())
 	}
+	for _, c := range []faults.Category{"", "bogus"} {
+		e := &faults.Error{Code: "a.b", Category: c}
+		if got, want := e.ErrorCategory(), string(faults.CategoryOf(e)); got != want || got != "internal" {
+			t.Errorf("category %q: ErrorCategory = %q, CategoryOf = %q", c, got, want)
+		}
+	}
 	var typedNil *faults.Error
 	if typedNil.ErrorCode() != "" || typedNil.ErrorCategory() != "" {
 		t.Error("accessors on a nil *Error are not empty")
