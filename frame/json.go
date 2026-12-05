@@ -61,6 +61,7 @@ func (f *Frame) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	w := wireFrame{FrameVersion: FrameVersion, Name: f.name, Fields: make([]wireField, len(f.fields)), Meta: f.meta.wire()}
+	w.Meta.Stats.Bytes = 0 // the size of the frame the wire decodes to, summed below
 	for i, fd := range f.fields {
 		wf := wireField{Name: fd.name, Type: fd.typ.Kind.String(), Nullable: fd.typ.Nullable}
 		if fd.meta != (FieldMeta{}) {
@@ -77,6 +78,11 @@ func (f *Frame) MarshalJSON() ([]byte, error) {
 				return nil, fmt.Errorf("field %q row %d: %w", fd.name, r, err)
 			}
 			wf.Values[r] = raw
+			if fd.typ.Kind == JSON && !fd.IsNull(r) { // json cells decode as written
+				w.Meta.Stats.Bytes += cellSize(JSON, len(raw))
+			} else {
+				w.Meta.Stats.Bytes += fd.cellSize(r)
+			}
 		}
 		w.Fields[i] = wf
 	}
@@ -125,11 +131,9 @@ func marshalValue(k Kind, v any) (json.RawMessage, error) {
 	case Bytes:
 		return json.Marshal(base64.StdEncoding.EncodeToString(v.([]byte)))
 	case JSON:
-		var buf bytes.Buffer
-		if err := json.Compact(&buf, v.(json.RawMessage)); err != nil {
-			return nil, err
-		}
-		return buf.Bytes(), nil
+		// As json.Marshal writes it inside the frame: compacted, with <, >
+		// and & escaped. The decoded cell, and so stats.bytes, counts this.
+		return json.Marshal(v.(json.RawMessage))
 	}
 	return json.Marshal(v)
 }
@@ -217,6 +221,14 @@ func (f *Frame) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("%w: negative row count", ErrInvalid)
 		}
 		out.meta.Stats.Rows = w.Meta.Stats.Rows
+	}
+	// The library derives rows and bytes itself: wire values that disagree
+	// are rejected, never silently replaced.
+	if w.Meta.Stats.Rows != out.meta.Stats.Rows {
+		return fmt.Errorf("%w: meta.stats.rows does not match the field lengths", ErrInvalid)
+	}
+	if w.Meta.Stats.Bytes != out.meta.Stats.Bytes {
+		return fmt.Errorf("%w: meta.stats.bytes does not match the size of the cells", ErrInvalid)
 	}
 	out = out.WithMeta(w.Meta)
 	if err := out.Validate(); err != nil {

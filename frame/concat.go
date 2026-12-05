@@ -175,12 +175,14 @@ func convertValue(f *Field, r int, to Kind) (any, error) {
 // the result.
 //
 // Every batch is kept until the end, so besides its cells each batch counts
-// a fixed overhead plus the size of its metadata (reasons, lineage and
-// shape, with every string) toward MaxBytes. With MaxBytes set, a stream of
-// empty batches therefore stops too; with only MaxRows set, only rows are
-// bounded. If even the first batch's metadata is over MaxBytes, the result
-// keeps that batch's name and schema, without rows, reasons, lineage or
-// shape. The metadata size is not part of the result's [Frame.Size].
+// a fixed overhead plus the size of its name, schema (field names and
+// metadata) and metadata (reasons, lineage and shape, with every string)
+// toward MaxBytes. With MaxBytes set, a stream of empty batches therefore
+// stops too; with only MaxRows set, only rows are bounded. If the first
+// batch alone is over MaxBytes, the result keeps that batch's name and
+// schema, without rows, reasons, lineage or shape, or, when the name and
+// schema are over MaxBytes too, no fields at all. A rejected batch is never
+// copied. The overhead is not part of the result's [Frame.Size].
 func Collect(s Stream, limits Limits) (*Frame, error) {
 	var batches []*Frame
 	var rows int
@@ -204,11 +206,11 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 			n = limits.MaxRows - rows
 			truncated = ReasonRowCap
 		}
-		overhead := batch.meta.size()
+		overhead := batch.overhead()
 		if limits.MaxBytes > 0 && overhead > limits.MaxBytes-bytes {
 			truncated = ReasonByteCap
 			if len(batches) == 0 {
-				batches = append(batches, schemaOnly(batch))
+				batches = append(batches, schemaOnly(batch, limits.MaxBytes))
 			}
 			break
 		}
@@ -251,12 +253,18 @@ func Collect(s Stream, limits Limits) (*Frame, error) {
 }
 
 // schemaOnly returns f without rows or variable-length metadata (reasons,
-// lineage, shape): what [Collect] keeps of a first batch whose metadata
-// alone is over the byte budget.
-func schemaOnly(f *Frame) *Frame {
-	m := f.Meta()
+// lineage, shape): what [Collect] keeps of a first batch whose overhead is
+// over the byte budget max. If even the name and schema are over max, it
+// keeps neither. The metadata is stripped before anything is copied, so the
+// rejected parts are never allocated again.
+func schemaOnly(f *Frame, max int64) *Frame {
+	m := f.meta
 	m.Reasons, m.Lineage, m.Shape = nil, nil, ""
-	return f.Slice(0, 0).WithMeta(m)
+	out := &Frame{name: f.name, fields: f.fields, meta: m}
+	if out.overhead() > max {
+		out = &Frame{meta: m}
+	}
+	return out.Slice(0, 0)
 }
 
 // sameShape reports whether a and b have the same field names, in the same

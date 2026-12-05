@@ -521,9 +521,10 @@ func TestCollect(t *testing.T) {
 		}
 	})
 	t.Run("byte cap", func(t *testing.T) {
-		// The first batch costs 64 bytes of overhead plus 18 of cells; the
-		// second's overhead no longer fits.
-		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{MaxBytes: 100})
+		// The first batch costs 129 bytes of overhead (64 for the batch, 64
+		// + 1 for field "n") plus 18 of cells; the second's overhead no
+		// longer fits.
+		f, err := frame.Collect(stream(batches(t), -1), frame.Limits{MaxBytes: 200})
 		if err != nil || f.Len() != 2 || f.Status() != frame.StatusTruncated {
 			t.Fatalf("Len=%d status=%s err=%v", f.Len(), f.Status(), err)
 		}
@@ -684,8 +685,8 @@ func FuzzJSONRoundTrip(f *testing.F) {
 	f.Add(data)
 	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}}`))
 	f.Add([]byte(invalidUTF8String))
-	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"s":"<>&"}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`))
-	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"t","type":"time","values":["9999-12-31T23:59:59-23:59"]}],"meta":{"status":"stale","reasons":[{"code":"\ufffd"}],"stats":{"rows":1,"bytes":0},"lineage":[{"fetchedAt":"0000-01-01T00:00:00+23:59"}],"asOf":"2026-01-01T00:00:00+00:01","shape":"x"}} `))
+	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"s":"<>&"}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":36}}}`))
+	f.Add([]byte(`{"frameVersion":1,"fields":[{"name":"t","type":"time","values":["9999-12-31T23:59:59-23:59"]}],"meta":{"status":"stale","reasons":[{"code":"\ufffd"}],"stats":{"rows":1,"bytes":25},"lineage":[{"fetchedAt":"0000-01-01T00:00:00+23:59"}],"asOf":"2026-01-01T00:00:00+00:01","shape":"x"}} `))
 	f.Add([]byte(`{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":0,"bytes":0}}} {}`))
 	f.Add([]byte(wire("string", `["\ud800","\ud83d\ude00","\ufffd"]`, `"status":"complete","stats":{"rows":3,"bytes":0}`)))
 	f.Add([]byte(wire("json", `[{"\udc00":"\ud800A"}]`, okMeta)))
@@ -1041,7 +1042,7 @@ func TestCollectByteCapSlicesOnce(t *testing.T) {
 		return after.Mallocs - before.Mallocs
 	}
 	byRows := collect(frame.Limits{MaxRows: 999})
-	byBytes := collect(frame.Limits{MaxBytes: 9*999 + 64}) // 64: the batch overhead Collect counts
+	byBytes := collect(frame.Limits{MaxBytes: 9*999 + 129}) // 129: the overhead Collect counts for the batch and field "n"
 	// Finding the cut-off must not copy the batch again and again.
 	if byBytes > byRows+50 {
 		t.Errorf("byte cap made %d allocations, row cap %d", byBytes, byRows)
@@ -1439,7 +1440,7 @@ func TestCollectAppliesBothLimitsBeforeCopying(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	got, _ := frame.Collect(stream([]*frame.Frame{big}, -1), frame.Limits{MaxRows: 500_000, MaxBytes: 100})
+	got, _ := frame.Collect(stream([]*frame.Frame{big}, -1), frame.Limits{MaxRows: 500_000, MaxBytes: 160}) // 129 of overhead, 25 per row
 	runtime.ReadMemStats(&after)
 	if got.Len() != 1 || got.Status() != frame.StatusTruncated {
 		t.Fatalf("Len=%d status=%s", got.Len(), got.Status())
@@ -1542,7 +1543,8 @@ func TestCollectKeepsSchemaWhenFirstBatchOverBudget(t *testing.T) {
 	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64), Meta: frame.FieldMeta{Unit: "ms"}}}
 	batch := build(t, defs, [][]any{{int64(1)}}, frame.WithName("orders")).
 		WithMeta(frame.Meta{Status: frame.StatusStale, Lineage: []frame.Source{{Connector: "api"}}})
-	got, err := frame.Collect(stream([]*frame.Frame{batch}, -1), frame.Limits{MaxBytes: 63})
+	// The name and schema cost 64 + 6 + 64 + 1 + 2 = 137 bytes, the lineage 67.
+	got, err := frame.Collect(stream([]*frame.Frame{batch}, -1), frame.Limits{MaxBytes: 150})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1554,6 +1556,15 @@ func TestCollectKeepsSchemaWhenFirstBatchOverBudget(t *testing.T) {
 	}
 	if l := got.Meta().Lineage; len(l) != 0 {
 		t.Errorf("lineage = %v, want none", l)
+	}
+
+	// With the name and schema over budget too, neither is kept.
+	got, err = frame.Collect(stream([]*frame.Frame{batch}, -1), frame.Limits{MaxBytes: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name() != "" || len(got.Schema()) != 0 || got.Len() != 0 || got.Status() != frame.StatusTruncated {
+		t.Errorf("got name=%q schema=%v len=%d status=%s", got.Name(), got.Schema(), got.Len(), got.Status())
 	}
 }
 
@@ -1586,6 +1597,10 @@ func TestUnmarshalErrorsHideInputValues(t *testing.T) {
 		"surrogate in key":      `{"frameVersion":1,"` + secret + `\ud800":1}`,
 		"surrogate in cell":     field("string", `["`+secret+`\ud800"]`),
 		"null status":           meta(`"status":null,"stats":{"rows":0,"bytes":0}`),
+		"rows mismatch":         field("int64", `[1]`),
+		"rows in range":         strings.Replace(field("int64", `[1]`), `"rows":0`, `"rows":4111111111`, 1),
+		"bytes mismatch":        strings.Replace(field("int64", `[]`), `"bytes":0`, `"bytes":4111111111`, 1),
+		"zero-column bytes":     meta(`"status":"complete","stats":{"rows":0,"bytes":4111111111}`),
 	}
 	for name, in := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1607,7 +1622,8 @@ func wire(typ, values, meta string) string {
 	return `{"frameVersion":1,"fields":[{"name":"a","type":"` + typ + `","nullable":true,"values":` + values + `}],"meta":{` + meta + `}}`
 }
 
-const okMeta = `"status":"complete","stats":{"rows":1,"bytes":0}`
+// okMeta is the metadata of a frame holding one null string cell.
+const okMeta = `"status":"complete","stats":{"rows":1,"bytes":17}`
 
 func TestUnmarshalRejectsLoneSurrogates(t *testing.T) {
 	tests := map[string]string{
@@ -1638,7 +1654,7 @@ func TestUnmarshalRejectsLoneSurrogates(t *testing.T) {
 	// A valid pair is one character, in any case; an escaped backslash
 	// starts no escape.
 	var f frame.Frame
-	in := wire("string", `["\ud83d\uDE00","\\ud800"]`, `"status":"complete","stats":{"rows":2,"bytes":0}`)
+	in := wire("string", `["\ud83d\uDE00","\\ud800"]`, `"status":"complete","stats":{"rows":2,"bytes":44}`)
 	if err := json.Unmarshal([]byte(in), &f); err != nil {
 		t.Fatal(err)
 	}
@@ -1712,7 +1728,7 @@ func TestUnmarshalRequiresFieldsAndRejectsNull(t *testing.T) {
 
 	// Null cells, and nulls inside json cells, are allowed.
 	var f frame.Frame
-	in := `{"frameVersion":1,"fields":[{"name":"j","type":"json","nullable":true,"missing":[1],"values":[{"k":null},null]}],"meta":{"status":"complete","stats":{"rows":2,"bytes":0}}}`
+	in := `{"frameVersion":1,"fields":[{"name":"j","type":"json","nullable":true,"missing":[1],"values":[{"k":null},null]}],"meta":{"status":"complete","stats":{"rows":2,"bytes":60}}}`
 	if err := json.Unmarshal([]byte(in), &f); err != nil {
 		t.Fatal(err)
 	}
@@ -1745,7 +1761,7 @@ func TestUnmarshalRejectsDuplicateAndCaseMismatchedKeys(t *testing.T) {
 
 	// Inside a json cell, keys are data and are kept as written.
 	var f frame.Frame
-	in := `{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"k":1,"k":2,"K":3}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":0}}}`
+	in := `{"frameVersion":1,"fields":[{"name":"j","type":"json","values":[{"k":1,"k":2,"K":3}]}],"meta":{"status":"complete","stats":{"rows":1,"bytes":44}}}`
 	if err := json.Unmarshal([]byte(in), &f); err != nil {
 		t.Fatal(err)
 	}
@@ -1826,5 +1842,116 @@ func TestCollectCountsShape(t *testing.T) {
 	}
 	if s := got.Meta().Shape; len(s) > 128 || got.Status() != frame.StatusTruncated {
 		t.Errorf("kept a shape of %d bytes, status %s", len(s), got.Status())
+	}
+}
+
+func TestUnmarshalChecksStats(t *testing.T) {
+	// One non-null int64 cell: 1 row of 8 + 1 bytes.
+	one := func(rows, bytes string) string {
+		return `{"frameVersion":1,"fields":[{"name":"a","type":"int64","values":[7]}],"meta":{"status":"complete","stats":{"rows":` + rows + `,"bytes":` + bytes + `}}}`
+	}
+	none := func(rows, bytes string) string {
+		return `{"frameVersion":1,"fields":[],"meta":{"status":"complete","stats":{"rows":` + rows + `,"bytes":` + bytes + `}}}`
+	}
+	for name, in := range map[string]string{"one": one("1", "9"), "none": none("3", "0")} {
+		var f frame.Frame
+		if err := json.Unmarshal([]byte(in), &f); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	tests := map[string]string{
+		"rows -1":         one("-1", "9"),
+		"rows 0":          one("0", "9"),
+		"rows 2":          one("2", "9"),
+		"bytes 0":         one("1", "0"),
+		"bytes 10":        one("1", "10"),
+		"bytes -9":        one("1", "-9"),
+		"no fields bytes": none("3", "1"),
+		"no fields rows":  none("-1", "0"),
+	}
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			var f frame.Frame
+			if err := json.Unmarshal([]byte(in), &f); !errors.Is(err, frame.ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
+// TestMarshalWritesDecodedSize checks that stats.bytes on the wire is the
+// size of the frame it decodes to, which counts json cells as written:
+// compacted, with <, > and & escaped.
+func TestMarshalWritesDecodedSize(t *testing.T) {
+	f := build(t, []frame.FieldDef{{Name: "j", Type: frame.NonNull(frame.JSON)}}, [][]any{{json.RawMessage(`{ "a" : "<&>" }`)}})
+	data, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back frame.Frame
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatalf("%v\n%s", err, data)
+	}
+	again, _ := json.Marshal(&back)
+	if !bytes.Equal(again, data) {
+		t.Errorf("second encoding differs:\n%s\n%s", data, again)
+	}
+}
+
+// schemaVariants returns frames with one huge string in the name, a field
+// name or each string of the field metadata.
+func schemaVariants(t *testing.T) map[string]*frame.Frame {
+	big := strings.Repeat("x", 1<<20)
+	out := map[string]*frame.Frame{
+		"name":       build(t, []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}, nil, frame.WithName(big)),
+		"field name": build(t, []frame.FieldDef{{Name: big, Type: frame.NonNull(frame.Int64)}}, nil),
+	}
+	typ := reflect.TypeFor[frame.FieldMeta]()
+	for i := range typ.NumField() {
+		var m frame.FieldMeta
+		reflect.ValueOf(&m).Elem().Field(i).SetString(big)
+		out["field meta "+typ.Field(i).Name] = build(t, []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64), Meta: m}}, nil)
+	}
+	return out
+}
+
+func TestCollectCountsNameAndSchema(t *testing.T) {
+	const maxBytes = 4096
+	for name, batch := range schemaVariants(t) {
+		got, err := frame.Collect(stream([]*frame.Frame{batch}, -1), frame.Limits{MaxBytes: maxBytes})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		enc, _ := json.Marshal(got)
+		if len(enc) > maxBytes || got.Status() != frame.StatusTruncated {
+			t.Errorf("%s: kept %d bytes of JSON, status %s; want at most %d, truncated", name, len(enc), got.Status(), maxBytes)
+		}
+	}
+}
+
+func TestCollectRejectingMetaAllocatesLittle(t *testing.T) {
+	const n = 1 << 16
+	m := frame.Meta{Reasons: make([]frame.Reason, n), Lineage: make([]frame.Source, n)}
+	for i := range m.Lineage {
+		m.Lineage[i].Connector = fmt.Sprint(i) // distinct, so a merge would keep each
+	}
+	defs := []frame.FieldDef{{Name: "n", Type: frame.NonNull(frame.Int64)}}
+	batches := map[string]*frame.Frame{
+		"meta":   build(t, defs, nil).WithMeta(m),
+		"schema": schemaVariants(t)["name"],
+	}
+	for name, batch := range batches {
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				got, _ := frame.Collect(stream([]*frame.Frame{batch}, -1), frame.Limits{MaxBytes: 1024})
+				if got.Status() != frame.StatusTruncated {
+					b.Fatalf("status = %s", got.Status())
+				}
+			}
+		})
+		if got := res.AllocedBytesPerOp(); got > 16<<10 {
+			t.Errorf("%s: rejecting the batch allocated %d bytes per Collect", name, got)
+		}
 	}
 }

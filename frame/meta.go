@@ -214,20 +214,29 @@ func (m Meta) clone() Meta {
 	return m
 }
 
-// metaOverhead is the fixed size [Collect] counts for each batch it keeps.
-const metaOverhead = 64
+// entryOverhead is the fixed size [Collect] counts for each batch, field,
+// reason and source.
+const entryOverhead = 64
 
-// size estimates the memory m holds, for [Collect]'s byte budget: a fixed
-// overhead, the shape, and each reason and source with its strings. It is
-// the one place that sizes metadata: every string and slice of Meta must be
-// counted here.
-func (m Meta) size() int64 {
-	n := int64(metaOverhead + len(m.Shape))
+// overhead estimates the memory f holds besides its cells, for [Collect]'s
+// byte budget: a fixed overhead, the frame name, each field with its name
+// and metadata strings (its type is in the fixed part), and the metadata:
+// the shape and each reason and source with its strings. It is the one
+// place that sizes a batch: every string and slice of Frame, FieldMeta and
+// Meta must be counted here. It does not allocate.
+func (f *Frame) overhead() int64 {
+	m := f.meta
+	n := int64(entryOverhead + len(f.name) + len(m.Shape))
+	for _, fd := range f.fields {
+		fm := fd.meta
+		n += int64(entryOverhead + len(fd.name) + len(fm.Unit) + len(fm.Role) + len(fm.Entity) +
+			len(fm.Classification) + len(fm.DisplayName) + len(fm.Origin))
+	}
 	for _, r := range m.Reasons {
-		n += int64(metaOverhead + len(r.Code) + len(r.Message) + len(r.Node))
+		n += int64(entryOverhead + len(r.Code) + len(r.Message) + len(r.Node))
 	}
 	for _, s := range m.Lineage {
-		n += int64(metaOverhead + len(s.Connector) + len(s.Version) + len(s.Operation) + len(s.CredentialID))
+		n += int64(entryOverhead + len(s.Connector) + len(s.Version) + len(s.Operation) + len(s.CredentialID))
 	}
 	return n
 }
