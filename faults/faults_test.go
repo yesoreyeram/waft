@@ -239,6 +239,22 @@ func TestAccessors(t *testing.T) {
 	} = e
 }
 
+func TestCopiesDoNotShareAttrs(t *testing.T) {
+	tmpl := faults.New(faults.Limit, "connector.rate_limited", "").
+		WithAttrs(slog.String("connector", "github"))
+	copies := []*faults.Error{
+		tmpl.WithDetail("d"),
+		tmpl.WithCause(io.EOF),
+		tmpl.WithAttrs(slog.Int("n", 1)),
+	}
+	for i, c := range copies {
+		c.Attrs[0] = slog.String("connector", "changed")
+		if got := tmpl.Attrs[0].Value.String(); got != "github" {
+			t.Fatalf("copy %d changed the template: %q", i, got)
+		}
+	}
+}
+
 func TestPublicMessageNeverLeaks(t *testing.T) {
 	const secret = "token=s3cr3t"
 	errs := []error{

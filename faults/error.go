@@ -49,22 +49,30 @@ func Wrap(cause error, category Category, code, message string) *Error {
 
 // WithDetail returns a copy of e with Detail set to detail.
 func (e *Error) WithDetail(detail string) *Error {
-	c := *e
+	c := e.clone()
 	c.Detail = detail
-	return &c
+	return c
 }
 
 // WithCause returns a copy of e with Cause set to cause.
 func (e *Error) WithCause(cause error) *Error {
-	c := *e
+	c := e.clone()
 	c.Cause = cause
-	return &c
+	return c
 }
 
 // WithAttrs returns a copy of e with attrs appended to its Attrs.
 func (e *Error) WithAttrs(attrs ...slog.Attr) *Error {
+	c := e.clone()
+	c.Attrs = append(c.Attrs, attrs...)
+	return c
+}
+
+// clone returns a copy of e that shares no Attrs backing array with it, so
+// changing the copy can never change a template error or its siblings.
+func (e *Error) clone() *Error {
 	c := *e
-	c.Attrs = slices.Concat(e.Attrs, attrs)
+	c.Attrs = slices.Clone(e.Attrs)
 	return &c
 }
 
