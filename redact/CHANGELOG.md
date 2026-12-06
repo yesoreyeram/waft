@@ -86,3 +86,27 @@ All notable changes to this module are documented here. The format follows
   that panics, as one may for a typed nil pointer, yields the mask, with no
   panic message or stack trace.
 - `Redactor.Error` writes the error with the bounded formatter, like logged errors, so an `errors.Join` tree with shared branches costs one visit per error instead of expanding every branch. A map whose distinct keys compare equal (NaN keys) is masked instead of being written in random iteration order, so hashes of sensitive values are deterministic.
+- Every place where work or memory grows with the input is charged to the
+  shared budget before it is done, and fails closed:
+  - Copying a group no longer allocates the whole group up front: the
+    redacted copy grows one visited attribute at a time (the zero `Attr`
+    costs a visit too), and once the budget is spent the rest of a group,
+    record or `WithAttrs` call is replaced with one `[redacted]=[redacted]`
+    attribute instead of a masked copy of every attribute left. A
+    10,000-attribute group that holds itself made 1,010,000 attributes;
+    it now makes about 10,000. An attribute or formatted value too deep
+    to look into costs a visit too.
+  - A `LogValue` call costs one more visit per KiB its value receiver
+    copies, as `Error` and `String` calls did, also through a pointer.
+  - Each KiB of an attribute key, of a string value redacted, and of
+    formatted text costs one more visit, so one long string shared by many
+    attributes is not scanned again for each of them; a key or string that
+    costs more than the visits left has its value masked.
+  - Reading a map entry, which copies its key and value, costs one more
+    visit per KiB of the entry, charged for the whole map before any entry
+    is read.
+  - The cost of sorting map keys is found once per key type, in time
+    linear in the types it is made of; a key type of many levels of
+    two-field structs, with 2^n leaves but no bytes, used to be walked
+    leaf by leaf. Counting the values held by interface keys stops at the
+    100 levels that comparing keys looks at.

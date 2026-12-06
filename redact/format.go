@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // maxFormatLen is the length of text that one formatted value may reach. A
@@ -23,6 +24,7 @@ var (
 	stringerType  = reflect.TypeFor[fmt.Stringer]()
 	slogValueType = reflect.TypeFor[slog.Value]()
 	slogAttrType  = reflect.TypeFor[slog.Attr]()
+	logValuerType = reflect.TypeFor[slog.LogValuer]()
 	bigIntType    = reflect.TypeFor[*big.Int]()
 	bigRatType    = reflect.TypeFor[*big.Rat]()
 	netIPType     = reflect.TypeFor[net.IP]()
@@ -63,18 +65,23 @@ var (
 //   - a pointer, map or slice already being written further up the same
 //     path (a cycle);
 //   - a value deeper than maxDepth, or reached after budget b runs out.
-//     Each value written uses one visit, and so does each Error, String
-//     and LogValue call. A method called on a value larger than 1 KiB,
-//     which copies it, uses one more visit for each KiB;
-//   - a map whose keys cost more to sort than the visits left, masked as
-//     a whole: a map with more entries than that, or whose keys are arrays,
+//     Each value reached uses one visit, a masked one too, and so does
+//     each Error, String and LogValue call. A method called on a value
+//     larger than 1 KiB, which copies it, uses one more visit for each
+//     KiB, and so does each KiB of text written;
+//   - a map whose entries cost more to copy and sort than the visits
+//     left, masked as a whole: a map with more entries than that, whose
+//     keys and values are large (reading an entry copies its key and
+//     value: one visit per KiB of each entry), or whose keys are arrays,
 //     structs or interfaces holding more values in all than that (each key
 //     costs one visit for each value past its first that comparing it may
-//     look at; a map[[1000000]byte]T is masked);
+//     look at; a map[[1000000]byte]T is masked). The cost of a key type
+//     is found once per type, in time linear in the types it is made of;
 //   - a write that would take the text past maxFormatLen (a long string,
-//     map key or Error or String result), and everything after it. The
-//     write is masked before it is copied. A *big.Int or *big.Rat, or a
-//     net.IP, whose text would not fit is masked without calling String.
+//     map key or Error or String result), or cost more visits than are
+//     left, and everything after it. The write is masked before it is
+//     copied. A *big.Int or *big.Rat, or a net.IP, whose text would not
+//     fit is masked without calling String.
 //
 // The formatter cannot bound user code: an Error, String or LogValue
 // method that never returns, that recurses without end, or that builds a
@@ -118,10 +125,13 @@ func (f *formatter) mask() {
 	f.cut = true
 }
 
-// fits reports whether n more bytes of text fit in maxFormatLen. If not, it
-// writes the mask, and every later write is masked too.
+// fits reports whether n more bytes of text fit in maxFormatLen, and
+// whether the budget has the visits that copying them costs (see
+// [textCost]). If not, it writes the mask, and every later write is masked
+// too. It is checked before text whose length is known is made, so that
+// text which would not fit is not made at all.
 func (f *formatter) fits(n int) bool {
-	if f.full || n > maxFormatLen-len(f.buf) {
+	if f.full || n > maxFormatLen-len(f.buf) || textCost(n) > f.b.left {
 		f.full = true
 		f.mask()
 		return false
@@ -129,11 +139,21 @@ func (f *formatter) fits(n int) bool {
 	return true
 }
 
-// write appends s, or the mask if s does not fit. Every write of text whose
-// length depends on the value (strings, keys, names, numbers and method
-// results) goes through it or writeBytes; only fixed punctuation does not.
+// textCost is the number of visits that copying n bytes of text costs on
+// top of the visit of the value that holds them: one for each whole KiB.
+// So text shared by many values, such as a long string that a thousand
+// fields hold, is charged each time it is copied, not only once for each
+// value.
+func textCost(n int) int { return n >> 10 }
+
+// write appends s, or the mask if s does not fit in the text or the
+// budget, and uses up the visits that copying it costs. Every write of
+// text whose length depends on the value (strings, keys, names, numbers
+// and method results) goes through it or writeBytes; only fixed
+// punctuation does not.
 func (f *formatter) write(s string) {
 	if f.fits(len(s)) {
+		f.b.left -= textCost(len(s))
 		f.buf = append(f.buf, s...)
 	}
 }
@@ -141,6 +161,7 @@ func (f *formatter) write(s string) {
 // writeBytes is write for a byte slice.
 func (f *formatter) writeBytes(p []byte) {
 	if f.fits(len(p)) {
+		f.b.left -= textCost(len(p))
 		f.buf = append(f.buf, p...)
 	}
 }
@@ -152,9 +173,11 @@ func (f *formatter) spent() bool {
 }
 
 // enter uses up one visit for a value at depth, or reports false, having
-// written the mask, if the value may not be looked into.
+// written the mask, if the value may not be looked into. A value too deep
+// to look into uses up its visit too, so that a wide value below the
+// depth limit costs as much as it writes.
 func (f *formatter) enter(depth int) bool {
-	if depth > maxDepth || f.spent() || !f.b.take() {
+	if f.spent() || !f.b.take() || depth > maxDepth {
 		f.mask()
 		return false
 	}
@@ -413,9 +436,17 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 		f.mask() // too many entries to sort and write: mask it whole
 		return
 	}
+	// Reading an entry copies its key and value: charge one visit per KiB
+	// for every entry, before any is copied.
+	kt, et := v.Type().Key(), v.Type().Elem()
+	perEntry := int(min((kt.Size()+et.Size())>>10, maxVisits+1))
+	if !f.b.takeN(min(n*perEntry, f.b.left+1)) {
+		f.mask()
+		return
+	}
 	// Keys of a type without interfaces all cost the same: check before
 	// copying any of them.
-	static := typeCost(v.Type().Key(), f.b.left+1)
+	static := typeCost(kt, f.b.left+1)
 	if static >= 0 && !f.b.takeN(min(n*(static-1), f.b.left+1)) {
 		f.mask()
 		return
@@ -465,38 +496,85 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 // a channel (a string is compared as one value, its bytes by memory
 // comparison), and the sum over the elements or fields of an array or
 // struct, at least one.
-// Past limit it returns limit+1. It returns -1 if t holds an interface,
-// whose cost depends on the value: see [keyCost].
+// Past limit, which must be at most maxVisits+1, it returns limit+1. It
+// returns -1 if t holds an interface, whose cost depends on the value (see
+// [keyCost]), and the rest of t costs no more than limit.
+//
+// It takes time linear in the distinct types that t is made of, not in
+// its values: the cost of each type is found once and kept (see
+// [staticCost]), so a key type of 60 levels of two-field structs, which
+// has 2^60 leaves, costs 60 steps.
 func typeCost(t reflect.Type, limit int) int {
+	c := staticCost(t)
+	switch {
+	case c.cost > limit:
+		return limit + 1
+	case c.iface:
+		return -1
+	}
+	return c.cost
+}
+
+// typeInfo is what [staticCost] finds for a type.
+type typeInfo struct {
+	// cost is the number of values that comparing two values of the type
+	// may look at, counting an interface as one, and at most maxCost.
+	cost int
+	// iface reports whether the type holds an interface. It may be false
+	// when cost is maxCost: the walk stops there.
+	iface bool
+}
+
+// maxCost is where [staticCost] stops counting: more than any limit that
+// [typeCost] is given.
+const maxCost = maxVisits + 2
+
+// typeInfos holds the typeInfo of every type that [staticCost] has seen.
+// It grows with the distinct types logged, as reflect's own caches do.
+var typeInfos sync.Map // reflect.Type -> typeInfo
+
+// staticCost returns the typeInfo of t. It is found once per type, from
+// the typeInfo of the types t is made of, and the walk over the fields of
+// a struct stops once the sum reaches maxCost.
+func staticCost(t reflect.Type) typeInfo {
+	if c, ok := typeInfos.Load(t); ok {
+		return c.(typeInfo)
+	}
+	c := typeInfo{cost: 1}
 	switch t.Kind() {
 	case reflect.Interface:
-		return -1
+		c.iface = true
 	case reflect.Array:
-		if t.Len() == 0 {
-			return 1
+		if t.Len() > 0 {
+			e := staticCost(t.Elem())
+			c = typeInfo{min(e.cost*min(t.Len(), maxCost), maxCost), e.iface}
 		}
-		c := typeCost(t.Elem(), limit)
-		if c < 0 {
-			return -1
-		}
-		return min(c*min(t.Len(), limit+1), limit+1)
 	case reflect.Struct:
 		sum := 0
-		for i := range t.NumField() {
-			c := typeCost(t.Field(i).Type, limit)
-			if c < 0 {
-				return -1
-			}
-			sum = min(sum+c, limit+1)
+		for i := 0; i < t.NumField() && sum < maxCost; i++ {
+			e := staticCost(t.Field(i).Type)
+			sum = min(sum+e.cost, maxCost)
+			c.iface = c.iface || e.iface
 		}
-		return max(sum, 1)
+		c.cost = max(sum, 1)
 	}
-	return 1
+	typeInfos.Store(t, c)
+	return c
 }
 
 // keyCost is [typeCost] for the key k, whose type may hold interfaces: it
-// looks at the values they hold, stopping past limit.
+// looks at the values they hold, stopping past limit, and, as
+// [compareKeys] does, below maxDepth levels of nesting, so a key that
+// holds a long chain of interfaces costs no more than the levels compared.
+// It takes time linear in the values it counts.
 func keyCost(k reflect.Value, limit int) int {
+	return keyCostAt(k, limit, 0)
+}
+
+func keyCostAt(k reflect.Value, limit, depth int) int {
+	if depth > maxDepth {
+		return 1
+	}
 	if c := typeCost(k.Type(), limit); c >= 0 {
 		return c
 	}
@@ -505,17 +583,17 @@ func keyCost(k reflect.Value, limit int) int {
 		if k.IsNil() {
 			return 1
 		}
-		return keyCost(k.Elem(), limit)
+		return keyCostAt(k.Elem(), limit, depth+1)
 	case reflect.Array:
 		sum := 0
 		for i := 0; i < k.Len() && sum <= limit; i++ {
-			sum += keyCost(k.Index(i), limit)
+			sum += keyCostAt(k.Index(i), limit, depth+1)
 		}
 		return min(max(sum, 1), limit+1)
 	case reflect.Struct:
 		sum := 0
 		for i := 0; i < k.NumField() && sum <= limit; i++ {
-			sum += keyCost(k.Field(i), limit)
+			sum += keyCostAt(k.Field(i), limit, depth+1)
 		}
 		return min(max(sum, 1), limit+1)
 	}

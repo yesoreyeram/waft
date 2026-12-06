@@ -2,7 +2,10 @@ package redact
 
 import (
 	"context"
+	"iter"
 	"log/slog"
+	"reflect"
+	"slices"
 )
 
 // Attr returns a redacted copy of a; a itself is not changed. It resolves
@@ -51,19 +54,28 @@ import (
 // passed on unchanged, even under a sensitive key: they hold no data.
 //
 // The traversal is bounded, so a LogValuer that returns itself, a map
-// that holds itself, or very deep or wide values, cannot make it run
-// without end. Each call has one budget, shared by every nested group,
-// LogValue call and formatted value: at most 100 levels of groups,
-// LogValuers and nested values on any path, and at most 10,000
-// attributes, LogValue calls and formatted values (each element, field,
-// map entry and method call counts, a method call on a value over 1 KiB
-// one more per KiB it copies, and sorting a map one more per key value
-// past the first that comparing keys may look at) in all, and at most
-// 1 MiB of text for one formatted value. An attribute reached after the
-// budget runs out keeps its key, and its value is replaced with the mask;
-// inside a formatted value, the rest of the value is. A string, key or
-// method result that would take a formatted value past 1 MiB is masked
-// before it is copied, and so is the rest of that value.
+// that holds itself, or very deep, wide or shared values, cannot make it
+// run without end, or do or allocate much more than the budget allows.
+// Each call has one budget, shared by every nested group, LogValue call
+// and formatted value: at most 100 levels of groups, LogValuers and nested
+// values on any path, and at most 10,000 visits in all, and at most 1 MiB
+// of text for one formatted value. Each attribute (the zero Attr
+// included), LogValue call and formatted value (each element, field, map
+// entry and method call) is a visit, and so is a value too deep to look
+// into. Work that grows with the input is charged before it is done: a
+// LogValue, Error or String call on a value over 1 KiB costs one more
+// visit per KiB it copies; each KiB of a key, of a string redacted and of
+// formatted text, and of the key and value of a map entry read, one
+// more; and sorting a map one more per key value past the first that
+// comparing keys may look at. An attribute reached after the budget runs
+// out is not copied: the rest of its group (or record, or WithAttrs call)
+// is replaced with one attribute whose key and value are [Mask]. An
+// attribute whose key or string value costs more than the visits left
+// keeps its key, and its value is replaced with the mask; inside a
+// formatted value, the rest of the value is. A string, key or method
+// result that would take a formatted value past 1 MiB, or past the
+// budget, is masked before it is copied, and so is the rest of that
+// value.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 	b := budget{left: maxVisits}
 	return r.attr(a, &b, 0)
@@ -75,9 +87,11 @@ func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 const maxDepth = 100
 
 // maxVisits is the number of attributes, LogValue calls and formatted
-// values (elements, fields, map entries, Error and String calls) that one call
-// to [Redactor.Attr], or one [Handler.Handle] or [Handler.WithAttrs] call,
-// visits. Values reached after that are masked.
+// values (elements, fields, map entries, Error and String calls) that one
+// call to [Redactor.Attr], or one [Handler.Handle] or [Handler.WithAttrs]
+// call, visits; work that grows with the size of a value (text, and large
+// values copied) costs one more visit per KiB. Values reached after that
+// are masked.
 const maxVisits = 10_000
 
 // budget bounds one traversal: one is made per top-level call (Attr,
@@ -100,7 +114,9 @@ func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	if depth > maxDepth || !b.take() {
+	// Checking the key reads all of it: charge it like any other text.
+	// An attribute too deep to look into uses up its visit too.
+	if !b.take() || depth > maxDepth || !b.takeN(textCost(len(a.Key))) {
 		return slog.String(a.Key, Mask)
 	}
 	v, depth, _ := resolve(a.Value, b, depth)
@@ -118,17 +134,21 @@ func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
 func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 	switch v.Kind() {
 	case slog.KindString:
+		// Redacting a string reads all of it: charge it before, so that
+		// one long string shared by many attributes is not read again
+		// for each of them past the budget.
 		s := v.String()
+		if !b.takeN(textCost(len(s))) {
+			return slog.StringValue(Mask)
+		}
 		if red := r.String(s); red != s {
 			return slog.StringValue(red)
 		}
 	case slog.KindGroup:
 		group := v.Group()
-		out := make([]slog.Attr, len(group))
-		for i, a := range group {
-			out[i] = r.attr(a, b, depth+1)
-		}
-		return slog.GroupValue(out...)
+		return slog.GroupValue(redactAttrs(slices.Values(group), len(group), b, func(a slog.Attr) slog.Attr {
+			return r.attr(a, b, depth+1)
+		})...)
 	case slog.KindAny:
 		if _, ok := v.Any().(error); ok {
 			// Always pass on the checked message: the next handler
@@ -150,6 +170,34 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		return slog.StringValue(s)
 	}
 	return v
+}
+
+// restAttr stands for the attributes of a group, record or WithAttrs call
+// that are left once the budget is spent: they are not copied or looked
+// into.
+var restAttr = slog.String(Mask, Mask)
+
+// redactAttrs returns the n attributes of seq redacted with redact, using
+// up budget b. Every attribute uses at least one visit, the zero Attr
+// included, and the result grows as attributes are redacted, never sized
+// by n beyond the visits left: a wide group shared by many attributes, or
+// holding itself, is not copied whole each time it is reached. Once the
+// budget is spent, the attributes left are replaced with one restAttr.
+func redactAttrs(seq iter.Seq[slog.Attr], n int, b *budget, redact func(slog.Attr) slog.Attr) []slog.Attr {
+	// Grow out as attributes are redacted: sizing it by the visits left
+	// would reserve them again at every level of a group that holds
+	// itself.
+	out := make([]slog.Attr, 0, min(n, 8))
+	for a := range seq {
+		if b.left <= 0 {
+			return append(out, restAttr)
+		}
+		if a.Equal(slog.Attr{}) {
+			b.left-- // redact passes it on as it is, at no cost
+		}
+		out = append(out, redact(a))
+	}
+	return out
 }
 
 // Handler is a [slog.Handler] that redacts the message and attributes of
@@ -185,20 +233,18 @@ func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
 func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
 	out := slog.NewRecord(rec.Time, rec.Level, h.r.String(rec.Message), rec.PC)
 	b := budget{left: maxVisits}
-	rec.Attrs(func(a slog.Attr) bool {
-		out.AddAttrs(h.attr(a, &b))
-		return true
-	})
+	out.AddAttrs(redactAttrs(rec.Attrs, rec.NumAttrs(), &b, func(a slog.Attr) slog.Attr {
+		return h.attr(a, &b)
+	})...)
 	return h.next.Handle(ctx, out)
 }
 
 // WithAttrs returns a Handler whose next handler has the redacted attrs.
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	out := make([]slog.Attr, len(attrs))
 	b := budget{left: maxVisits}
-	for i, a := range attrs {
-		out[i] = h.attr(a, &b)
-	}
+	out := redactAttrs(slices.Values(attrs), len(attrs), &b, func(a slog.Attr) slog.Attr {
+		return h.attr(a, &b)
+	})
 	return &Handler{next: h.next.WithAttrs(out), r: h.r, maskAll: h.maskAll}
 }
 
@@ -225,7 +271,7 @@ func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	if !b.take() {
+	if !b.take() || !b.takeN(textCost(len(a.Key))) {
 		return slog.String(a.Key, Mask)
 	}
 	v, depth, _ := resolve(a.Value, b, 0)
@@ -261,14 +307,16 @@ func (r *Redactor) maskValue(v slog.Value, b *budget, depth int) string {
 func resolve(v slog.Value, b *budget, depth int) (slog.Value, int, bool) {
 	for v.Kind() == slog.KindLogValuer {
 		depth++
-		if depth > maxDepth || !b.take() {
+		lv := v.LogValuer()
+		// A LogValue method with a value receiver copies its receiver,
+		// as Error and String do: charge one more visit per KiB.
+		if depth > maxDepth || !b.take() || !b.takeN(copyCost(reflect.TypeOf(lv), logValuerType)) {
 			return slog.StringValue(Mask), depth, false
 		}
 		type result struct {
 			v  slog.Value
 			ok bool // false if LogValue panicked
 		}
-		lv := v.LogValuer()
 		res := guard(func() result { return result{lv.LogValue(), true} }, result{})
 		if !res.ok {
 			return slog.StringValue(Mask), depth, false

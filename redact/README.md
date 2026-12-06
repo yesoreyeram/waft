@@ -29,7 +29,13 @@ error messages before anything leaves the process. Standard library only.
 - The slog traversal is bounded (100 levels; 10,000 attributes, `LogValue`
   calls and formatted elements, fields and map entries per record or call);
   a self-referential `LogValuer`, or a map, slice or pointer that holds
-  itself, is masked rather than recursing forever.
+  itself, is masked rather than recursing forever. Work that grows with the
+  size of a value is charged to the same budget before it is done (one more
+  visit per KiB of text read or written, and per KiB copied by a value
+  receiver's `LogValue`, `Error` or `String` method or by reading a map
+  entry), so a value shared by many attributes cannot multiply it. Once
+  the budget is spent, the rest of a group, record or `With` call is one
+  `[redacted]=[redacted]` attribute, not a copy of every attribute left.
 - Values are never handed to `fmt` or to `slog.Value.String`, whose
   recursion has no bound and no cycle check. Under a sensitive key (or in a
   sensitive `WithGroup`) a value is masked without being looked into; with
