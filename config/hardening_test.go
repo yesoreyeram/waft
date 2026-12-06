@@ -1,0 +1,333 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// leakyMarshaler fails to encode with its value in the panic or error, as
+// careless custom marshalers do.
+type leakyMarshaler struct {
+	value  string
+	panics bool
+}
+
+func (m leakyMarshaler) MarshalYAML() (any, error) {
+	if m.panics {
+		panic("cannot encode " + m.value)
+	}
+	return nil, errors.New("cannot encode " + m.value)
+}
+
+func TestDescribeFailuresNeverQuoteValues(t *testing.T) {
+	const want = "config: describe: value of type struct { V config.leakyMarshaler } could not be encoded"
+	for _, panics := range []bool{false, true} {
+		out, err := Describe(struct{ V leakyMarshaler }{leakyMarshaler{"hunter2", panics}})
+		if out != "" || err == nil || err.Error() != want {
+			t.Errorf("panics %v: Describe = %q, %v; want error %q", panics, out, err, want)
+		}
+	}
+}
+
+func TestDecodeCyclicMerge(t *testing.T) {
+	err := Decode([]byte("http: &h {port: 1, port: 2, <<: *h}\n"), &testConfig{})
+	if de := (*DecodeError)(nil); !errors.As(err, &de) {
+		t.Fatalf("Decode = %v, want *DecodeError", err)
+	}
+}
+
+func TestCheckerBudget(t *testing.T) {
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte("ports: [1, 2]\nlimits: {a: 1}\n"), &root); err != nil {
+		t.Fatal(err)
+	}
+	c := checker{budget: 3}
+	c.check(&root, reflect.TypeFor[testShapes](), nil)
+	if !slices.Equal(c.problems, []string{errTooComplex}) {
+		t.Errorf("problems = %q", c.problems)
+	}
+}
+
+func TestDecodeMergePrecedence(t *testing.T) {
+	tests := []struct{ name, yaml string }{
+		{"explicit key wins", "nested: {<<: {weight: 2.5}, weight: 4}\n"},
+		{"earlier merge wins", "nested: {<<: [{weight: 4}, {weight: 2.5}]}\n"},
+		{"nested merge wins", "nested: {<<: [{<<: {weight: 4}}, {weight: 2.5}]}\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got testShapes
+			if err := Decode([]byte(tt.yaml), &got); err != nil || got.Nested.Weight != 4 {
+				t.Errorf("Decode = %v, weight %d", err, got.Nested.Weight)
+			}
+		})
+	}
+	for _, in := range []string{
+		"nested: {<<: [{weight: 2.5}, {weight: 4}]}\n",
+		"nested: {<<: {weight: 2.5}, other: 1}\n",
+	} {
+		if err := Decode([]byte(in), &testShapes{}); err == nil || !strings.Contains(err.Error(), "cannot unmarshal !!float into int") {
+			t.Errorf("Decode(%q) = %v, want float error", in, err)
+		}
+	}
+}
+
+// echoTypeError fails with yaml.v3-shaped type errors that carry its input
+// where a type or field name would be.
+type echoTypeError struct{}
+
+func (*echoTypeError) UnmarshalYAML(n *yaml.Node) error {
+	return &yaml.TypeError{Errors: []string{
+		fmt.Sprintf("line %d: cannot unmarshal !!str into %s", n.Line, n.Value),
+		fmt.Sprintf("line %d: field %s not found in type %s", n.Line, n.Value, n.Value),
+		fmt.Sprintf("line %d: field v already set in type %s", n.Line, n.Value),
+		fmt.Sprintf("line %d: mapping key %q already defined at line 1", n.Line, n.Value),
+	}}
+}
+
+func TestDecodeCustomTypeErrorsNeverQuoteInput(t *testing.T) {
+	var dst struct {
+		V echoTypeError `yaml:"v"`
+	}
+	err := Decode([]byte("\nv: hunter2\n"), &dst)
+	want := errRejected
+	if err == nil || err.Error() != want {
+		t.Errorf("Decode = %v, want %q", err, want)
+	}
+}
+
+func TestDecodeSensitive(t *testing.T) {
+	var cfg testConfig
+	if err := Decode([]byte("db:\n  user: \"1234\"\n"), &cfg); err != nil || cfg.DB.User.Reveal() != "1234" {
+		t.Errorf("Decode(quoted number) = %v, user %q", err, cfg.DB.User.Reveal())
+	}
+	// As for a string field, null keeps the current value.
+	if err := Decode([]byte("db:\n  user: ~\n"), &cfg); err != nil || cfg.DB.User.Reveal() != "1234" {
+		t.Errorf("Decode(null) = %v, user %q", err, cfg.DB.User.Reveal())
+	}
+	err := Decode([]byte("db:\n  user: [hunter2]\n"), &cfg)
+	if err == nil || err.Error() != "line 2: "+errSensitiveNotString {
+		t.Errorf("Decode(list) = %v", err)
+	}
+}
+
+// Sensitive is not comparable, so it cannot be a map key; SecretRef can.
+func TestSecretMapKeysEncodeSafely(t *testing.T) {
+	user := NewSensitive("private-host")
+	ref, err := ParseSecretRef("env://X")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := json.Marshal(map[SecretRef]int{ref: 1, {}: 2})
+	if err != nil || string(j) != `{"":2,"env://X":1}` {
+		t.Errorf("json(map[SecretRef]) = %s, %v", j, err)
+	}
+	var buf strings.Builder
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "users", map[string]Sensitive{"a": user}, "refs", map[SecretRef]int{ref: 1})
+	if got := buf.String(); strings.Contains(got, "private-host") || !strings.Contains(got, `"users":{"a":"[redacted]"}`) || !strings.Contains(got, `"refs":{"env://X":1}`) {
+		t.Errorf("JSON log = %s", got)
+	}
+	out, err := Describe(map[SecretRef]Sensitive{ref: user})
+	if err != nil || out != "env://X: '[redacted]'\n" {
+		t.Errorf("Describe = %q, %v", out, err)
+	}
+}
+
+// TestDescribeRejectsCyclicAndHugeValues checks that values yaml.v3 would
+// follow without a bound fail with an error naming only the type.
+func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
+	selfMap := map[string]any{}
+	selfMap["self"] = selfMap
+	selfSlice := []any{nil}
+	selfSlice[0] = selfSlice
+	type node struct{ Next *node }
+	loop := &node{}
+	loop.Next = loop
+	shared := []any{"leaf"}
+	for range 40 {
+		shared = []any{shared, shared}
+	}
+	deep := any("leaf")
+	for range 200 {
+		deep = []any{deep}
+	}
+	for name, v := range map[string]any{
+		"self map":   selfMap,
+		"self slice": selfSlice,
+		"pointer":    loop,
+		"shared":     shared,
+		"deep":       deep,
+		"in struct":  struct{ M map[string]any }{selfMap},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := Describe(v)
+			if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") || strings.Contains(err.Error(), "leaf") {
+				t.Errorf("Describe = %q, %v", out, err)
+			}
+		})
+	}
+	big := strings.Repeat("x", 1<<20)
+	manyBig := make([]string, 32) // 32 MiB of strings in 33 values
+	for i := range manyBig {
+		manyBig[i] = big
+	}
+	// 8 MiB of control characters, each escaped as \x01: 32 MiB of YAML.
+	escaped := strings.Repeat("\x01", 8<<20)
+	for name, v := range map[string]any{
+		"repeated string": manyBig,
+		"inline loop":     selfInline{Name: "leaf"},
+		"marshaler result": func() any {
+			var p selfPtrValue
+			p = &p
+			return struct{ R marshalsTo }{marshalsTo{p}}
+		}(),
+		"marshaler returns itself": struct{ R returnsItself }{},
+		"inline map with MarshalYAML": func() any {
+			var p selfPtrValue
+			p = &p
+			return struct {
+				M yamlHookMap `yaml:",inline"`
+			}{yamlHookMap{"p": p}}
+		}(),
+		"inline map with MarshalText": func() any {
+			var p selfPtrValue
+			p = &p
+			return struct {
+				M textHookMap `yaml:",inline"`
+			}{textHookMap{"p": p}}
+		}(),
+		"inline marshaler": func() any {
+			var p selfPtrValue
+			p = &p
+			return withInlineMarshaler{Inner: marshalsItself{P: p}}
+		}(),
+		"escaped output": escaped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := Describe(v)
+			if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") || strings.Contains(err.Error(), "leaf") {
+				t.Errorf("Describe = %q, %v", out, err)
+			}
+		})
+	}
+	// Fields yaml.v3 skips are not walked.
+	type withIgnored struct {
+		Name  string         `yaml:"name"`
+		Cache map[string]any `yaml:"-"`
+	}
+	if out, err := Describe(withIgnored{Name: "app", Cache: selfMap}); err != nil || out != "name: app\n" {
+		t.Errorf("Describe(ignored cyclic field) = %q, %v", out, err)
+	}
+	// Sharing without a cycle is fine while it stays small.
+	leaf := map[string]int{"a": 1}
+	if out, err := Describe(map[string]any{"x": leaf, "y": leaf}); err != nil || !strings.Contains(out, "a: 1") {
+		t.Errorf("Describe(shared leaf) = %q, %v", out, err)
+	}
+}
+
+// selfPtrValue is a pointer type that points to itself.
+type selfPtrValue *selfPtrValue
+
+// marshalsItself has a MarshalYAML method that yaml.v3 does not call when
+// the struct is inlined: it encodes the fields instead.
+type marshalsItself struct {
+	P selfPtrValue `yaml:"p"`
+}
+
+func (marshalsItself) MarshalYAML() (any, error) { return "leaf", nil }
+
+type withInlineMarshaler struct {
+	Inner marshalsItself `yaml:",inline"`
+}
+
+func TestDescribeInlineFieldSelection(t *testing.T) {
+	// An inlined struct that decodes itself is not encoded at all, so a
+	// cycle in it does not stop Describe.
+	selfMap := map[string]any{}
+	selfMap["self"] = selfMap
+	out, err := Describe(withInlineUnmarshaler{Name: "app", Inner: decodesItself{M: selfMap}})
+	if err != nil || out != "name: app\n" {
+		t.Errorf("Describe(inline unmarshaler) = %q, %v", out, err)
+	}
+	// A nil inlined pointer contributes no fields.
+	if out, err := Describe(withInlinePtr{Name: "app"}); err != nil || out != "name: app\n" {
+		t.Errorf("Describe(nil inline pointer) = %q, %v", out, err)
+	}
+	// Inlined fields are encoded in place.
+	if out, err := Describe(withInlinePtr{Name: "app", Inner: &inlinedLeaf{Port: 80}}); err != nil || out != "name: app\nport: 80\n" {
+		t.Errorf("Describe(inline pointer) = %q, %v", out, err)
+	}
+}
+
+type decodesItself struct {
+	M map[string]any `yaml:"m"`
+}
+
+func (*decodesItself) UnmarshalYAML(*yaml.Node) error { return nil }
+
+type withInlineUnmarshaler struct {
+	Name  string        `yaml:"name"`
+	Inner decodesItself `yaml:",inline"`
+}
+
+type inlinedLeaf struct {
+	Port int `yaml:"port"`
+}
+
+type withInlinePtr struct {
+	Name  string       `yaml:"name"`
+	Inner *inlinedLeaf `yaml:",inline"`
+}
+
+// marshalsTo marshals as the value it holds.
+type marshalsTo struct{ v any }
+
+func (m marshalsTo) MarshalYAML() (any, error) { return m.v, nil }
+
+// returnsItself marshals as itself, which yaml.v3 marshals again, forever.
+type returnsItself struct{}
+
+func (r returnsItself) MarshalYAML() (any, error) { return r, nil }
+
+func TestDescribeMarshalerResults(t *testing.T) {
+	// A marshaler's result is encoded and checked like any other value.
+	if out, err := Describe(struct {
+		R marshalsTo `yaml:"r"`
+	}{marshalsTo{[]int{1, 2}}}); err != nil || out != "r:\n  - 1\n  - 2\n" {
+		t.Errorf("Describe(marshaler) = %q, %v", out, err)
+	}
+	// A nil pointer to a marshaler is null, without calling the method.
+	if out, err := Describe(struct {
+		R *marshalsTo `yaml:"r"`
+	}{}); err != nil || out != "r: null\n" {
+		t.Errorf("Describe(nil marshaler) = %q, %v", out, err)
+	}
+}
+
+// yamlHookMap and textHookMap have marshal hooks that yaml.v3 ignores when
+// the map is inlined: it encodes the entries instead.
+type yamlHookMap map[string]any
+
+func (yamlHookMap) MarshalYAML() (any, error) { return "leaf", nil }
+
+type textHookMap map[string]any
+
+func (textHookMap) MarshalText() ([]byte, error) { return []byte("leaf"), nil }
+
+func TestDescribeInlineHookMapEntries(t *testing.T) {
+	out, err := Describe(struct {
+		Name string      `yaml:"name"`
+		M    yamlHookMap `yaml:",inline"`
+	}{"app", yamlHookMap{"port": 80}})
+	if err != nil || out != "name: app\nport: 80\n" {
+		t.Errorf("Describe(inline hook map) = %q, %v", out, err)
+	}
+}
