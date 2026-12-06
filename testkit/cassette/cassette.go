@@ -280,7 +280,7 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	if err != nil {
 		return nil, fmt.Errorf("cassette: response body: %w", err)
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+	resp.Body = ctxBody{req.Context(), bytes.NewReader(respBody)}
 	contentLength := resp.ContentLength // a copy: the caller owns resp
 
 	in := Interaction{
