@@ -1164,3 +1164,24 @@ func TestReplayCancelledWhileWaitingReportsCancellation(t *testing.T) {
 		t.Errorf("request cancelled while waiting: err = %v, want context.Canceled, not a mismatch", err)
 	}
 }
+
+func TestReplayHeaderlessResponseHasHeaderMap(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":204}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest("GET", "http://x/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := play.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.Header == nil {
+		t.Fatal("replayed response has a nil Header")
+	}
+	resp.Header.Set("X-Added", "1") // must not panic
+}

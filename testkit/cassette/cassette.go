@@ -364,6 +364,10 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			return nil, err
 		}
 		t.pending[key] = queue[1:]
+		header := in.Response.Header.Clone()
+		if header == nil { // a real transport always sets a non-nil Header
+			header = http.Header{}
+		}
 		status := in.Response.Status
 		if status == "" { // a cassette recorded before Status was kept
 			status = fmt.Sprintf("%d %s", in.Response.StatusCode, http.StatusText(in.Response.StatusCode))
@@ -375,7 +379,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			Proto:            proto,
 			ProtoMajor:       major,
 			ProtoMinor:       minor,
-			Header:           in.Response.Header.Clone(),
+			Header:           header,
 			Trailer:          in.Response.Trailer.Clone(),
 			Body:             ctxBody{req.Context(), bytes.NewReader(respBody)},
 			ContentLength:    contentLength,
