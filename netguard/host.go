@@ -17,6 +17,9 @@ const (
 	// MaxAllowedPrefixes is the maximum number of prefixes in
 	// [Policy.AllowedPrefixes].
 	MaxAllowedPrefixes = 256
+	// MaxProxyLen is the maximum length of [Policy.Proxy] in bytes,
+	// credentials included.
+	MaxProxyLen = 2048
 )
 
 // host is a validated, normalized host: either a DNS name (lowercase ASCII,

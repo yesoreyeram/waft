@@ -561,3 +561,82 @@ func TestRedirectLimitExact(t *testing.T) {
 		wantCode(t, err, CodeRedirectDenied)
 	}
 }
+
+// TestRequestTargetCannotChangeAuthority checks that a hand-built URL
+// whose path or query would move the authority of the absolute request
+// target a proxy reads is refused before it reaches the proxy.
+func TestRequestTargetCannotChangeAuthority(t *testing.T) {
+	var got []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.RequestURI)
+		io.WriteString(w, "via proxy")
+	}))
+	defer proxy.Close()
+	g := mustNew(t, Policy{
+		Allow:           []string{proxy.URL, "http://allowed.example"},
+		AllowedPrefixes: loopback,
+		Proxy:           proxy.URL,
+	})
+	c := client(t, g, nil)
+	send := func(u *url.URL) error {
+		req := newRequest(t, u)
+		resp, err := c.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	for _, u := range []*url.URL{
+		{Scheme: "http", Host: "allowed.example", Path: "@169.254.169.254/"},
+		{Scheme: "http", Host: "allowed.example", Path: "@169.254.169.254/", RawPath: "@169.254.169.254/"},
+		{Scheme: "http", Host: "allowed.example", Path: ":80@169.254.169.254/"},
+		{Scheme: "http", Host: "allowed.example", Path: ".evil.example/"},
+		{Scheme: "http", Host: "allowed.example", Path: "*"},
+		{Scheme: "http", Host: "allowed.example", Opaque: "//169.254.169.254/"},
+	} {
+		err := send(u)
+		wantCode(t, err, CodeURLInvalid)
+	}
+	if len(got) != 0 {
+		t.Fatalf("refused requests reached the proxy: %q", got)
+	}
+	// Ordinary paths and queries, including "@" after the first "/",
+	// still work and keep the authority.
+	for _, u := range []*url.URL{
+		{Scheme: "http", Host: "allowed.example"},
+		{Scheme: "http", Host: "allowed.example", Path: "/a@b/c", RawQuery: "x=@169.254.169.254"},
+		{Scheme: "http", Host: "allowed.example", Path: "//169.254.169.254/"},
+	} {
+		if err := send(u); err != nil {
+			t.Fatalf("%s: %v", u, err)
+		}
+	}
+	want := []string{"http://allowed.example/", "http://allowed.example/a@b/c?x=@169.254.169.254", "http://allowed.example//169.254.169.254/"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("proxy saw %q, want %q", got, want)
+	}
+}
+
+func TestTransportRejectsTLSNextProto(t *testing.T) {
+	g := mustNew(t, Policy{})
+	custom := &http.Transport{TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{
+		"h2": func(string, *tls.Conn) http.RoundTripper { return http.DefaultTransport },
+	}}
+	_, err := g.Transport(custom)
+	wantCode(t, err, CodeTransportInvalid)
+
+	// An empty map only turns HTTP/2 off.
+	off := &http.Transport{TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}
+	if _, err := g.Transport(off); err != nil {
+		t.Fatal(err)
+	}
+	// A transport whose HTTP/2 support net/http set up itself is fine.
+	used := &http.Transport{ForceAttemptHTTP2: true}
+	used.Clone() // initializes used.TLSNextProto with net/http's own h2
+	if _, err := g.Transport(used); err != nil {
+		t.Fatal(err)
+	}
+	//lint:ignore SA1019 the deprecated DialTLS must be refused too.
+	_, err = g.Transport(&http.Transport{DialTLS: func(string, string) (net.Conn, error) { return nil, nil }})
+	wantCode(t, err, CodeTransportInvalid)
+}

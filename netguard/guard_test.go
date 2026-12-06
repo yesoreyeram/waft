@@ -367,6 +367,10 @@ func TestCheckURL(t *testing.T) {
 		{"empty scheme", &url.URL{Host: "a.example"}, CodeSchemeDenied},
 		{"non-ASCII fold", &url.URL{Scheme: "httpſ", Host: "api.example.com"}, CodeSchemeDenied},
 		{"long host", &url.URL{Scheme: "https", Host: strings.Repeat("a", 300)}, CodeURLInvalid},
+		{"path without slash", &url.URL{Scheme: "https", Host: "api.example.com", Path: "@169.254.169.254/"}, CodeURLInvalid},
+		{"asterisk path", &url.URL{Scheme: "https", Host: "api.example.com", Path: "*"}, CodeURLInvalid},
+		{"raw path without slash", &url.URL{Scheme: "https", Host: "api.example.com", Path: "@x/", RawPath: "%40x/"}, CodeURLInvalid},
+		{"slash path", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/@169.254.169.254/"}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			wantCode(t, g.CheckURL(tt.u), tt.code)
@@ -481,5 +485,18 @@ func TestCheckAddrOmitsZone(t *testing.T) {
 	wantCode(t, err, CodeAddressBlocked)
 	if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "\n") {
 		t.Fatalf("error echoes the zone: %q", err)
+	}
+}
+
+func TestProxyLengthLimit(t *testing.T) {
+	long := "http://user:" + strings.Repeat("s", MaxProxyLen) + "@proxy.example:3128"
+	_, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: long})
+	wantCode(t, err, CodePolicyInvalid)
+	if strings.Contains(err.Error(), "sss") {
+		t.Fatal("error echoes the proxy URL")
+	}
+	ok := "http://user:" + strings.Repeat("s", MaxProxyLen-len("http://user:@proxy.example:3128")) + "@proxy.example:3128"
+	if _, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: ok}); err != nil {
+		t.Fatalf("proxy of exactly MaxProxyLen bytes: %v", err)
 	}
 }

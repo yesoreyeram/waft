@@ -9,10 +9,11 @@ import (
 
 // Transport returns an [http.RoundTripper] that enforces the policy. It
 // wraps a clone of base, or a transport with defaults like
-// [http.DefaultTransport]'s when base is nil, and never modifies base. The
-// wrapped transport is not exposed, so its guarded settings cannot be
-// changed afterwards. The returned value also has a CloseIdleConnections
-// method, which [http.Client.CloseIdleConnections] calls.
+// [http.DefaultTransport]'s when base is nil, and does not modify base
+// (but see the note on Clone below). The wrapped transport is not
+// exposed, so its guarded settings cannot be changed afterwards. The
+// returned value also has a CloseIdleConnections method, which
+// [http.Client.CloseIdleConnections] calls.
 //
 // The returned round tripper:
 //
@@ -29,9 +30,25 @@ import (
 //   - uses a clone of the base TLS configuration with MinVersion raised to
 //     the policy minimum and RootCAs set from [TLSPolicy.RootCAs].
 //
+// Other base settings are kept and trusted as the caller's own
+// configuration, because none of them can open a connection or change
+// its destination: ProxyConnectHeader and GetProxyConnectHeader only add
+// headers to CONNECT requests to the allowed proxy;
+// OnProxyConnectResponse can only fail a request; GetClientCertificate,
+// VerifyPeerCertificate and VerifyConnection in TLSClientConfig run in
+// addition to certificate verification, never instead of it; HTTP2 and
+// Protocols hold settings, and unencrypted HTTP/2 also dials through the
+// guarded dialer. Protocols registered on base with RegisterProtocol are
+// not carried over by Clone. Note that net/http's Clone itself
+// initializes HTTP/2 support on base (its TLSNextProto and
+// TLSClientConfig), as base's first request would.
+//
 // Transport returns an error with code [CodeTransportInvalid] when base
-// has DialTLS or DialTLSContext set (they would bypass the guarded
-// dialer), and [CodeTLSPolicy] when its TLS configuration sets
+// has DialTLS or DialTLSContext set, or a non-empty TLSNextProto: they
+// could open connections without the guarded dialer. Configure HTTP/2
+// with ForceAttemptHTTP2, Protocols and HTTP2 instead; an empty, non-nil
+// TLSNextProto (which turns HTTP/2 off) is accepted. It returns
+// [CodeTLSPolicy] when its TLS configuration sets
 // InsecureSkipVerify (without [InsecureSkipVerifyForTesting]), a
 // MaxVersion below the policy minimum, or RootCAs while the policy also
 // sets RootCAs.
@@ -51,9 +68,14 @@ func (g *Guard) Transport(base *http.Transport) (http.RoundTripper, error) {
 			return nil, newError(CodeTransportInvalid, "base transport has a custom TLS dialer")
 		}
 		t = base.Clone()
+		// Clone copies TLSNextProto only when the caller set it; an
+		// entry's RoundTripper may open connections of its own.
+		if len(t.TLSNextProto) > 0 {
+			return nil, newError(CodeTransportInvalid, "base transport has custom TLSNextProto handlers")
+		}
 	}
 
-	cfg := t.TLSClientConfig // Clone already deep-copied the base's config
+	cfg := t.TLSClientConfig // Clone made a shallow copy of the base's config
 	if cfg == nil {
 		cfg = &tls.Config{}
 	}

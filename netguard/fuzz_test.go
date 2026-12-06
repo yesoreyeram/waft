@@ -215,3 +215,26 @@ func FuzzParseDialAddress(f *testing.F) {
 		checkHostInvariants(t, h)
 	})
 }
+
+// FuzzRequestTarget checks that for every accepted URL the absolute
+// request target net/http writes for a proxy names the checked host.
+func FuzzRequestTarget(f *testing.F) {
+	g, err := New(Policy{Allow: []string{"http://allowed.example", "http://*.example.org"}})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add("allowed.example", "@169.254.169.254/", "", "")
+	f.Add("allowed.example", "/a", "", "q=1")
+	f.Add("a.example.org", "*", "", "")
+	f.Add("allowed.example", "@x/", "%40x/", "")
+	f.Fuzz(func(t *testing.T, host, path, rawPath, query string) {
+		u := &url.URL{Scheme: "http", Host: host, Path: path, RawPath: rawPath, RawQuery: query}
+		if g.CheckURL(u) != nil {
+			return
+		}
+		v, err := url.Parse("http://" + u.Host + u.RequestURI())
+		if err != nil || v.Host != u.Host || v.User != nil {
+			t.Fatalf("accepted %#v, but the request target parses as %#v (%v)", u, v, err)
+		}
+	})
+}

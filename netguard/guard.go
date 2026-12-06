@@ -68,7 +68,7 @@ type Policy struct {
 	// "https://host:port", optionally with user information for proxy
 	// authentication. The proxy must itself match an Allow rule, and its
 	// addresses are checked like any other. Environment variables such as
-	// HTTPS_PROXY are never read.
+	// HTTPS_PROXY are never read. At most [MaxProxyLen] bytes.
 	//
 	// Through a proxy, the target URL is still checked against Allow, but
 	// the proxy resolves and connects to the target, so the address checks
@@ -219,6 +219,9 @@ func (g *Guard) parseProxy(s string) (*url.URL, error) {
 	invalid := func(reason string) error {
 		return errorf(CodePolicyInvalid, "proxy: %s", reason)
 	}
+	if len(s) > MaxProxyLen {
+		return nil, invalid("longer than MaxProxyLen")
+	}
 	u, err := url.Parse(s)
 	if err != nil {
 		return nil, invalid("not a valid URL")
@@ -243,6 +246,9 @@ func (g *Guard) parseProxy(s string) (*url.URL, error) {
 // returns nil or a classified error ([CodeURLInvalid],
 // [CodeSchemeDenied], [CodeUserinfoDenied], [CodeHostDenied],
 // [CodePortDenied], or [CodeAddressBlocked] for IP-literal hosts).
+//
+// CheckURL also refuses opaque URLs and paths that do not start with "/",
+// which could change the authority a proxy reads from the request target.
 //
 // CheckURL does not resolve host names: for DNS names, the addresses are
 // checked when connecting (see [Guard.DialContext]). Error details name
@@ -276,7 +282,30 @@ func (g *Guard) CheckURL(u *url.URL) error {
 			return newError(CodeURLInvalid, "invalid port")
 		}
 	}
+	if err := checkRequestTarget(u, scheme); err != nil {
+		return err
+	}
 	return g.checkDestination(scheme, parsed, port)
+}
+
+// checkRequestTarget makes sure the request target net/http writes for u
+// cannot name another authority. Through a proxy, net/http writes
+// scheme + "://" + host + u.RequestURI(); a path such as
+// "@169.254.169.254/" would turn that into a URL whose host is the
+// metadata address. So the escaped path must be empty or start with "/",
+// and the absolute form, re-parsed, must have the same scheme and host and
+// no user information. The same form is checked for direct requests,
+// whose origin-form target is its suffix.
+func checkRequestTarget(u *url.URL, scheme string) error {
+	if p := u.EscapedPath(); p != "" && p[0] != '/' {
+		return newError(CodeURLInvalid, "path must be empty or start with /")
+	}
+	abs := scheme + "://" + u.Host + u.RequestURI()
+	v, err := url.Parse(abs)
+	if err != nil || v.Scheme != scheme || v.Host != u.Host || v.User != nil || v.Opaque != "" {
+		return newError(CodeURLInvalid, "request target would change the destination")
+	}
+	return nil
 }
 
 func checkScheme(s string) (string, error) {

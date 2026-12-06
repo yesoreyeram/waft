@@ -14,8 +14,8 @@ const (
 	// invalid.
 	CodePolicyInvalid = "netguard.policy_invalid"
 	// CodeTransportInvalid: [Guard.Transport] was given a base transport
-	// it cannot guard, for example one with a custom TLS dialer. Category
-	// invalid.
+	// it cannot guard: one with a custom TLS dialer or TLSNextProto
+	// handlers. Category invalid.
 	CodeTransportInvalid = "netguard.transport_invalid"
 	// CodeURLInvalid: a URL or dial address is malformed or ambiguous, for
 	// example it has no host, a zone identifier or a numeric host that is

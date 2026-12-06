@@ -29,7 +29,7 @@ Rules have the form `scheme://host[:port]`:
 
 Only `http` and `https`. Ports default to 80 and 443. IP rules match that exact address: an IPv4 rule does not match the IPv4-mapped IPv6 form. Wildcards are a leading `*.` over a name of at least two labels. Rules have no user information, path, query or fragment.
 
-Request URLs are refused when they carry user information (`https://user:pw@host`, or the confusing `https://allowed.com@evil.com`), have an IPv6 zone, a non-ASCII host (use the `xn--` form), or a numeric host that is not a canonical IP address (`127.1`, `2130706433`, `0x7f.1`, `1.2.3.4.`), which some resolvers would turn into an address.
+Request URLs are refused when they are opaque (`http:host`), when their escaped path is not empty and does not start with `/` (a hand-built path such as `@169.254.169.254/` would otherwise move the authority of the absolute request target that `net/http` writes for a proxy), and when the request target `net/http` would write does not parse back to the checked scheme and host. They are also refused when they carry user information (`https://user:pw@host`, or the confusing `https://allowed.com@evil.com`), have an IPv6 zone, a non-ASCII host (use the `xn--` form), or a numeric host that is not a canonical IP address (`127.1`, `2130706433`, `0x7f.1`, `1.2.3.4.`), which some resolvers would turn into an address.
 
 The round tripper checks the URL of every request, including each redirect hop and requests sent over a reused HTTP/2 connection, before the wrapped transport sees it. When a request sets `Host` to something other than the URL's host, that authority must pass the same check: `net/http` sends it as the `Host` header and, through a proxy, as the host of the absolute request URI, so the proxy would connect to it. Checking it for direct requests too keeps one fail-closed rule, and allowed overrides (virtual hosts on the allow list) still work. `CheckRedirect` adds a redirect limit (`MaxRedirects`: a limit of N follows exactly N redirects; default 10, `NoRedirects` for none) and refuses https to http downgrades unless `AllowHTTPSDowngrade` is set.
 
@@ -41,13 +41,17 @@ Blocked: loopback, RFC 1918 and unique local private ranges, carrier-grade NAT `
 
 `AllowedPrefixes` opts specific ranges back in, for example `10.20.0.0/16` for an on-premises service or `127.0.0.0/8` in tests. Cloud metadata endpoints, `0.0.0.0/8` and `::` stay blocked whatever `AllowedPrefixes` says, also when embedded in an IPv6 address: IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 (`64:ff9b::/96`, and every RFC 6052 position in local-use `64:ff9b:1::/48`), 6to4, and Teredo server or (de-obfuscated) client addresses.
 
+### Base transport
+
+`Guard.Transport` replaces the base transport's `Proxy`, `DialContext` and `Dial`, and refuses a base with `DialTLSContext`, `DialTLS` or a non-empty `TLSNextProto` (`netguard.transport_invalid`), because those could open connections without the guarded dialer. Configure HTTP/2 with `ForceAttemptHTTP2`, `Protocols` and `HTTP2`; an empty `TLSNextProto` map, which turns HTTP/2 off, is accepted. Other settings are kept as the caller's own: `ProxyConnectHeader`, `GetProxyConnectHeader` and `OnProxyConnectResponse` only add headers to, or fail, CONNECT requests to the allowed proxy, and `GetClientCertificate`, `VerifyPeerCertificate` and `VerifyConnection` run in addition to certificate verification, never instead of it. `net/http`'s `Clone` initializes HTTP/2 support on the base transport, as its first request would.
+
 ### TLS
 
 `TLS.MinVersion` is TLS 1.2 by default (1.3 allowed). `TLS.RootCAs` replaces the system roots. A base transport with `InsecureSkipVerify` is refused; only the `InsecureSkipVerifyForTesting()` option, which no configuration file can set, turns verification off.
 
 ### Proxy
 
-`Policy.Proxy` is an `http` or `https` proxy URL, optionally with credentials. The proxy must match an allow rule itself, and its address is checked when connecting. Environment variables such as `HTTPS_PROXY` are never read.
+`Policy.Proxy` is an `http` or `https` proxy URL, optionally with credentials, of at most `MaxProxyLen` (2048) bytes. Allow rules are bounded too (`MaxRules`, `MaxRuleLen`), as are `AllowedPrefixes` (`MaxAllowedPrefixes`). The proxy must match an allow rule itself, and its address is checked when connecting. Environment variables such as `HTTPS_PROXY` are never read.
 
 Through a proxy, the target URL is still checked against the allow list, but the proxy resolves and connects to the target: the dial-time address checks apply to the proxy's address, not the target's. IP-literal targets are still address-checked. The proxy must enforce its own egress rules.
 
@@ -58,7 +62,7 @@ Every error is a `*faults.Error`. Details name only the scheme, host, port or IP
 | Code | Category | Meaning |
 | --- | --- | --- |
 | `netguard.policy_invalid` | `invalid` | `New` was given an invalid policy |
-| `netguard.transport_invalid` | `invalid` | the base transport has a custom TLS dialer |
+| `netguard.transport_invalid` | `invalid` | the base transport has a custom TLS dialer or `TLSNextProto` handlers |
 | `netguard.url_invalid` | `policy` | malformed or ambiguous URL or dial address |
 | `netguard.scheme_denied` | `policy` | not http or https, or not allowed for the host |
 | `netguard.host_denied` | `policy` | no allow rule matches the host |

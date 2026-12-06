@@ -22,3 +22,6 @@ All notable changes to this module are documented here. The format follows [Keep
 - `MaxRedirects` N now follows exactly N redirects (it followed N-1).
 - A root pool from the base transport is cloned, not shared with the guarded transport.
 - Address errors no longer echo the caller-supplied IPv6 zone.
+- URLs that are opaque, or whose escaped path is not empty and does not start with `/`, are refused, and the request target `net/http` writes must parse back to the checked scheme and host: a hand-built path such as `@169.254.169.254/` could otherwise move the authority a proxy reads.
+- `Guard.Transport` refuses a base transport with non-empty `TLSNextProto`, whose handlers could open connections without the guarded dialer.
+- `Policy.Proxy` is limited to `MaxProxyLen` (2048) bytes, checked before parsing.
