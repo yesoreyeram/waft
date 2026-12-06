@@ -413,3 +413,73 @@ func TestNoSecretsInErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestFixedBlocksWinOverEmbeddings checks that no AllowedPrefixes entry
+// lifts a fixed block (cloud metadata, 0.0.0.0/8) on an IPv4 address
+// embedded in an IPv6 address, whatever the embedding.
+func TestFixedBlocksWinOverEmbeddings(t *testing.T) {
+	g := mustNew(t, Policy{AllowedPrefixes: []netip.Prefix{
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("::ffff:0:0:0/96"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("168.63.0.0/16"),
+		netip.MustParsePrefix("100.100.0.0/16"),
+		netip.MustParsePrefix("fd00::/8"),
+		netip.MustParsePrefix("::1/128"),
+	}})
+	for _, v4 := range []string{"169.254.169.254", "169.254.170.2", "168.63.129.16", "100.100.100.200", "0.0.0.0", "0.1.2.3"} {
+		a := netip.MustParseAddr(v4).As4()
+		embed := func(prefix string, at ...int) netip.Addr {
+			b := netip.MustParseAddr(prefix).As16()
+			for i, j := range at {
+				b[j] = a[i]
+			}
+			return netip.AddrFrom16(b)
+		}
+		teredo := netip.MustParseAddr("2001:0:4136:e378:8000:63bf::").As16()
+		for i := range 4 {
+			teredo[12+i] = ^a[i]
+		}
+		teredoServer := netip.MustParseAddr("2001::8000:63bf:3fff:fdd2").As16()
+		copy(teredoServer[4:8], a[:])
+		for _, addr := range []netip.Addr{
+			netip.AddrFrom16(netip.AddrFrom4(a).As16()), // IPv4-mapped
+			embed("::", 12, 13, 14, 15),                 // IPv4-compatible
+			embed("::ffff:0:0:0", 12, 13, 14, 15),       // IPv4-translated
+			embed("64:ff9b::", 12, 13, 14, 15),          // NAT64
+			embed("64:ff9b:1::", 6, 7, 9, 10),           // local-use NAT64 /48
+			embed("64:ff9b:1::", 7, 9, 10, 11),          // /56
+			embed("64:ff9b:1::", 9, 10, 11, 12),         // /64
+			embed("64:ff9b:1::", 12, 13, 14, 15),        // /96
+			embed("2002::", 2, 3, 4, 5),                 // 6to4
+			netip.AddrFrom16(teredo),                    // Teredo client
+			netip.AddrFrom16(teredoServer),              // Teredo server
+		} {
+			if err := g.CheckAddr(addr); faults.CodeOf(err) != CodeAddressBlocked {
+				t.Errorf("%s (embedding %s) not blocked: %v", addr, v4, err)
+			}
+		}
+	}
+	// The allowances still work for addresses that embed nothing fixed.
+	for _, s := range []string{"::1", "fd00::1", "64:ff9b::a00:1", "2002:a00:1::1", "169.254.1.1"} {
+		if err := g.CheckAddr(netip.MustParseAddr(s)); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+}
+
+// TestCheckAddrOmitsZone checks that the caller-supplied zone of a
+// rejected address never reaches the error.
+func TestCheckAddrOmitsZone(t *testing.T) {
+	g := mustNew(t, Policy{})
+	addr := netip.MustParseAddr("2606:4700::1").WithZone("hunter2\nsecret")
+	err := g.CheckAddr(addr)
+	wantCode(t, err, CodeAddressBlocked)
+	if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("error echoes the zone: %q", err)
+	}
+}

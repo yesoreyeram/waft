@@ -31,7 +31,7 @@ Only `http` and `https`. Ports default to 80 and 443. IP rules match that exact 
 
 Request URLs are refused when they carry user information (`https://user:pw@host`, or the confusing `https://allowed.com@evil.com`), have an IPv6 zone, a non-ASCII host (use the `xn--` form), or a numeric host that is not a canonical IP address (`127.1`, `2130706433`, `0x7f.1`, `1.2.3.4.`), which some resolvers would turn into an address.
 
-The round tripper checks the URL of every request, including each redirect hop and requests sent over a reused HTTP/2 connection, before the wrapped transport sees it. `CheckRedirect` adds a redirect limit (`MaxRedirects`, default 10, `NoRedirects` for none) and refuses https to http downgrades unless `AllowHTTPSDowngrade` is set.
+The round tripper checks the URL of every request, including each redirect hop and requests sent over a reused HTTP/2 connection, before the wrapped transport sees it. When a request sets `Host` to something other than the URL's host, that authority must pass the same check: `net/http` sends it as the `Host` header and, through a proxy, as the host of the absolute request URI, so the proxy would connect to it. Checking it for direct requests too keeps one fail-closed rule, and allowed overrides (virtual hosts on the allow list) still work. `CheckRedirect` adds a redirect limit (`MaxRedirects`: a limit of N follows exactly N redirects; default 10, `NoRedirects` for none) and refuses https to http downgrades unless `AllowHTTPSDowngrade` is set.
 
 ### Address checks (SSRF)
 
@@ -39,7 +39,7 @@ Every connection is checked in the dialer's `ControlContext` hook, after DNS res
 
 Blocked: loopback, RFC 1918 and unique local private ranges, carrier-grade NAT `100.64.0.0/10`, link-local, unspecified `0.0.0.0/8` and `::`, multicast, broadcast and reserved, documentation and benchmarking ranges, IETF protocol assignments, Teredo, IPv4-compatible and IPv4-translated IPv6, local-use NAT64, IPv6 outside `2000::/3`, and cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `169.254.169.253`, `100.100.100.200`, `168.63.129.16`, `fd00:ec2::254`, `fd00:ec2::23`). IPv4-mapped IPv6 addresses are checked as their IPv4 address; NAT64 `64:ff9b::/96` and 6to4 `2002::/16` addresses are blocked when the IPv4 address they embed is.
 
-`AllowedPrefixes` opts specific ranges back in, for example `10.20.0.0/16` for an on-premises service or `127.0.0.0/8` in tests. Cloud metadata endpoints, `0.0.0.0/8` and `::` stay blocked.
+`AllowedPrefixes` opts specific ranges back in, for example `10.20.0.0/16` for an on-premises service or `127.0.0.0/8` in tests. Cloud metadata endpoints, `0.0.0.0/8` and `::` stay blocked whatever `AllowedPrefixes` says, also when embedded in an IPv6 address: IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 (`64:ff9b::/96`, and every RFC 6052 position in local-use `64:ff9b:1::/48`), 6to4, and Teredo server or (de-obfuscated) client addresses.
 
 ### TLS
 
@@ -53,7 +53,7 @@ Through a proxy, the target URL is still checked against the allow list, but the
 
 ## Errors
 
-Every error is a `*faults.Error`. Details name only the scheme, host, port or IP address, never user information, paths, queries, fragments, rule text or the proxy URL.
+Every error is a `*faults.Error`. Details name only the scheme, host, port or IP address (without any zone), never user information, paths, queries, fragments, rule text or the proxy URL.
 
 | Code | Category | Meaning |
 | --- | --- | --- |

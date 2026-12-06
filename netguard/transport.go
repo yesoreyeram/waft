@@ -19,7 +19,9 @@ import (
 //   - checks every request URL with [Guard.CheckURL] before handing it to
 //     the wrapped transport, so each redirect hop is checked even by a
 //     client without [Guard.CheckRedirect], and a reused HTTP/2
-//     connection cannot skip the check;
+//     connection cannot skip the check; when the request sets Host to
+//     something other than the URL's host, that authority must pass
+//     [Guard.CheckURL] too (net/http sends it to a proxy as the target);
 //   - uses [Policy.Proxy] or no proxy; the base Proxy (for example
 //     [http.ProxyFromEnvironment]) is replaced;
 //   - dials with [Guard.DialContext]; the base DialContext and Dial are
@@ -64,13 +66,18 @@ func (g *Guard) Transport(base *http.Transport) (http.RoundTripper, error) {
 	if cfg.MinVersion < g.minTLS {
 		cfg.MinVersion = g.minTLS
 	}
-	if g.rootCAs != nil {
-		if cfg.RootCAs != nil {
-			return nil, newError(CodeTLSPolicy, "both the base transport and the policy set RootCAs")
-		}
+	switch {
+	case g.rootCAs != nil && cfg.RootCAs != nil:
+		return nil, newError(CodeTLSPolicy, "both the base transport and the policy set RootCAs")
+	case g.rootCAs != nil:
 		// A clone per transport, so changing one transport's pool cannot
 		// affect the guard or other transports.
 		cfg.RootCAs = g.rootCAs.Clone()
+	case cfg.RootCAs != nil:
+		// tls.Config.Clone is shallow: without this, adding a
+		// certificate to the caller's pool would change this
+		// transport's trust.
+		cfg.RootCAs = cfg.RootCAs.Clone()
 	}
 	if g.insecureTesting {
 		cfg.InsecureSkipVerify = true
@@ -97,7 +104,7 @@ func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if req == nil {
 		return nil, newError(CodeURLInvalid, "nil request")
 	}
-	if err := gt.g.CheckURL(req.URL); err != nil {
+	if err := gt.g.checkRequest(req); err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}
@@ -109,11 +116,28 @@ func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 // CloseIdleConnections closes the wrapped transport's idle connections.
 func (gt *guardedTransport) CloseIdleConnections() { gt.t.CloseIdleConnections() }
 
+// checkRequest checks the request URL and, when req.Host overrides the
+// URL's host, that authority too: net/http sends req.Host as the Host
+// header and, through a proxy, as the host of the absolute request URI the
+// proxy connects to. Both must be allowed, so a Host override can neither
+// steer a proxy nor name a host the policy denies.
+func (g *Guard) checkRequest(req *http.Request) error {
+	if err := g.CheckURL(req.URL); err != nil {
+		return err
+	}
+	if req.Host == "" || req.Host == req.URL.Host {
+		return nil
+	}
+	u := *req.URL
+	u.Host = req.Host
+	return g.CheckURL(&u)
+}
+
 // proxyFor is the wrapped transport's Proxy hook. net/http calls it before
 // opening a new connection; it checks the URL again, as defence in depth,
 // and returns the policy's proxy.
 func (g *Guard) proxyFor(req *http.Request) (*url.URL, error) {
-	if err := g.CheckURL(req.URL); err != nil {
+	if err := g.checkRequest(req); err != nil {
 		return nil, err
 	}
 	if g.proxy == nil {
@@ -124,8 +148,8 @@ func (g *Guard) proxyFor(req *http.Request) (*url.URL, error) {
 }
 
 // CheckRedirect is an [http.Client] CheckRedirect function. It refuses a
-// redirect when the chain already holds the maximum number of redirects,
-// when it would go from https to http (unless
+// redirect when it would exceed [Policy.MaxRedirects] (a limit of N
+// follows exactly N redirects), when it would go from https to http (unless
 // [Policy.AllowHTTPSDowngrade]), or when [Guard.CheckURL] denies the
 // target. Errors have code [CodeRedirectDenied]; for a denied target the
 // cause holds the [Guard.CheckURL] error.
@@ -137,7 +161,9 @@ func (g *Guard) CheckRedirect(req *http.Request, via []*http.Request) error {
 	if g.maxRedirects == NoRedirects {
 		return newError(CodeRedirectDenied, "redirects are not allowed")
 	}
-	if len(via) >= g.maxRedirects {
+	// via holds the original request and every earlier hop, so this is
+	// redirect number len(via).
+	if len(via) > g.maxRedirects {
 		return errorf(CodeRedirectDenied, "stopped after %d redirects", g.maxRedirects)
 	}
 	if req == nil {
@@ -154,7 +180,7 @@ func (g *Guard) CheckRedirect(req *http.Request, via []*http.Request) error {
 			}
 		}
 	}
-	if err := g.CheckURL(req.URL); err != nil {
+	if err := g.checkRequest(req); err != nil {
 		return newError(CodeRedirectDenied, "redirect target is not allowed").WithCause(err)
 	}
 	return nil

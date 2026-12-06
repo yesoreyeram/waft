@@ -28,7 +28,7 @@ type host struct {
 
 func (h host) String() string {
 	if h.addr.IsValid() {
-		return h.addr.String()
+		return h.addr.WithZone("").String() // parseHost rejects zones; never echo one
 	}
 	return h.name
 }

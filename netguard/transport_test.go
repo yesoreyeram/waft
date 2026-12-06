@@ -33,7 +33,7 @@ func newRequest(t testing.TB, u *url.URL) *http.Request {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.URL = u
+	req.URL, req.Host = u, ""
 	return req
 }
 
@@ -448,4 +448,116 @@ func TestRoundTripRefusalClosesBody(t *testing.T) {
 	}
 	_, err = rt.RoundTrip(nil)
 	wantCode(t, err, CodeURLInvalid)
+}
+
+// TestBaseRootCAsNotShared checks that the guarded transport does not
+// share a root pool with the base transport: tls.Config.Clone is shallow.
+func TestBaseRootCAsNotShared(t *testing.T) {
+	g := mustNew(t, Policy{})
+	pool := x509.NewCertPool()
+	base := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}
+	rt, err := g.Transport(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rt.(*guardedTransport).t.TLSClientConfig.RootCAs
+	if got == nil || got == pool {
+		t.Fatal("root pool shared with the base transport")
+	}
+}
+
+// TestHostOverride checks that a Host different from the URL's host must
+// pass the policy too: through a proxy, net/http sends it as the target.
+func TestHostOverride(t *testing.T) {
+	var gotURL string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURL = r.URL.String()
+		io.WriteString(w, "via proxy")
+	}))
+	defer proxy.Close()
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, r.Host)
+	}))
+	defer direct.Close()
+
+	g := mustNew(t, Policy{
+		Allow:           []string{proxy.URL, direct.URL, "http://target.example", "http://alias.example"},
+		AllowedPrefixes: loopback,
+		Proxy:           proxy.URL,
+	})
+	c := client(t, g, nil)
+	do := func(raw, host string) (string, error) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := c.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		return string(b), err
+	}
+
+	for _, tt := range []struct {
+		host, code string
+	}{
+		{"169.254.169.254", CodeAddressBlocked},
+		{"10.0.0.1:80", CodeAddressBlocked},
+		{"evil.example", CodeHostDenied},
+		{"target.example:8080", CodePortDenied},
+		{"target.example/x", CodeURLInvalid},
+		{"user@target.example", CodeURLInvalid},
+	} {
+		gotURL = ""
+		_, err := do("http://target.example/path", tt.host)
+		wantCode(t, err, tt.code)
+		if gotURL != "" {
+			t.Fatalf("Host %q reached the proxy as %q", tt.host, gotURL)
+		}
+	}
+	if _, err := do("http://target.example/path", "alias.example"); err != nil || gotURL != "http://alias.example/path" {
+		t.Fatalf("allowed Host override: %q, %v", gotURL, err)
+	}
+	if _, err := do("http://target.example/path", "TARGET.example"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The rule applies to direct requests as well, which must still
+	// accept an allowed override.
+	gd := mustNew(t, Policy{Allow: []string{direct.URL, "http://alias.example"}, AllowedPrefixes: loopback})
+	c = client(t, gd, nil)
+	if body, err := do(direct.URL, "alias.example"); err != nil || body != "alias.example" {
+		t.Fatalf("got %q, %v", body, err)
+	}
+	_, err := do(direct.URL, "169.254.169.254")
+	wantCode(t, err, CodeAddressBlocked)
+}
+
+// TestRedirectLimitExact checks that MaxRedirects N follows exactly N
+// redirects and refuses redirect N+1.
+func TestRedirectLimitExact(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/r/"))
+		if err != nil || n <= 0 {
+			io.WriteString(w, "done")
+			return
+		}
+		http.Redirect(w, r, "/r/"+strconv.Itoa(n-1), http.StatusFound)
+	}))
+	defer srv.Close()
+	for _, limit := range []int{1, 3, DefaultMaxRedirects} {
+		p := Policy{Allow: []string{srv.URL}, AllowedPrefixes: loopback}
+		if limit != DefaultMaxRedirects {
+			p.MaxRedirects = limit
+		}
+		c := client(t, mustNew(t, p), nil)
+		if body, err := get(t, c, srv.URL+"/r/"+strconv.Itoa(limit)); err != nil || body != "done" {
+			t.Fatalf("limit %d: %d redirects: %q, %v", limit, limit, body, err)
+		}
+		_, err := get(t, c, srv.URL+"/r/"+strconv.Itoa(limit+1))
+		wantCode(t, err, CodeRedirectDenied)
+	}
 }

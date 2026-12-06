@@ -14,3 +14,11 @@ All notable changes to this module are documented here. The format follows [Keep
 - Fixed proxy support; the proxy must pass the policy.
 - Error codes `netguard.*`, listed by `Codes`.
 - Fuzz tests for the rule, URL, address and dial address parsers.
+
+### Fixed (review of the initial version)
+
+- Fixed blocks (cloud metadata, `0.0.0.0/8`, `::`) now win over every `AllowedPrefixes` entry, also for IPv4 addresses embedded in IPv6 (mapped, compatible, translated, NAT64 including local-use, 6to4, Teredo server and client).
+- A `Host` that differs from the URL's host must pass the policy too; through a proxy it would otherwise choose the proxied target.
+- `MaxRedirects` N now follows exactly N redirects (it followed N-1).
+- A root pool from the base transport is cloned, not shared with the guarded transport.
+- Address errors no longer echo the caller-supplied IPv6 zone.

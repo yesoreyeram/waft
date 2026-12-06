@@ -332,7 +332,7 @@ func (g *Guard) checkDestination(scheme string, h host, port uint16) error {
 // hostForDetail formats h for an error detail, bracketing IPv6.
 func hostForDetail(h host) string {
 	if h.addr.IsValid() && h.addr.Is6() {
-		return "[" + h.addr.String() + "]"
+		return "[" + h.String() + "]"
 	}
 	return h.String()
 }

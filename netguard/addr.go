@@ -88,10 +88,15 @@ var (
 // (64:ff9b::/96) and 6to4 (2002::/16) addresses are blocked when the IPv4
 // address they embed is blocked. [Policy.AllowedPrefixes] lifts the block
 // for addresses it covers, except for cloud metadata endpoints, 0.0.0.0/8
-// and ::, which stay blocked.
+// and ::, which stay blocked, also when they are embedded in an IPv6
+// address (IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 including
+// local-use 64:ff9b:1::/48, 6to4, or a Teredo server or client address).
+//
+// The error detail names the address without its zone, which is
+// caller-supplied text.
 func (g *Guard) CheckAddr(addr netip.Addr) error {
 	if reason := g.classify(addr); reason != "" {
-		return errorf(CodeAddressBlocked, "address %s: %s", addr, reason)
+		return errorf(CodeAddressBlocked, "address %s: %s", addr.WithZone(""), reason)
 	}
 	return nil
 }
@@ -105,6 +110,11 @@ func (g *Guard) classify(addr netip.Addr) string {
 		// netip.Prefix.Contains is false for zoned addresses, so a zone
 		// would otherwise slip past every range below.
 		return "zoned address"
+	}
+	// Fixed ranges win over every AllowedPrefixes entry, for the address
+	// itself and for any IPv4 address embedded in it.
+	if reason := fixedReason(addr); reason != "" {
+		return reason
 	}
 	if addr.Is4In6() {
 		if reason := g.classify(addr.Unmap()); reason != "" {
@@ -143,6 +153,82 @@ func (g *Guard) classify(addr netip.Addr) string {
 		return "IPv6 address outside global unicast 2000::/3"
 	}
 	return ""
+}
+
+// fixedReason returns the reason when addr, or an IPv4 address embedded in
+// it, is in a fixed range (one AllowedPrefixes cannot lift).
+func fixedReason(addr netip.Addr) string {
+	if r, ok := fixedMatch(addr); ok {
+		return r.reason
+	}
+	for _, v4 := range embeddedIPv4(addr) {
+		if r, ok := fixedMatch(v4); ok {
+			return "IPv6 address embedding a " + r.reason
+		}
+	}
+	return ""
+}
+
+// fixedMatch returns the fixed blocked range that contains addr.
+func fixedMatch(addr netip.Addr) (blockedRange, bool) {
+	for _, r := range blockedRanges {
+		if r.fixed && r.prefix.Contains(addr) {
+			return r, true
+		}
+	}
+	return blockedRange{}, false
+}
+
+var (
+	ipv4Compatible  = netip.MustParsePrefix("::/96")
+	ipv4Translated  = netip.MustParsePrefix("::ffff:0:0:0/96")
+	nat64LocalUse   = netip.MustParsePrefix("64:ff9b:1::/48")
+	teredoPrefix    = netip.MustParsePrefix("2001::/32")
+	ipv6Loopback    = netip.IPv6Loopback()
+	rfc6052Prefixes = [][4]int{
+		{6, 7, 9, 10},    // /48 (byte 8 is the reserved u octet)
+		{7, 9, 10, 11},   // /56
+		{9, 10, 11, 12},  // /64
+		{12, 13, 14, 15}, // /96
+	}
+)
+
+// embeddedIPv4 returns the IPv4 addresses an IPv6 address carries in a
+// well-known form, at most five. Where a form allows several positions
+// (local-use NAT64, whose prefix length the operator chooses), every
+// position is returned, so a check over them fails closed.
+func embeddedIPv4(addr netip.Addr) []netip.Addr {
+	if !addr.Is6() {
+		return nil
+	}
+	if addr.Is4In6() {
+		return []netip.Addr{addr.Unmap()}
+	}
+	b := addr.As16()
+	at := func(i ...int) netip.Addr {
+		return netip.AddrFrom4([4]byte{b[i[0]], b[i[1]], b[i[2]], b[i[3]]})
+	}
+	switch {
+	case ipv4Compatible.Contains(addr):
+		// ::1 is the IPv6 loopback, not IPv4-compatible 0.0.0.1.
+		if addr != ipv6Loopback {
+			return []netip.Addr{at(12, 13, 14, 15)}
+		}
+	case ipv4Translated.Contains(addr), nat64Prefix.Contains(addr):
+		return []netip.Addr{at(12, 13, 14, 15)}
+	case nat64LocalUse.Contains(addr):
+		out := make([]netip.Addr, 0, len(rfc6052Prefixes))
+		for _, p := range rfc6052Prefixes {
+			out = append(out, at(p[0], p[1], p[2], p[3]))
+		}
+		return out
+	case sixToFour.Contains(addr):
+		return []netip.Addr{at(2, 3, 4, 5)}
+	case teredoPrefix.Contains(addr):
+		client := [4]byte{^b[12], ^b[13], ^b[14], ^b[15]} // obfuscated by XOR
+		return []netip.Addr{at(4, 5, 6, 7), netip.AddrFrom4(client)}
+	}
+	return nil
 }
 
 // match returns the first blocked range that contains addr.
