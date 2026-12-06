@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to this module are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the module uses [semantic versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Initial release: `Policy`, `TLSPolicy` and `New`, returning an immutable `Guard`.
+- Deny-by-default allow list of `scheme://host[:port]` rules with `*.` wildcards, checked on every request and redirect by `Guard.Transport` and `Guard.CheckURL`.
+- Dial-time address checks after DNS resolution (`Guard.DialContext`, `Guard.CheckAddr`): loopback, private, link-local, CGNAT, multicast, reserved, cloud metadata and IPv6 forms embedding blocked IPv4 addresses; `AllowedPrefixes` opt-in.
+- `Guard.CheckRedirect` with a redirect limit and no https to http downgrade by default.
+- TLS policy: minimum version, custom roots, no `InsecureSkipVerify` outside `InsecureSkipVerifyForTesting`.
+- Fixed proxy support; the proxy must pass the policy.
+- Error codes `netguard.*`, listed by `Codes`.
+- Fuzz tests for the rule, URL, address and dial address parsers.
+
+### Fixed (review of the initial version)
+
+- Fixed blocks (cloud metadata, `0.0.0.0/8`, `::`) now win over every `AllowedPrefixes` entry, also for IPv4 addresses embedded in IPv6 (mapped, compatible, translated, NAT64 including local-use, 6to4, Teredo server and client).
+- A `Host` that differs from the URL's host must pass the policy too; through a proxy it would otherwise choose the proxied target.
+- `MaxRedirects` N now follows exactly N redirects (it followed N-1).
+- A root pool from the base transport is cloned, not shared with the guarded transport.
+- Address errors no longer echo the caller-supplied IPv6 zone.
+- URLs that are opaque, or whose escaped path is not empty and does not start with `/`, are refused, and the request target `net/http` writes must parse back to the checked scheme and host: a hand-built path such as `@169.254.169.254/` could otherwise move the authority a proxy reads.
+- `Guard.Transport` refuses a base transport with non-empty `TLSNextProto`, whose handlers could open connections without the guarded dialer.
+- `Policy.Proxy` is limited to `MaxProxyLen` (2048) bytes, checked before parsing.
