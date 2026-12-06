@@ -142,17 +142,7 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 		}
 		return w.enter(describeRef{v.Pointer(), t, 0}, func() bool { return w.ok(v.Elem(), depth+1) })
 	case reflect.Map:
-		if v.IsNil() {
-			return true
-		}
-		return w.enter(describeRef{v.Pointer(), t, 0}, func() bool {
-			for it := v.MapRange(); it.Next(); {
-				if !w.ok(it.Key(), depth+1) || !w.ok(it.Value(), depth+1) {
-					return false
-				}
-			}
-			return true
-		})
+		return w.entries(v, depth)
 	case reflect.Slice:
 		if v.IsNil() {
 			return true
@@ -198,8 +188,13 @@ func (w *describeWalk) fields(v reflect.Value, depth int, outer bool) bool {
 			}
 			continue
 		case f.Type.Kind() == reflect.Map:
-			if outer && !w.ok(v.Field(i), depth+1) {
-				return false
+			// yaml.v3 encodes an inline map's entries itself, without
+			// calling the map type's MarshalYAML or MarshalText.
+			if outer {
+				w.left--
+				if w.left < 0 || depth+1 > maxDescribeDepth || !w.entries(v.Field(i), depth+1) {
+					return false
+				}
 			}
 			continue
 		}
@@ -232,6 +227,22 @@ func marshalYAML(v reflect.Value) (r any, ok bool) {
 	}()
 	r, err := v.Interface().(yaml.Marshaler).MarshalYAML()
 	return r, err == nil
+}
+
+// entries walks the keys and values of map v, which must not be on the
+// current path already.
+func (w *describeWalk) entries(v reflect.Value, depth int) bool {
+	if v.IsNil() {
+		return true
+	}
+	return w.enter(describeRef{v.Pointer(), v.Type(), 0}, func() bool {
+		for it := v.MapRange(); it.Next(); {
+			if !w.ok(it.Key(), depth+1) || !w.ok(it.Value(), depth+1) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func (w *describeWalk) elems(v reflect.Value, depth int) bool {

@@ -190,6 +190,20 @@ func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
 			return struct{ R marshalsTo }{marshalsTo{p}}
 		}(),
 		"marshaler returns itself": struct{ R returnsItself }{},
+		"inline map with MarshalYAML": func() any {
+			var p selfPtrValue
+			p = &p
+			return struct {
+				M yamlHookMap `yaml:",inline"`
+			}{yamlHookMap{"p": p}}
+		}(),
+		"inline map with MarshalText": func() any {
+			var p selfPtrValue
+			p = &p
+			return struct {
+				M textHookMap `yaml:",inline"`
+			}{textHookMap{"p": p}}
+		}(),
 		"inline marshaler": func() any {
 			var p selfPtrValue
 			p = &p
@@ -295,5 +309,25 @@ func TestDescribeMarshalerResults(t *testing.T) {
 		R *marshalsTo `yaml:"r"`
 	}{}); err != nil || out != "r: null\n" {
 		t.Errorf("Describe(nil marshaler) = %q, %v", out, err)
+	}
+}
+
+// yamlHookMap and textHookMap have marshal hooks that yaml.v3 ignores when
+// the map is inlined: it encodes the entries instead.
+type yamlHookMap map[string]any
+
+func (yamlHookMap) MarshalYAML() (any, error) { return "leaf", nil }
+
+type textHookMap map[string]any
+
+func (textHookMap) MarshalText() ([]byte, error) { return []byte("leaf"), nil }
+
+func TestDescribeInlineHookMapEntries(t *testing.T) {
+	out, err := Describe(struct {
+		Name string      `yaml:"name"`
+		M    yamlHookMap `yaml:",inline"`
+	}{"app", yamlHookMap{"port": 80}})
+	if err != nil || out != "name: app\nport: 80\n" {
+		t.Errorf("Describe(inline hook map) = %q, %v", out, err)
 	}
 }
