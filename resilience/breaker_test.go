@@ -100,6 +100,7 @@ func TestBreakerFailureRatio(t *testing.T) {
 		want     State
 	}{
 		{name: "below min requests", outcomes: "fffffffff", want: StateClosed},
+		{name: "success completes min requests", outcomes: "fffffffffs", want: StateOpen},
 		{name: "ratio reached", outcomes: "sssssfffff", want: StateOpen},
 		{name: "ratio not reached", outcomes: "ssssssffff", want: StateClosed},
 		{name: "old buckets expire", outcomes: "fffffffff+f", want: StateClosed},
@@ -192,6 +193,35 @@ func TestBreakerHalfOpen(t *testing.T) {
 			t.Fatalf("state = %v, want closed", b.State())
 		}
 	})
+}
+
+func TestBreakerHookCancelsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{
+		ConsecutiveFailures: 1, OpenDuration: time.Second,
+		Hooks: Hooks{OnStateChange: func(c StateChange) {
+			if c.To == StateHalfOpen {
+				cancel()
+			}
+		}},
+	})
+	_ = b.Execute(context.Background(), returning(errUnavailable))
+	fc.Advance(time.Second)
+	called := false
+	err := b.Execute(ctx, func(context.Context) error { called = true; return nil })
+	if called || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute = %v, fn called %v", err, called)
+	}
+	if b.State() != StateHalfOpen {
+		t.Fatalf("state = %v, want half-open: an unrun probe closed the breaker", b.State())
+	}
+	if err := b.Execute(context.Background(), returning(nil)); err != nil {
+		t.Fatalf("probe slot not released: %v", err)
+	}
+	if b.State() != StateClosed {
+		t.Fatalf("state = %v", b.State())
+	}
 }
 
 func TestBreakerIgnoresRejections(t *testing.T) {

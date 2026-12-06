@@ -232,7 +232,9 @@ func (b *CircuitBreaker) State() State {
 // code [CodeCircuitOpen] without calling fn, and calls [Hooks.OnReject].
 // While the breaker is open the error carries a retry-after hint (see
 // [RetryAfterOf]) equal to the time left before probes are let through.
-// If ctx is already done, Execute returns ctx.Err() without calling fn; if
+// If ctx is already done, or a hook called before fn (OnStateChange for the
+// move to half-open) ends it, Execute returns ctx.Err() without calling fn
+// and without counting the call; if
 // fn is nil it returns an [ErrInvalidConfig] error. Otherwise it returns fn's error unchanged.
 //
 // The result of fn is classified as follows: nil is a success. An error
@@ -273,6 +275,11 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 		b.emit(b.record(gen, o))
 	}()
 	b.emit(events)
+	if cerr := ctx.Err(); cerr != nil {
+		// A hook cancelled ctx or ran past its deadline. Do not call fn
+		// with a done context; the deferred release frees the probe.
+		return cerr
+	}
 	ran = true
 	err = fn(ctx)
 	o := b.classify(ctx, err)
@@ -343,9 +350,11 @@ func (b *CircuitBreaker) record(gen uint64, o outcome) []StateChange {
 		}
 		if o == outcomeSuccess {
 			b.failures = 0
-			return nil
+		} else {
+			b.failures++
 		}
-		b.failures++
+		// A success can complete MinRequests with a failure ratio at or
+		// above the threshold, so check after every counted result.
 		if b.tripped(now) {
 			return []StateChange{b.setState(StateOpen, now)}
 		}

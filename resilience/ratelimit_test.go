@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,6 +169,67 @@ func TestKeyedLimiterWait(t *testing.T) {
 			t.Fatalf("Wait = %v", err)
 		}
 	})
+}
+
+// Refused calls must leave no token debt, however they interleave.
+func TestKeyedLimiterConcurrentRefusalsLeaveNoDebt(t *testing.T) {
+	for round := range 200 {
+		l, fc := newTestLimiter(t, KeyedLimiterConfig{Rate: 1, Burst: 1, MaxWait: time.Millisecond})
+		if err := l.Allow("k"); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Go(func() {
+				for range 20 {
+					if g%2 == 0 {
+						_ = l.Allow("k")
+					} else {
+						_ = l.Wait(context.Background(), "k") // refused: wait > MaxWait
+					}
+				}
+			})
+		}
+		wg.Wait()
+		fc.Advance(time.Second)
+		if err := l.Allow("k"); err != nil {
+			t.Fatalf("round %d: token debt after refusals: %v", round, err)
+		}
+	}
+}
+
+// A key must not get a fresh bucket because eviction raced with a caller
+// taking a token. A key's bucket is replaced only when it is full, so,
+// however calls and evictions interleave, at most one call is allowed per
+// refill interval with Burst 1.
+func TestKeyedLimiterEvictionRace(t *testing.T) {
+	for round := range 5000 {
+		// One token per 1000s; k is idle and full when the round starts.
+		l, fc := newTestLimiter(t, KeyedLimiterConfig{Rate: 0.001, Burst: 1, IdleTimeout: time.Minute})
+		_ = l.Allow("k")
+		fc.Advance(1000 * time.Second)
+		var got atomic.Int64
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if l.Allow("k") == nil {
+				got.Add(1)
+			}
+		})
+		wg.Go(func() {
+			// 10 x 61s: k is idle again each time, but cannot refill.
+			for range 10 {
+				fc.Advance(61 * time.Second)
+				_ = l.Allow("other")
+			}
+		})
+		wg.Wait()
+		if l.Allow("k") == nil {
+			got.Add(1)
+		}
+		if got.Load() > 1 {
+			t.Fatalf("round %d: %d calls allowed within one refill interval", round, got.Load())
+		}
+	}
 }
 
 func TestKeyedLimiterConcurrent(t *testing.T) {

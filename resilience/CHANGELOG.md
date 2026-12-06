@@ -7,10 +7,10 @@ All notable changes to this module are documented here. The format follows [Keep
 ### Added
 
 - Initial release: `Retry` with exponential backoff, full jitter, retry-after hints and per-attempt timeouts, driven by `faults` categories.
-- `RetryBudget`: retries as a ratio of requests, with a per-second minimum.
-- `CircuitBreaker` with consecutive-failure and failure-ratio thresholds, a fixed-bucket sliding window and limited half-open probes.
+- `RetryBudget`: retries as a ratio of requests (steps of 0.001; other ratios are rejected, not rounded), with a per-second minimum.
+- `CircuitBreaker` with consecutive-failure and failure-ratio thresholds (the ratio is checked after every counted result), a fixed-bucket sliding window and limited half-open probes; fn is never called with a context that a hook ended.
 - `Bulkhead` with an optional bounded wait queue.
-- `KeyedLimiter` on `golang.org/x/time/rate`, with bounded keys and idle eviction.
+- `KeyedLimiter` on `golang.org/x/time/rate`, with bounded keys and idle eviction; lookup, eviction and token decisions are atomic, and refused calls leave no token debt.
 - Deadline helpers `WithMargin`, `WithAttemptTimeout` and `Remaining`.
 - `Clock` and `SystemClock`; `Hooks` for retries, state changes and rejections.
 - Error codes `resilience.circuit_open`, `resilience.bulkhead_full`, `resilience.rate_limited`, `resilience.retry_budget_exhausted`, `resilience.retries_exhausted` and `resilience.invalid_config`; `RetryAfterer`, `WithRetryAfter` and `RetryAfterOf`.

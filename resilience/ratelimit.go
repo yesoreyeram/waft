@@ -63,7 +63,11 @@ type KeyedLimiterConfig struct {
 // KeyedLimiter is a set of token-bucket rate limiters
 // ([golang.org/x/time/rate]), one per key, for example per tenant or per
 // connector. Memory is bounded: at most MaxKeys keys are tracked, and keys
-// unused for IdleTimeout, with a full bucket, are forgotten. It is safe for concurrent use.
+// unused for IdleTimeout, with a full bucket, are forgotten.
+//
+// It is safe for concurrent use. Key lookup, eviction and every token
+// decision happen under one mutex, held only for a few map and token
+// bucket operations; waits and hooks run outside it.
 type KeyedLimiter struct {
 	name    string
 	limit   rate.Limit
@@ -129,44 +133,74 @@ func NewKeyedLimiter(cfg KeyedLimiterConfig) (*KeyedLimiter, error) {
 // Allow takes a token for key if one is available now. Otherwise it
 // returns an error with code [CodeRateLimited] whose retry-after hint (see
 // [RetryAfterOf]) is the time until a token is available, and calls
-// [Hooks.OnReject]. The key never appears in the error.
+// [Hooks.OnReject]. A refused call changes no state. The key never appears
+// in the error.
 func (l *KeyedLimiter) Allow(key string) error {
+	l.mu.Lock()
 	now := l.clock.Now()
-	r := l.limiter(key, now).ReserveN(now, 1)
-	d := r.DelayFrom(now)
-	if d == 0 {
+	lim := l.limiter(key, now)
+	if lim.AllowN(now, 1) {
+		l.mu.Unlock()
 		return nil
 	}
-	r.CancelAt(now)
+	d := l.delay(lim, now)
+	l.mu.Unlock()
 	return l.reject(key, d, nil)
 }
 
 // Wait takes a token for key, waiting for one if needed. It returns an
 // error with code [CodeRateLimited], and calls [Hooks.OnReject], without
-// waiting if the wait would be longer than MaxWait or would reach ctx's
-// deadline; and also, wrapping ctx.Err(), if ctx ends while it waits. The
-// token is given back in both cases. If ctx is already done, Wait returns
-// ctx.Err().
+// waiting and without changing any state if the wait would be longer than
+// MaxWait or would reach ctx's deadline. If ctx ends while it waits, it
+// returns a [CodeRateLimited] error that wraps ctx.Err() and gives the
+// token back; when other callers reserved tokens after it, only the part
+// they did not depend on is given back, so a cancelled wait can make the
+// limit stricter for a moment but never looser. If ctx is already done,
+// Wait returns ctx.Err().
 func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	l.mu.Lock()
 	now := l.clock.Now()
-	r := l.limiter(key, now).ReserveN(now, 1)
-	d := r.DelayFrom(now)
-	if d == 0 {
+	lim := l.limiter(key, now)
+	if lim.AllowN(now, 1) {
+		l.mu.Unlock()
 		return nil
 	}
+	d := l.delay(lim, now)
 	if dl, ok := ctx.Deadline(); d > l.maxWait || ok && dl.Sub(now) <= d {
-		r.CancelAt(now)
+		l.mu.Unlock()
 		return l.reject(key, d, nil)
 	}
+	// The wait fits: reserve, in the same critical section as the check,
+	// so no other caller can change the bucket in between.
+	r := lim.ReserveN(now, 1)
+	d = r.DelayFrom(now)
+	l.mu.Unlock()
 	if err := l.clock.Sleep(ctx, d); err != nil {
+		l.mu.Lock()
 		now = l.clock.Now()
 		r.CancelAt(now)
-		return l.reject(key, r.DelayFrom(now), err)
+		d = r.DelayFrom(now)
+		l.mu.Unlock()
+		return l.reject(key, d, err)
 	}
 	return nil
+}
+
+// delay returns how long until lim has a whole token at now, without
+// changing lim. It saturates instead of overflowing. The caller holds l.mu.
+func (l *KeyedLimiter) delay(lim *rate.Limiter, now time.Time) time.Duration {
+	missing := 1 - lim.TokensAt(now)
+	if missing <= 0 {
+		return 0
+	}
+	ns := math.Ceil(missing / float64(l.limit) * float64(time.Second))
+	if ns >= math.MaxInt64 {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ns)
 }
 
 func (l *KeyedLimiter) reject(key string, d time.Duration, cause error) error {
@@ -180,10 +214,10 @@ func (l *KeyedLimiter) reject(key string, d time.Duration, cause error) error {
 }
 
 // limiter returns the limiter of key, creating it if needed, and forgets
-// idle keys and, when MaxKeys is reached, the least recently used one.
+// idle keys and, when MaxKeys is reached, the least recently used one. The
+// caller holds l.mu and uses the limiter before releasing it, so eviction
+// can never orphan a limiter that a caller is about to take a token from.
 func (l *KeyedLimiter) limiter(key string, now time.Time) *rate.Limiter {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if el, ok := l.keys[key]; ok {
 		e := el.Value.(*limiterEntry)
 		e.lastUsed = now

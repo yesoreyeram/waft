@@ -91,6 +91,19 @@ func TestRetryBudgetConcurrent(t *testing.T) {
 	}
 }
 
+func TestRetryBudgetAcceptsEveryStep(t *testing.T) {
+	for i := 0; i <= budgetScale; i++ {
+		ratio := float64(i) / budgetScale
+		b, err := NewRetryBudget(RetryBudgetConfig{Ratio: ratio, MinPerSecond: 1})
+		if err != nil {
+			t.Fatalf("Ratio %v rejected: %v", ratio, err)
+		}
+		if b.deposit != int64(i) {
+			t.Fatalf("Ratio %v: deposit %d, want %d", ratio, b.deposit, i)
+		}
+	}
+}
+
 func TestNewRetryBudgetValidation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -100,6 +113,8 @@ func TestNewRetryBudgetValidation(t *testing.T) {
 		{"ratio above 1", RetryBudgetConfig{Ratio: 1.5}},
 		{"ratio NaN", RetryBudgetConfig{Ratio: math.NaN()}},
 		{"ratio too small", RetryBudgetConfig{Ratio: 0.0001}},
+		{"ratio between steps", RetryBudgetConfig{Ratio: 0.0015}},
+		{"ratio between steps high", RetryBudgetConfig{Ratio: 0.1234}},
 		{"negative min", RetryBudgetConfig{MinPerSecond: -1}},
 		{"min NaN", RetryBudgetConfig{Ratio: 0.1, MinPerSecond: math.NaN()}},
 		{"min too large", RetryBudgetConfig{MinPerSecond: MaxBudgetMinPerSecond * 2}},

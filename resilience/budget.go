@@ -32,7 +32,9 @@ const budgetScale = 1000
 // RetryBudgetConfig configures a [RetryBudget].
 type RetryBudgetConfig struct {
 	// Ratio is the number of retries earned by each request, from 0 to 1,
-	// in steps of 0.001. 0.1 allows one retry per ten requests.
+	// in steps of 0.001: 0.1 allows one retry per ten requests. Other
+	// values, such as 0.0015, are rejected rather than rounded, so the
+	// budget never differs from the ratio asked for.
 	Ratio float64
 	// MinPerSecond is a number of retries per second that is always
 	// allowed, even with little traffic, from 0 to [MaxBudgetMinPerSecond].
@@ -78,8 +80,9 @@ func NewRetryBudget(cfg RetryBudgetConfig) (*RetryBudget, error) {
 	switch {
 	case math.IsNaN(cfg.Ratio) || cfg.Ratio < 0 || cfg.Ratio > 1:
 		return nil, invalidConfig("retry budget: Ratio must be between 0 and 1, got %v", cfg.Ratio)
-	case cfg.Ratio > 0 && cfg.Ratio < 1.0/budgetScale:
-		return nil, invalidConfig("retry budget: Ratio must be 0 or at least %v, got %v", 1.0/budgetScale, cfg.Ratio)
+	case math.Abs(cfg.Ratio*budgetScale-math.Round(cfg.Ratio*budgetScale)) > 1e-9:
+		// Rounding would silently change the ratio asked for.
+		return nil, invalidConfig("retry budget: Ratio must be a multiple of %v, got %v", 1.0/budgetScale, cfg.Ratio)
 	case math.IsNaN(cfg.MinPerSecond) || cfg.MinPerSecond < 0 || cfg.MinPerSecond > MaxBudgetMinPerSecond:
 		return nil, invalidConfig("retry budget: MinPerSecond must be between 0 and %v, got %v", MaxBudgetMinPerSecond, cfg.MinPerSecond)
 	case cfg.Burst < 1 || cfg.Burst > MaxBudgetBurst:
