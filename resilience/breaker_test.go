@@ -1,0 +1,427 @@
+package resilience
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yesoreyeram/waft/faults"
+)
+
+func newTestBreaker(t *testing.T, cfg CircuitBreakerConfig) (*CircuitBreaker, *fakeClock, *[]StateChange) {
+	t.Helper()
+	fc := newFakeClock()
+	cfg.Clock = fc
+	var changes []StateChange
+	var mu sync.Mutex
+	user := cfg.Hooks.OnStateChange
+	cfg.Hooks.OnStateChange = func(c StateChange) {
+		mu.Lock()
+		changes = append(changes, c)
+		mu.Unlock()
+		if user != nil {
+			user(c)
+		}
+	}
+	b, err := NewCircuitBreaker(cfg)
+	if err != nil {
+		t.Fatalf("NewCircuitBreaker: %v", err)
+	}
+	return b, fc, &changes
+}
+
+func returning(err error) func(context.Context) error {
+	return func(context.Context) error { return err }
+}
+
+func TestBreakerConsecutiveFailures(t *testing.T) {
+	var rejections []Rejection
+	b, fc, changes := newTestBreaker(t, CircuitBreakerConfig{
+		Name: "dep", ConsecutiveFailures: 3, OpenDuration: time.Minute,
+		Hooks: Hooks{OnReject: func(r Rejection) { rejections = append(rejections, r) }},
+	})
+	ctx := context.Background()
+	// A success resets the count.
+	for _, err := range []error{errUnavailable, errUnavailable, nil, errUnavailable, errUnavailable} {
+		_ = b.Execute(ctx, returning(err))
+	}
+	if b.State() != StateClosed {
+		t.Fatalf("state = %v, want closed", b.State())
+	}
+	if got := b.Execute(ctx, returning(errUnavailable)); !errors.Is(got, errUnavailable) {
+		t.Fatalf("Execute = %v, want fn error unchanged", got)
+	}
+	if b.State() != StateOpen {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+	called := false
+	err := b.Execute(ctx, func(context.Context) error { called = true; return nil })
+	if called || !errors.Is(err, ErrCircuitOpen) || !faults.IsRetryable(err) {
+		t.Fatalf("Execute while open = %v, called %v", err, called)
+	}
+	if d, ok := RetryAfterOf(err); !ok || d != time.Minute {
+		t.Errorf("RetryAfterOf = %v, %v", d, ok)
+	}
+	if len(rejections) != 1 || rejections[0].Name != "dep" || !errors.Is(rejections[0].Err, ErrCircuitOpen) {
+		t.Errorf("rejections = %+v", rejections)
+	}
+	fc.Advance(30 * time.Second)
+	err = b.Execute(ctx, returning(nil))
+	if d, _ := RetryAfterOf(err); d != 30*time.Second {
+		t.Errorf("RetryAfterOf = %v, want 30s", d)
+	}
+	fc.Advance(30 * time.Second)
+	if err := b.Execute(ctx, returning(nil)); err != nil {
+		t.Fatalf("probe = %v", err)
+	}
+	if b.State() != StateClosed {
+		t.Fatalf("state = %v, want closed", b.State())
+	}
+	want := []State{StateClosed, StateOpen, StateOpen, StateHalfOpen, StateHalfOpen, StateClosed}
+	if len(*changes) != 3 {
+		t.Fatalf("changes = %+v", *changes)
+	}
+	for i, c := range *changes {
+		if c.From != want[2*i] || c.To != want[2*i+1] || c.Name != "dep" || c.At.IsZero() {
+			t.Errorf("change %d = %+v", i, c)
+		}
+	}
+}
+
+func TestBreakerFailureRatio(t *testing.T) {
+	tests := []struct {
+		name     string
+		outcomes string // f = failure, s = success, + = advance 11s
+		want     State
+	}{
+		{name: "below min requests", outcomes: "fffffffff", want: StateClosed},
+		{name: "ratio reached", outcomes: "sssssfffff", want: StateOpen},
+		{name: "ratio not reached", outcomes: "ssssssffff", want: StateClosed},
+		{name: "old buckets expire", outcomes: "fffffffff+f", want: StateClosed},
+		{name: "window refills", outcomes: "fffffffff+ffffffffff", want: StateOpen},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{FailureRatio: 0.5, MinRequests: 10, Window: 10 * time.Second})
+			for _, c := range tt.outcomes {
+				switch c {
+				case '+':
+					fc.Advance(11 * time.Second)
+				case 'f':
+					_ = b.Execute(context.Background(), returning(errUnavailable))
+				case 's':
+					_ = b.Execute(context.Background(), returning(nil))
+				}
+				fc.Advance(10 * time.Millisecond)
+			}
+			if b.State() != tt.want {
+				t.Fatalf("state = %v, want %v", b.State(), tt.want)
+			}
+		})
+	}
+}
+
+func TestBreakerHalfOpen(t *testing.T) {
+	open := func(t *testing.T, probes int) (*CircuitBreaker, *fakeClock) {
+		b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 1, OpenDuration: time.Second, HalfOpenProbes: probes})
+		_ = b.Execute(context.Background(), returning(errUnavailable))
+		fc.Advance(time.Second)
+		return b, fc
+	}
+	ctx := context.Background()
+
+	t.Run("probes limited", func(t *testing.T) {
+		b, _ := open(t, 2)
+		// Nested calls run while the outer probe is in flight.
+		var inner1, inner2 error
+		err := b.Execute(ctx, func(context.Context) error {
+			inner1 = b.Execute(ctx, func(context.Context) error {
+				inner2 = b.Execute(ctx, returning(nil))
+				return nil
+			})
+			return nil
+		})
+		if err != nil || inner1 != nil {
+			t.Fatalf("probes = %v, %v", err, inner1)
+		}
+		if !errors.Is(inner2, ErrCircuitOpen) {
+			t.Fatalf("third probe = %v, want circuit open", inner2)
+		}
+		if _, ok := RetryAfterOf(inner2); ok {
+			t.Error("half-open rejection has a retry-after hint")
+		}
+		if b.State() != StateClosed {
+			t.Fatalf("state = %v, want closed after 2 successes", b.State())
+		}
+	})
+	t.Run("failure reopens", func(t *testing.T) {
+		b, _ := open(t, 3)
+		_ = b.Execute(ctx, returning(nil))
+		_ = b.Execute(ctx, returning(errUnavailable))
+		if b.State() != StateOpen {
+			t.Fatalf("state = %v, want open", b.State())
+		}
+	})
+	t.Run("cancellation frees the probe", func(t *testing.T) {
+		b, _ := open(t, 1)
+		_ = b.Execute(ctx, returning(context.Canceled))
+		if b.State() != StateHalfOpen {
+			t.Fatalf("state = %v", b.State())
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		_ = b.Execute(cctx, func(context.Context) error { cancel(); return errors.New("aborted") })
+		if b.State() != StateHalfOpen {
+			t.Fatalf("state = %v", b.State())
+		}
+		if err := b.Execute(ctx, returning(nil)); err != nil {
+			t.Fatalf("probe rejected after canceled probes: %v", err)
+		}
+		if b.State() != StateClosed {
+			t.Fatalf("state = %v, want closed", b.State())
+		}
+	})
+	t.Run("non-failure error is a success", func(t *testing.T) {
+		b, _ := open(t, 1)
+		_ = b.Execute(ctx, returning(errInvalid))
+		if b.State() != StateClosed {
+			t.Fatalf("state = %v, want closed", b.State())
+		}
+	})
+}
+
+func TestBreakerIgnoresRejections(t *testing.T) {
+	b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 1, OpenDuration: time.Second})
+	ctx := context.Background()
+	_ = b.Execute(ctx, returning(errUnavailable))
+	fc.Advance(time.Second)
+	for _, rej := range []error{
+		ErrBulkheadFull.WithDetail("inner"),
+		WithRetryAfter(ErrRateLimited, time.Second),
+		fmt.Errorf("inner breaker: %w", ErrCircuitOpen),
+	} {
+		_ = b.Execute(ctx, returning(rej))
+		if b.State() != StateHalfOpen {
+			t.Fatalf("rejection %v changed state to %v", rej, b.State())
+		}
+	}
+	if err := b.Execute(ctx, returning(nil)); err != nil || b.State() != StateClosed {
+		t.Fatalf("probe = %v, state %v", err, b.State())
+	}
+}
+
+func TestBreakerStaleResultsIgnored(t *testing.T) {
+	b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 1, OpenDuration: time.Second})
+	ctx := context.Background()
+	_ = b.Execute(ctx, func(context.Context) error {
+		// While this call runs, another trips the breaker and it moves to
+		// half-open.
+		_ = b.Execute(ctx, returning(errUnavailable))
+		fc.Advance(time.Second)
+		if err := b.Execute(ctx, func(context.Context) error {
+			if b.State() != StateHalfOpen {
+				t.Errorf("state = %v, want half-open", b.State())
+			}
+			return errUnavailable
+		}); !errors.Is(err, errUnavailable) {
+			t.Errorf("probe = %v", err)
+		}
+		return nil // admitted while closed: must not close the breaker
+	})
+	if b.State() != StateOpen {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+}
+
+func TestBreakerPanics(t *testing.T) {
+	ctx := context.Background()
+	t.Run("panic in fn is a failure", func(t *testing.T) {
+		b, _, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 1})
+		func() {
+			defer func() { _ = recover() }()
+			_ = b.Execute(ctx, func(context.Context) error { panic("boom") })
+		}()
+		if b.State() != StateOpen {
+			t.Fatalf("state = %v, want open", b.State())
+		}
+	})
+	t.Run("panic in hook frees the probe", func(t *testing.T) {
+		panicking := true
+		b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{
+			ConsecutiveFailures: 1, OpenDuration: time.Second,
+			Hooks: Hooks{OnStateChange: func(c StateChange) {
+				if panicking && c.To == StateHalfOpen {
+					panic("hook")
+				}
+			}},
+		})
+		_ = b.Execute(ctx, returning(errUnavailable))
+		fc.Advance(time.Second)
+		called := false
+		func() {
+			defer func() {
+				if r := recover(); r != "hook" {
+					t.Errorf("recover = %v", r)
+				}
+			}()
+			_ = b.Execute(ctx, func(context.Context) error { called = true; return nil })
+		}()
+		if called {
+			t.Error("fn ran after the hook panicked")
+		}
+		panicking = false
+		if err := b.Execute(ctx, returning(nil)); err != nil {
+			t.Fatalf("probe slot leaked: %v", err)
+		}
+		if b.State() != StateClosed {
+			t.Fatalf("state = %v", b.State())
+		}
+	})
+	t.Run("panic in hook after fn records once", func(t *testing.T) {
+		b, _, _ := newTestBreaker(t, CircuitBreakerConfig{
+			ConsecutiveFailures: 1,
+			Hooks:               Hooks{OnStateChange: func(StateChange) { panic("hook") }},
+		})
+		func() {
+			defer func() { _ = recover() }()
+			_ = b.Execute(ctx, returning(errUnavailable))
+		}()
+		if b.State() != StateOpen {
+			t.Fatalf("state = %v", b.State())
+		}
+	})
+}
+
+func TestBreakerIsFailure(t *testing.T) {
+	tests := []struct {
+		err  error
+		want bool
+	}{
+		{errUnavailable, true},
+		{errors.New("unclassified"), true},
+		{context.DeadlineExceeded, true},
+		{faults.New(faults.Internal, "test.bug", ""), true},
+		{errInvalid, false},
+		{errLimit, false},
+		{faults.New(faults.NotFound, "test.nf", ""), false},
+		{faults.New(faults.Auth, "test.auth", ""), false},
+		{faults.New(faults.Policy, "test.policy", ""), false},
+		{faults.New(faults.Conflict, "test.conflict", ""), false},
+		{faults.New(faults.Permanent, "test.perm", ""), false},
+	}
+	for _, tt := range tests {
+		if got := DefaultIsFailure(tt.err); got != tt.want {
+			t.Errorf("DefaultIsFailure(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+	b, _, _ := newTestBreaker(t, CircuitBreakerConfig{
+		ConsecutiveFailures: 1,
+		IsFailure:           func(err error) bool { return errors.Is(err, errInvalid) },
+	})
+	_ = b.Execute(context.Background(), returning(errUnavailable))
+	if b.State() != StateClosed {
+		t.Fatal("custom IsFailure ignored")
+	}
+	_ = b.Execute(context.Background(), returning(errInvalid))
+	if b.State() != StateOpen {
+		t.Fatal("custom IsFailure ignored")
+	}
+}
+
+func TestBreakerContextAndNil(t *testing.T) {
+	b, _, _ := newTestBreaker(t, CircuitBreakerConfig{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if err := b.Execute(ctx, func(context.Context) error { called = true; return nil }); !errors.Is(err, context.Canceled) || called {
+		t.Fatalf("Execute = %v, called %v", err, called)
+	}
+	if err := b.Execute(context.Background(), nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Execute(nil) = %v", err)
+	}
+}
+
+func TestBreakerConcurrent(t *testing.T) {
+	b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 3, FailureRatio: 0.5, OpenDuration: time.Millisecond, HalfOpenProbes: 2})
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(g), 0))
+			for range 500 {
+				var err error
+				if r.IntN(2) == 0 {
+					err = errUnavailable
+				}
+				_ = b.Execute(context.Background(), returning(err))
+				fc.Advance(time.Duration(r.IntN(2)) * time.Millisecond)
+			}
+		})
+	}
+	wg.Wait()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.admitted > b.probes || b.admitted < 0 {
+		t.Fatalf("admitted = %d", b.admitted)
+	}
+}
+
+func TestStateString(t *testing.T) {
+	for s, want := range map[State]string{StateClosed: "closed", StateOpen: "open", StateHalfOpen: "half_open", State(9): "State(9)"} {
+		if got := s.String(); got != want {
+			t.Errorf("%d.String() = %q, want %q", int(s), got, want)
+		}
+	}
+}
+
+func TestNewCircuitBreakerValidation(t *testing.T) {
+	tests := []CircuitBreakerConfig{
+		{ConsecutiveFailures: -1},
+		{ConsecutiveFailures: MaxBreakerCount + 1},
+		{FailureRatio: -0.1},
+		{FailureRatio: 1.1},
+		{FailureRatio: math.NaN()},
+		{Window: -1},
+		{Window: MaxDurationLimit + 1},
+		{WindowBuckets: -1},
+		{WindowBuckets: MaxWindowBuckets + 1},
+		{Window: 5 * time.Millisecond, WindowBuckets: 10},
+		{MinRequests: -1},
+		{OpenDuration: -1},
+		{OpenDuration: MaxDurationLimit + 1},
+		{HalfOpenProbes: -1},
+		{HalfOpenProbes: MaxBreakerCount + 1},
+	}
+	for i, cfg := range tests {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			b, err := NewCircuitBreaker(cfg)
+			if b != nil || !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("NewCircuitBreaker(%+v) = %v, %v", cfg, b, err)
+			}
+		})
+	}
+}
+
+func TestWindow(t *testing.T) {
+	epoch := time.Unix(1000, 0)
+	w := newWindow(epoch, 10*time.Second, 10)
+	w.add(epoch.Add(-time.Second), true) // before the epoch: bucket 0
+	w.add(epoch.Add(500*time.Millisecond), false)
+	if total, failed := w.counts(epoch.Add(time.Second)); total != 2 || failed != 1 {
+		t.Fatalf("counts = %d, %d", total, failed)
+	}
+	w.add(epoch.Add(10*time.Second+time.Millisecond), true) // reuses slot 0
+	if total, failed := w.counts(epoch.Add(10 * time.Second)); total != 1 || failed != 1 {
+		t.Fatalf("counts after wrap = %d, %d", total, failed)
+	}
+	if total, _ := w.counts(epoch.Add(time.Hour)); total != 0 {
+		t.Fatalf("counts after an hour = %d", total)
+	}
+	w.reset()
+	if total, _ := w.counts(epoch.Add(10 * time.Second)); total != 0 {
+		t.Fatalf("counts after reset = %d", total)
+	}
+}

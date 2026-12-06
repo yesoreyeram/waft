@@ -1,0 +1,295 @@
+package resilience
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/yesoreyeram/waft/faults"
+)
+
+// Limits on configuration values, so that every loop, wait and buffer in
+// this package is bounded.
+const (
+	// MaxAttemptsLimit is the largest allowed [RetryConfig.MaxAttempts].
+	MaxAttemptsLimit = 100
+	// MaxDurationLimit is the largest allowed value of every duration in a
+	// configuration of this package.
+	MaxDurationLimit = 24 * time.Hour
+	// MaxMultiplierLimit is the largest allowed [RetryConfig.Multiplier].
+	MaxMultiplierLimit = 100.0
+)
+
+// Default retry settings, used for zero fields of [RetryConfig].
+const (
+	DefaultMaxAttempts  = 3
+	DefaultInitialDelay = 100 * time.Millisecond
+	DefaultMaxDelay     = 10 * time.Second
+	DefaultMultiplier   = 2.0
+)
+
+// RetryConfig configures a [RetryPolicy]. Zero fields take the documented
+// defaults; negative or out-of-range values are rejected by
+// [NewRetryPolicy].
+type RetryConfig struct {
+	// Name identifies the policy in hook events, for example the name of
+	// the dependency. Optional.
+	Name string
+	// MaxAttempts is the total number of calls to fn, including the first,
+	// from 1 to [MaxAttemptsLimit]. Default [DefaultMaxAttempts]. 1
+	// disables retries.
+	MaxAttempts int
+	// InitialDelay is the backoff ceiling before the first retry. Default
+	// [DefaultInitialDelay]; at most MaxDelay.
+	InitialDelay time.Duration
+	// MaxDelay caps the backoff ceiling. Default [DefaultMaxDelay]; at most
+	// [MaxDurationLimit].
+	MaxDelay time.Duration
+	// Multiplier grows the backoff ceiling after each retry, from 1 to
+	// [MaxMultiplierLimit]. Default [DefaultMultiplier].
+	Multiplier float64
+	// MaxRetryAfter is the longest retry-after hint (see [RetryAfterer])
+	// Retry is willing to wait. An error whose hint is longer is returned
+	// at once. Default MaxDelay; at most [MaxDurationLimit].
+	MaxRetryAfter time.Duration
+	// AttemptTimeout, if positive, bounds each call to fn: fn gets a
+	// context whose deadline is the earlier of the parent's deadline and
+	// now + AttemptTimeout (see [WithAttemptTimeout]). At most
+	// [MaxDurationLimit]. Measured by the real clock, like every context
+	// deadline.
+	AttemptTimeout time.Duration
+	// Budget, if not nil, limits retries across all calls that share it.
+	Budget *RetryBudget
+	// Clock is the time source. Default [SystemClock].
+	Clock Clock
+	// Rand is the jitter source. Default: the math/rand/v2 top-level
+	// functions. Pass rand.New(rand.NewPCG(seed1, seed2)) for reproducible
+	// delays. The policy serialises access to it, so it may be shared by
+	// concurrent calls; do not use it elsewhere at the same time.
+	Rand *rand.Rand
+	// Hooks receive [Hooks.OnRetry] before each wait and [Hooks.OnReject]
+	// when the budget denies a retry.
+	Hooks Hooks
+}
+
+// RetryPolicy is a validated retry configuration. It is safe for concurrent
+// use by multiple goroutines.
+type RetryPolicy struct {
+	name           string
+	maxAttempts    int
+	initialDelay   time.Duration
+	maxDelay       time.Duration
+	multiplier     float64
+	maxRetryAfter  time.Duration
+	attemptTimeout time.Duration
+	budget         *RetryBudget
+	clock          Clock
+	hooks          Hooks
+
+	randMu sync.Mutex
+	rand   *rand.Rand // nil: top-level functions
+}
+
+// NewRetryPolicy validates cfg, applies defaults and returns a policy. The
+// error has code [CodeInvalidConfig].
+func NewRetryPolicy(cfg RetryConfig) (*RetryPolicy, error) {
+	if cfg.MaxAttempts == 0 {
+		cfg.MaxAttempts = DefaultMaxAttempts
+	}
+	if cfg.InitialDelay == 0 {
+		cfg.InitialDelay = DefaultInitialDelay
+	}
+	if cfg.MaxDelay == 0 {
+		cfg.MaxDelay = max(DefaultMaxDelay, cfg.InitialDelay)
+	}
+	if cfg.Multiplier == 0 {
+		cfg.Multiplier = DefaultMultiplier
+	}
+	if cfg.MaxRetryAfter == 0 {
+		cfg.MaxRetryAfter = cfg.MaxDelay
+	}
+	switch {
+	case cfg.MaxAttempts < 1 || cfg.MaxAttempts > MaxAttemptsLimit:
+		return nil, invalidConfig("retry: MaxAttempts must be between 1 and %d, got %d", MaxAttemptsLimit, cfg.MaxAttempts)
+	case cfg.InitialDelay < 0:
+		return nil, invalidConfig("retry: InitialDelay must not be negative, got %v", cfg.InitialDelay)
+	case cfg.MaxDelay < cfg.InitialDelay || cfg.MaxDelay > MaxDurationLimit:
+		return nil, invalidConfig("retry: MaxDelay must be between InitialDelay (%v) and %v, got %v", cfg.InitialDelay, MaxDurationLimit, cfg.MaxDelay)
+	case math.IsNaN(cfg.Multiplier) || cfg.Multiplier < 1 || cfg.Multiplier > MaxMultiplierLimit:
+		return nil, invalidConfig("retry: Multiplier must be between 1 and %v, got %v", MaxMultiplierLimit, cfg.Multiplier)
+	case cfg.MaxRetryAfter < 0 || cfg.MaxRetryAfter > MaxDurationLimit:
+		return nil, invalidConfig("retry: MaxRetryAfter must be between 0 and %v, got %v", MaxDurationLimit, cfg.MaxRetryAfter)
+	case cfg.AttemptTimeout < 0 || cfg.AttemptTimeout > MaxDurationLimit:
+		return nil, invalidConfig("retry: AttemptTimeout must be between 0 and %v, got %v", MaxDurationLimit, cfg.AttemptTimeout)
+	}
+	return &RetryPolicy{
+		name:           cfg.Name,
+		maxAttempts:    cfg.MaxAttempts,
+		initialDelay:   cfg.InitialDelay,
+		maxDelay:       cfg.MaxDelay,
+		multiplier:     cfg.Multiplier,
+		maxRetryAfter:  cfg.MaxRetryAfter,
+		attemptTimeout: cfg.AttemptTimeout,
+		budget:         cfg.Budget,
+		clock:          clockOrSystem(cfg.Clock),
+		hooks:          cfg.Hooks,
+		rand:           cfg.Rand,
+	}, nil
+}
+
+// Retry calls fn until it succeeds, returns an error that should not be
+// retried, or the policy gives up. Between attempts it waits a random delay
+// in [0, ceiling] ("full jitter"), where the ceiling starts at InitialDelay
+// and is multiplied by Multiplier after each retry, capped at MaxDelay.
+//
+// Which errors are retried:
+//
+//   - errors for which [faults.IsRetryable] is true (category
+//     [faults.Retryable]), such as a timeout or an open circuit;
+//   - errors in category [faults.Limit] only if they carry a retry-after
+//     hint ([RetryAfterOf]);
+//   - never an error that already reports an exhausted retry loop
+//     ([ErrRetriesExhausted] or [ErrRetryBudgetExhausted] in its chain), so
+//     nested Retry calls do not multiply attempts.
+//
+// A retry-after hint makes Retry wait at least that long; an error whose
+// hint exceeds MaxRetryAfter is returned at once.
+//
+// Retry checks ctx before every attempt and never calls fn once ctx is
+// done; it does not wait past the context deadline either: if the next
+// delay would reach the deadline, it stops early. Every other error is
+// returned unchanged. When Retry gives up on a retryable error it returns
+// an error with code [CodeRetriesExhausted] (or [CodeRetryBudgetExhausted]
+// when the budget denies the retry) that wraps the last error and copies
+// its category and public message, so [faults.CategoryOf], [errors.Is]
+// and [errors.As] still see the underlying failure. If ctx is done before
+// the first attempt, Retry returns ctx.Err().
+//
+// A panic in fn is not recovered; it propagates to the caller. Retry
+// returns an [ErrInvalidConfig] error if p or fn is nil.
+func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) error) error {
+	if p == nil || fn == nil {
+		return invalidConfig("retry: policy and fn must not be nil")
+	}
+	var last error
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if last == nil {
+				return err
+			}
+			return giveUp(ErrRetriesExhausted, last,
+				fmt.Sprintf("context done after %d attempts", attempt-1), err)
+		}
+		if attempt == 1 && p.budget != nil {
+			p.budget.RecordRequest()
+		}
+		err := p.call(ctx, fn)
+		if err == nil {
+			return nil
+		}
+		last = err
+		delay, ok := p.nextDelay(err, attempt)
+		if !ok {
+			return err
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			// Do not spend budget or report a retry that cannot happen.
+			return giveUp(ErrRetriesExhausted, err,
+				fmt.Sprintf("context done after %d attempts", attempt), cerr)
+		}
+		if attempt >= p.maxAttempts {
+			return giveUp(ErrRetriesExhausted, err,
+				fmt.Sprintf("%d attempts", attempt), nil)
+		}
+		if dl, has := ctx.Deadline(); has && dl.Sub(p.clock.Now()) <= delay {
+			return giveUp(ErrRetriesExhausted, err,
+				fmt.Sprintf("%d attempts; next delay %v reaches the context deadline", attempt, delay), nil)
+		}
+		if p.budget != nil && !p.budget.AllowRetry() {
+			rejected := giveUp(ErrRetryBudgetExhausted, err,
+				fmt.Sprintf("%d attempts", attempt), nil)
+			p.hooks.reject(Rejection{Name: p.name, Err: rejected})
+			return rejected
+		}
+		p.hooks.retry(RetryEvent{Name: p.name, Attempt: attempt, Delay: delay, Err: err})
+		if serr := p.clock.Sleep(ctx, delay); serr != nil {
+			return giveUp(ErrRetriesExhausted, err,
+				fmt.Sprintf("context done after %d attempts", attempt), serr)
+		}
+	}
+}
+
+// call runs fn with the per-attempt timeout, if any.
+func (p *RetryPolicy) call(ctx context.Context, fn func(context.Context) error) error {
+	if p.attemptTimeout <= 0 {
+		return fn(ctx)
+	}
+	actx, cancel := WithAttemptTimeout(ctx, p.attemptTimeout)
+	defer cancel()
+	return fn(actx)
+}
+
+// nextDelay decides whether err may be retried after the given attempt and
+// returns the delay before the next attempt.
+func (p *RetryPolicy) nextDelay(err error, attempt int) (time.Duration, bool) {
+	if errors.Is(err, ErrRetriesExhausted) || errors.Is(err, ErrRetryBudgetExhausted) {
+		return 0, false
+	}
+	hint, hasHint := RetryAfterOf(err)
+	switch faults.CategoryOf(err) {
+	case faults.Retryable:
+	case faults.Limit:
+		if !hasHint {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if hasHint && hint > p.maxRetryAfter {
+		return 0, false
+	}
+	delay := p.jitter(backoffCeiling(p.initialDelay, p.maxDelay, p.multiplier, attempt))
+	if hasHint {
+		delay = max(delay, hint)
+	}
+	return delay, true
+}
+
+// jitter returns a uniformly random duration in [0, ceiling].
+func (p *RetryPolicy) jitter(ceiling time.Duration) time.Duration {
+	if ceiling <= 0 {
+		return 0
+	}
+	// ceiling <= MaxDurationLimit, so ceiling+1 cannot overflow.
+	if p.rand == nil {
+		return time.Duration(rand.Int64N(int64(ceiling) + 1))
+	}
+	p.randMu.Lock()
+	defer p.randMu.Unlock()
+	return time.Duration(p.rand.Int64N(int64(ceiling) + 1))
+}
+
+// backoffCeiling returns min(maxDelay, initial * multiplier^(retry-1)) for
+// retry >= 1, computed without overflow: the growth stops as soon as the
+// next step would reach maxDelay. It returns 0 for invalid arguments.
+func backoffCeiling(initial, maxDelay time.Duration, multiplier float64, retry int) time.Duration {
+	if initial <= 0 || maxDelay <= 0 || retry < 1 || !(multiplier >= 1) {
+		return 0
+	}
+	d := min(initial, maxDelay)
+	if multiplier == 1 {
+		return d
+	}
+	for i := 1; i < retry && d < maxDelay; i++ {
+		next := float64(d) * multiplier
+		if !(next < float64(maxDelay)) { // also catches +Inf
+			return maxDelay
+		}
+		d = time.Duration(next)
+	}
+	return d
+}
