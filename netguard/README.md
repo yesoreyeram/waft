@@ -1,0 +1,100 @@
+# netguard
+
+Outbound network safety for every request Waft makes: a deny-by-default egress allow list, SSRF protection at connection time, and a TLS policy.
+
+```sh
+go get github.com/yesoreyeram/waft/netguard
+```
+
+Layer 1. Depends only on `faults` and the standard library.
+
+## What it gives you
+
+- `Policy` and `New(Policy, ...Option) (*Guard, error)`: the policy is validated once and the `Guard` is immutable and safe for concurrent use. The zero `Policy` denies everything.
+- `Guard.Transport(base)`: an `http.RoundTripper` that wraps a clone of `base` (or a transport with the usual defaults when `base` is nil) and enforces the policy. `base` is never modified, and the wrapped transport is not exposed, so its guarded settings cannot be changed later.
+- `Guard.CheckRedirect`: an `http.Client` `CheckRedirect` function.
+- `Guard.CheckURL`, `Guard.CheckAddr` and `Guard.DialContext` for callers that are not HTTP clients.
+
+### Allow list
+
+Rules have the form `scheme://host[:port]`:
+
+| Rule | Matches |
+| --- | --- |
+| `https://api.example.com` | `https://api.example.com:443`, also `API.Example.com.` |
+| `http://api.example.com:8080` | only port 8080 over http |
+| `https://*.example.org` | `https://a.example.org`, `https://a.b.example.org`, not `https://example.org` |
+| `http://10.1.2.3:8080` | that IPv4 address (it must also be in `AllowedPrefixes`, being private) |
+| `https://[2001:db8::1]` | that IPv6 address |
+
+Only `http` and `https`. Ports default to 80 and 443. IP rules match that exact address: an IPv4 rule does not match the IPv4-mapped IPv6 form. Wildcards are a leading `*.` over a name of at least two labels. Rules have no user information, path, query or fragment.
+
+Request URLs are refused when they carry user information (`https://user:pw@host`, or the confusing `https://allowed.com@evil.com`), have an IPv6 zone, a non-ASCII host (use the `xn--` form), or a numeric host that is not a canonical IP address (`127.1`, `2130706433`, `0x7f.1`, `1.2.3.4.`), which some resolvers would turn into an address.
+
+The round tripper checks the URL of every request, including each redirect hop and requests sent over a reused HTTP/2 connection, before the wrapped transport sees it. `CheckRedirect` adds a redirect limit (`MaxRedirects`, default 10, `NoRedirects` for none) and refuses https to http downgrades unless `AllowHTTPSDowngrade` is set.
+
+### Address checks (SSRF)
+
+Every connection is checked in the dialer's `ControlContext` hook, after DNS resolution and immediately before `connect(2)`, on the address actually connected to. A name that resolves, or rebinds, to an internal address is refused. When a name has several addresses, blocked ones fail and the others are tried.
+
+Blocked: loopback, RFC 1918 and unique local private ranges, carrier-grade NAT `100.64.0.0/10`, link-local, unspecified `0.0.0.0/8` and `::`, multicast, broadcast and reserved, documentation and benchmarking ranges, IETF protocol assignments, Teredo, IPv4-compatible and IPv4-translated IPv6, local-use NAT64, IPv6 outside `2000::/3`, and cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `169.254.169.253`, `100.100.100.200`, `168.63.129.16`, `fd00:ec2::254`, `fd00:ec2::23`). IPv4-mapped IPv6 addresses are checked as their IPv4 address; NAT64 `64:ff9b::/96` and 6to4 `2002::/16` addresses are blocked when the IPv4 address they embed is.
+
+`AllowedPrefixes` opts specific ranges back in, for example `10.20.0.0/16` for an on-premises service or `127.0.0.0/8` in tests. Cloud metadata endpoints, `0.0.0.0/8` and `::` stay blocked.
+
+### TLS
+
+`TLS.MinVersion` is TLS 1.2 by default (1.3 allowed). `TLS.RootCAs` replaces the system roots. A base transport with `InsecureSkipVerify` is refused; only the `InsecureSkipVerifyForTesting()` option, which no configuration file can set, turns verification off.
+
+### Proxy
+
+`Policy.Proxy` is an `http` or `https` proxy URL, optionally with credentials. The proxy must match an allow rule itself, and its address is checked when connecting. Environment variables such as `HTTPS_PROXY` are never read.
+
+Through a proxy, the target URL is still checked against the allow list, but the proxy resolves and connects to the target: the dial-time address checks apply to the proxy's address, not the target's. IP-literal targets are still address-checked. The proxy must enforce its own egress rules.
+
+## Errors
+
+Every error is a `*faults.Error`. Details name only the scheme, host, port or IP address, never user information, paths, queries, fragments, rule text or the proxy URL.
+
+| Code | Category | Meaning |
+| --- | --- | --- |
+| `netguard.policy_invalid` | `invalid` | `New` was given an invalid policy |
+| `netguard.transport_invalid` | `invalid` | the base transport has a custom TLS dialer |
+| `netguard.url_invalid` | `policy` | malformed or ambiguous URL or dial address |
+| `netguard.scheme_denied` | `policy` | not http or https, or not allowed for the host |
+| `netguard.host_denied` | `policy` | no allow rule matches the host |
+| `netguard.port_denied` | `policy` | a rule matches scheme and host but not the port |
+| `netguard.userinfo_denied` | `policy` | the URL has user information |
+| `netguard.address_blocked` | `policy` | the IP address is in a blocked range |
+| `netguard.redirect_denied` | `policy` | too many redirects, a downgrade, or a denied target (the cause says which) |
+| `netguard.tls_policy` | `policy` | a TLS setting violates the policy |
+
+`http.Client` wraps transport errors in a `*url.Error`, whose text includes the request URL (without its password, but with its query). When URLs may carry secrets, log `faults.CodeOf(err)` or the error from `faults.As`, not `err.Error()`.
+
+## Example
+
+```go
+g, err := netguard.New(netguard.Policy{
+	Allow: []string{"https://api.github.com", "https://*.example.com"},
+	TLS:   netguard.TLSPolicy{MinVersion: tls.VersionTLS13},
+})
+if err != nil {
+	return err
+}
+transport, err := g.Transport(nil)
+if err != nil {
+	return err
+}
+client := &http.Client{Transport: transport, CheckRedirect: g.CheckRedirect, Timeout: 30 * time.Second}
+
+resp, err := client.Get("http://169.254.169.254/latest/meta-data/")
+// faults.CodeOf(err) == netguard.CodeHostDenied (and, if it were allowed, CodeAddressBlocked)
+```
+
+## Non-goals
+
+- Not a firewall. It guards connections made through a `Guard`; code that dials on its own is not covered. Use network policy for defence in depth.
+- No payload inspection: request and response bodies and headers are not examined. The `Host` header and TLS server name are the caller's.
+- No DNS resolution of its own and no DNS caching; it checks whatever addresses the system resolver returns.
+- No proxy auto-configuration and no reading of proxy environment variables.
+- Not for UDP or other non-TCP protocols.
+- No logging, metrics or audit events: decisions are returned as errors for the caller to log and audit.

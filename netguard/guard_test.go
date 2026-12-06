@@ -1,0 +1,415 @@
+package netguard
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/yesoreyeram/waft/faults"
+)
+
+func mustNew(t testing.TB, p Policy, opts ...Option) *Guard {
+	t.Helper()
+	g, err := New(p, opts...)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return g
+}
+
+func wantCode(t testing.TB, err error, code string) {
+	t.Helper()
+	if code == "" {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("got nil error, want %s", code)
+	}
+	if got := faults.CodeOf(err); got != code {
+		t.Fatalf("code = %s, want %s (%v)", got, code, err)
+	}
+}
+
+func TestCodes(t *testing.T) {
+	seen := map[string]bool{}
+	for _, c := range Codes() {
+		if err := faults.ValidateCode(c); err != nil {
+			t.Errorf("%s: %v", c, err)
+		}
+		if !strings.HasPrefix(c, "netguard.") {
+			t.Errorf("%s: wrong namespace", c)
+		}
+		if seen[c] {
+			t.Errorf("%s: duplicate", c)
+		}
+		seen[c] = true
+		err := newError(c, "x")
+		want := faults.Policy
+		if c == CodePolicyInvalid || c == CodeTransportInvalid {
+			want = faults.Invalid
+		}
+		if faults.CategoryOf(err) != want {
+			t.Errorf("%s: category %s, want %s", c, faults.CategoryOf(err), want)
+		}
+		if faults.PublicMessage(err) == "" || strings.Contains(faults.PublicMessage(err), "x") {
+			t.Errorf("%s: bad public message %q", c, faults.PublicMessage(err))
+		}
+	}
+}
+
+func TestParseRule(t *testing.T) {
+	tests := []struct {
+		in       string
+		ok       bool
+		scheme   string
+		host     string
+		wildcard bool
+		port     uint16
+	}{
+		{"https://api.example.com", true, "https", "api.example.com", false, 443},
+		{"http://api.example.com", true, "http", "api.example.com", false, 80},
+		{"HTTPS://API.Example.COM./", true, "https", "api.example.com", false, 443},
+		{"https://api.example.com:8443", true, "https", "api.example.com", false, 8443},
+		{"https://*.example.com", true, "https", "example.com", true, 443},
+		{"http://10.1.2.3:8080", true, "http", "10.1.2.3", false, 8080},
+		{"https://[2001:db8::1]:443", true, "https", "2001:db8::1", false, 443},
+		{"http://localhost", true, "http", "localhost", false, 80},
+		{"https://xn--bcher-kva.example", true, "https", "xn--bcher-kva.example", false, 443},
+
+		{"", false, "", "", false, 0},
+		{"api.example.com", false, "", "", false, 0},
+		{"ftp://example.com", false, "", "", false, 0},
+		{"https://", false, "", "", false, 0},
+		{"https://example.com/path", false, "", "", false, 0},
+		{"https://example.com?q", false, "", "", false, 0},
+		{"https://example.com#f", false, "", "", false, 0},
+		{"https://user:pw@example.com", false, "", "", false, 0},
+		{"https://ex%61mple.com", false, "", "", false, 0},
+		{"https://example.com:", false, "", "", false, 0},
+		{"https://example.com:0", false, "", "", false, 0},
+		{"https://example.com:65536", false, "", "", false, 0},
+		{"https://example.com:+1", false, "", "", false, 0},
+		{"https://*.com", false, "", "", false, 0},
+		{"https://*", false, "", "", false, 0},
+		{"https://a.*.example.com", false, "", "", false, 0},
+		{"https://*.10.0.0.1", false, "", "", false, 0},
+		{"https://*.[::1]", false, "", "", false, 0},
+		{"https://bücher.example", false, "", "", false, 0},
+		{"https://ex_ample.com", false, "", "", false, 0},
+		{"https://-example.com", false, "", "", false, 0},
+		{"https://example-.com", false, "", "", false, 0},
+		{"https://example..com", false, "", "", false, 0},
+		{"https://example.com..", false, "", "", false, 0},
+		{"https://127.1", false, "", "", false, 0},
+		{"https://2130706433", false, "", "", false, 0},
+		{"https://0x7f.1", false, "", "", false, 0},
+		{"https://1.2.3.4.", false, "", "", false, 0},
+		{"https://[fe80::1%25en0]", false, "", "", false, 0},
+		{"https://[::ffff:10.0.0.1]", false, "", "", false, 0},
+		{"https://[1.2.3.4]", false, "", "", false, 0},
+		{"https://[::1", false, "", "", false, 0},
+		{"https://[::1]x", false, "", "", false, 0},
+		{"https://::1", false, "", "", false, 0},
+		{"https://" + strings.Repeat("a", 64) + ".com", false, "", "", false, 0},
+		{"https://" + strings.Repeat("a.", 150) + "com", false, "", "", false, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			r, reason := parseRule(tt.in)
+			if (reason == "") != tt.ok {
+				t.Fatalf("parseRule(%q) reason=%q, want ok=%v", tt.in, reason, tt.ok)
+			}
+			if !tt.ok {
+				return
+			}
+			if r.scheme != tt.scheme || r.host.String() != tt.host || r.wildcard != tt.wildcard || r.port != tt.port {
+				t.Fatalf("parseRule(%q) = %+v", tt.in, r)
+			}
+		})
+	}
+}
+
+func TestNewErrors(t *testing.T) {
+	pool := x509.NewCertPool()
+	tests := []struct {
+		name string
+		p    Policy
+	}{
+		{"bad rule", Policy{Allow: []string{"ftp://x.example"}}},
+		{"blocked IP rule", Policy{Allow: []string{"http://10.0.0.1"}}},
+		{"metadata IP rule", Policy{Allow: []string{"http://169.254.169.254"}, AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("169.254.0.0/16")}}},
+		{"too many rules", Policy{Allow: make([]string, MaxRules+1)}},
+		{"too many prefixes", Policy{AllowedPrefixes: make([]netip.Prefix, MaxAllowedPrefixes+1)}},
+		{"invalid prefix", Policy{AllowedPrefixes: []netip.Prefix{{}}}},
+		{"host bits", Policy{AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/8")}}},
+		{"zero bits", Policy{AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}}},
+		{"mapped prefix", Policy{AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("::ffff:10.0.0.0/104")}}},
+		{"redirects negative", Policy{MaxRedirects: -2}},
+		{"redirects large", Policy{MaxRedirects: MaxRedirectsLimit + 1}},
+		{"dial timeout", Policy{DialTimeout: -1}},
+		{"tls version", Policy{TLS: TLSPolicy{MinVersion: tls.VersionTLS11}}},
+		{"proxy unparsable", Policy{Proxy: "http://%zz"}},
+		{"proxy scheme", Policy{Proxy: "socks5://proxy.example:1080", Allow: []string{"http://proxy.example:1080"}}},
+		{"proxy path", Policy{Proxy: "http://proxy.example:3128/x", Allow: []string{"http://proxy.example:3128"}}},
+		{"proxy query", Policy{Proxy: "http://proxy.example:3128?secret=1", Allow: []string{"http://proxy.example:3128"}}},
+		{"proxy not allowed", Policy{Proxy: "http://user:hunter2@proxy.example:3128"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := New(tt.p)
+			wantCode(t, err, CodePolicyInvalid)
+			if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("error leaks secret: %v", err)
+			}
+		})
+	}
+
+	// Valid policies.
+	for _, p := range []Policy{
+		{},
+		{MaxRedirects: NoRedirects},
+		{MaxRedirects: MaxRedirectsLimit},
+		{TLS: TLSPolicy{MinVersion: tls.VersionTLS13, RootCAs: pool}},
+		{Allow: []string{"http://10.0.0.1"}, AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}},
+		{Allow: []string{"http://proxy.example:3128"}, Proxy: "http://user:pw@proxy.example:3128/"},
+	} {
+		if _, err := New(p, nil); err != nil {
+			t.Errorf("New(%+v): %v", p, err)
+		}
+	}
+}
+
+func TestCheckAddr(t *testing.T) {
+	g := mustNew(t, Policy{})
+	onPrem := mustNew(t, Policy{AllowedPrefixes: []netip.Prefix{
+		netip.MustParsePrefix("10.20.0.0/16"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("fd00::/8"),
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("2002:a14::/32"),
+	}})
+	tests := []struct {
+		addr    string
+		blocked bool
+		onPrem  bool // blocked with onPrem
+	}{
+		{"8.8.8.8", false, false},
+		{"1.1.1.1", false, false},
+		{"2606:4700:4700::1111", false, false},
+		{"0.0.0.0", true, true},
+		{"0.1.2.3", true, true},
+		{"10.0.0.1", true, true},
+		{"10.20.1.1", true, false},
+		{"100.64.0.1", true, true},
+		{"100.127.255.255", true, true},
+		{"100.128.0.0", false, false},
+		{"127.0.0.1", true, false},
+		{"127.255.255.254", true, false},
+		{"169.254.1.1", true, false},
+		{"169.254.169.254", true, true},
+		{"169.254.170.2", true, true},
+		{"100.100.100.200", true, true},
+		{"168.63.129.16", true, true},
+		{"172.16.0.1", true, true},
+		{"172.31.255.255", true, true},
+		{"172.32.0.0", false, false},
+		{"192.168.1.1", true, true},
+		{"192.0.0.192", true, true},
+		{"192.0.2.1", true, true},
+		{"198.18.0.1", true, true},
+		{"224.0.0.1", true, true},
+		{"239.255.255.255", true, true},
+		{"255.255.255.255", true, true},
+		{"240.0.0.1", true, true},
+		{"::", true, true},
+		{"::1", true, true},
+		{"::ffff:127.0.0.1", true, false},
+		{"::ffff:10.0.0.1", true, true},
+		{"::ffff:169.254.169.254", true, true},
+		{"::ffff:8.8.8.8", false, false},
+		{"::127.0.0.1", true, true},
+		{"::8.8.8.8", true, true},
+		{"::ffff:0:7f00:1", true, true},
+		{"64:ff9b::8.8.8.8", false, false},
+		{"64:ff9b::127.0.0.1", true, true},
+		{"64:ff9b::169.254.169.254", true, true},
+		{"64:ff9b:1::1", true, true},
+		{"2002:808:808::1", false, false},
+		{"2002:7f00:1::1", true, true},
+		{"2002:a14:101::1", true, false}, // 6to4 of 10.20.1.1, the IPv6 range is allowed
+		{"2002:a9fe:a9fe::1", true, true},
+		{"2001:0:4136:e378:8000:63bf:3fff:fdd2", true, true},
+		{"2001:db8::1", true, true},
+		{"3fff::1", true, true},
+		{"100::1", true, true},
+		{"fc00::1", true, true},
+		{"fd00::1", true, false},
+		{"fd00:ec2::254", true, true},
+		{"fd00:ec2::23", true, true},
+		{"fe80::1", true, true},
+		{"fec0::1", true, true},
+		{"ff02::1", true, true},
+		{"4000::1", true, true},
+		{"fe80::1%eth0", true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			a := netip.MustParseAddr(tt.addr)
+			check := func(g *Guard, blocked bool) {
+				t.Helper()
+				err := g.CheckAddr(a)
+				if blocked {
+					wantCode(t, err, CodeAddressBlocked)
+				} else {
+					wantCode(t, err, "")
+				}
+			}
+			check(g, tt.blocked)
+			check(onPrem, tt.onPrem)
+		})
+	}
+	wantCode(t, g.CheckAddr(netip.Addr{}), CodeAddressBlocked)
+}
+
+func TestCheckURL(t *testing.T) {
+	g := mustNew(t, Policy{
+		Allow: []string{
+			"https://api.example.com",
+			"http://api.example.com:8080",
+			"https://*.example.org",
+			"https://[2606:4700:4700::1111]",
+			"https://1.1.1.1:8443",
+			"http://10.20.0.5",
+		},
+		AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/16")},
+	})
+	tests := []struct {
+		url  string
+		code string
+	}{
+		{"https://api.example.com/v1?x=1", ""},
+		{"https://API.EXAMPLE.COM./", ""},
+		{"https://api.example.com:443/", ""},
+		{"https://api.example.com:0443/", ""},
+		{"https://api.example.com:/", ""},
+		{"HTTPS://api.example.com/", ""},
+		{"http://api.example.com:8080/", ""},
+		{"https://a.example.org/", ""},
+		{"https://a.b.example.org/", ""},
+		{"https://[2606:4700:4700::1111]/", ""},
+		{"https://1.1.1.1:8443/", ""},
+		{"http://10.20.0.5/", ""},
+
+		{"https://example.org/", CodeHostDenied},
+		{"https://evil.com/", CodeHostDenied},
+		{"https://api.example.com.evil.com/", CodeHostDenied},
+		{"https://xexample.org/", CodeHostDenied},
+		{"https://api.example.com@evil.com/", CodeUserinfoDenied},
+		{"https://user:secret@api.example.com/", CodeUserinfoDenied},
+		{"http://api.example.com/", CodePortDenied},
+		{"https://api.example.com:8080/", CodePortDenied},
+		{"https://1.1.1.1/", CodePortDenied},
+		{"http://1.1.1.1:8443/", CodeSchemeDenied},
+		{"ftp://api.example.com/", CodeSchemeDenied},
+		{"file:///etc/passwd", CodeSchemeDenied},
+		{"gopher://x/", CodeSchemeDenied},
+		{"//api.example.com/", CodeSchemeDenied},
+		{"https:api.example.com", CodeURLInvalid},
+		{"https:///path", CodeURLInvalid},
+		{"https://127.1/", CodeURLInvalid},
+		{"https://2130706433/", CodeURLInvalid},
+		{"https://0x7f.1/", CodeURLInvalid},
+		{"https://1.2.3.4./", CodeURLInvalid},
+		{"https://。example.org/", CodeURLInvalid},
+		{"https://ex_ample.org/", CodeURLInvalid},
+		{"https://[fe80::1%25en0]/", CodeURLInvalid},
+		{"https://127.0.0.1/", CodeAddressBlocked},
+		{"https://[::1]/", CodeAddressBlocked},
+		{"https://[::ffff:127.0.0.1]/", CodeAddressBlocked},
+		{"https://169.254.169.254/", CodeAddressBlocked},
+		{"https://[fd00:ec2::254]/", CodeAddressBlocked},
+		{"http://10.20.0.6/", CodeHostDenied},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			u, err := url.Parse(tt.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCode(t, g.CheckURL(u), tt.code)
+		})
+	}
+
+	// Hand-built URLs that url.Parse would not produce.
+	for _, tt := range []struct {
+		name string
+		u    *url.URL
+		code string
+	}{
+		{"nil", nil, CodeURLInvalid},
+		{"bad port", &url.URL{Scheme: "https", Host: "api.example.com:x"}, CodeURLInvalid},
+		{"port zero", &url.URL{Scheme: "https", Host: "api.example.com:0"}, CodeURLInvalid},
+		{"unbracketed v6", &url.URL{Scheme: "https", Host: "::1"}, CodeURLInvalid},
+		{"unclosed bracket", &url.URL{Scheme: "https", Host: "[::1"}, CodeURLInvalid},
+		{"junk after bracket", &url.URL{Scheme: "https", Host: "[::1]x"}, CodeURLInvalid},
+		{"space", &url.URL{Scheme: "https", Host: "api.example.com "}, CodeURLInvalid},
+		{"long scheme", &url.URL{Scheme: strings.Repeat("x", 40), Host: "a.example"}, CodeSchemeDenied},
+		{"odd scheme", &url.URL{Scheme: "a b", Host: "a.example"}, CodeSchemeDenied},
+		{"empty scheme", &url.URL{Host: "a.example"}, CodeSchemeDenied},
+		{"non-ASCII fold", &url.URL{Scheme: "httpſ", Host: "api.example.com"}, CodeSchemeDenied},
+		{"long host", &url.URL{Scheme: "https", Host: strings.Repeat("a", 300)}, CodeURLInvalid},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wantCode(t, g.CheckURL(tt.u), tt.code)
+		})
+	}
+}
+
+// TestNoSecretsInErrors checks that no error from CheckURL or
+// CheckRedirect contains user information, paths, queries or fragments.
+func TestNoSecretsInErrors(t *testing.T) {
+	g := mustNew(t, Policy{Allow: []string{"https://api.example.com"}})
+	for _, raw := range []string{
+		"https://user:hunter2@api.example.com/p4th?token=hunter2#hunter2",
+		"https://evil.example/p4th?token=hunter2#hunter2",
+		"http://api.example.com/p4th?token=hunter2",
+		"https://api.example.com:8443/p4th?token=hunter2",
+		"https://127.0.0.1/p4th?token=hunter2",
+		"https://127.1/p4th?token=hunter2",
+		"ftp://hunter2@x/p4th",
+		"hunter2://x/",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs := []error{g.CheckURL(u)}
+		req := newRequest(t, u)
+		prev := newRequest(t, mustParse(t, "https://api.example.com/"))
+		errs = append(errs, g.CheckRedirect(req, []*http.Request{prev}))
+		for _, err := range errs {
+			if err == nil {
+				t.Fatalf("%s: want an error", raw)
+			}
+			text := err.Error()
+			var fe *faults.Error
+			if errors.As(err, &fe) {
+				text += fe.Detail + faults.PublicMessage(err)
+			}
+			for _, secret := range []string{"hunter2", "p4th", "token"} {
+				if strings.Contains(text, secret) {
+					t.Errorf("%s: error contains %q: %s", raw, secret, text)
+				}
+			}
+		}
+	}
+}

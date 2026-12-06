@@ -3,6 +3,7 @@ go 1.27
 use (
 	./frame
 	./faults
+	./netguard
 	./obs
 	./tools/layercheck
 )
