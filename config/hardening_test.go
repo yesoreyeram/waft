@@ -140,3 +140,43 @@ func TestSecretMapKeysEncodeSafely(t *testing.T) {
 		t.Errorf("Describe = %q, %v", out, err)
 	}
 }
+
+// TestDescribeRejectsCyclicAndHugeValues checks that values yaml.v3 would
+// follow without a bound fail with an error naming only the type.
+func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
+	selfMap := map[string]any{}
+	selfMap["self"] = selfMap
+	selfSlice := []any{nil}
+	selfSlice[0] = selfSlice
+	type node struct{ Next *node }
+	loop := &node{}
+	loop.Next = loop
+	shared := []any{"leaf"}
+	for range 40 {
+		shared = []any{shared, shared}
+	}
+	deep := any("leaf")
+	for range 200 {
+		deep = []any{deep}
+	}
+	for name, v := range map[string]any{
+		"self map":   selfMap,
+		"self slice": selfSlice,
+		"pointer":    loop,
+		"shared":     shared,
+		"deep":       deep,
+		"in struct":  struct{ M map[string]any }{selfMap},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := Describe(v)
+			if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") || strings.Contains(err.Error(), "leaf") {
+				t.Errorf("Describe = %q, %v", out, err)
+			}
+		})
+	}
+	// Sharing without a cycle is fine while it stays small.
+	leaf := map[string]int{"a": 1}
+	if out, err := Describe(map[string]any{"x": leaf, "y": leaf}); err != nil || !strings.Contains(out, "a: 1") {
+		t.Errorf("Describe(shared leaf) = %q, %v", out, err)
+	}
+}
