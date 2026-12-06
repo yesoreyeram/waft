@@ -20,8 +20,9 @@ import (
 //
 // If cfg cannot be encoded, the error names only the Go type of cfg: the
 // encoder's error, or the panic of a custom MarshalYAML method, might
-// contain a value. Before encoding, Describe walks cfg without calling any
-// of its methods and refuses a value that refers to itself (through a
+// contain a value. Before encoding, Describe walks cfg, calling no
+// methods but MarshalYAML (whose result yaml.v3 encodes, so it is walked
+// too; it must return the same value each time), and refuses a value that refers to itself (through a
 // pointer, map or slice), is nested deeper than [maxDescribeDepth], or
 // would expand to more than [maxDescribeNodes] values, counting a value
 // reached twice twice, or would hold more than [maxDescribeBytes] of
@@ -30,8 +31,7 @@ import (
 // yaml.v3 expands from the type alone, and output past
 // [maxDescribeBytes]: yaml.v3 follows references without a bound, and a
 // stack overflow or exhausted memory cannot be recovered from. Values
-// that encode themselves (MarshalYAML, MarshalText) count as one, and
-// fields yaml.v3 skips (unexported, or tagged "-") are not walked.
+// that encode as text (MarshalText) count as one, and fields yaml.v3 skips (unexported, or tagged "-") are not walked.
 func Describe(cfg any) (out string, err error) {
 	failed := fmt.Errorf("config: describe: value of type %T could not be encoded", cfg)
 	tooLarge := fmt.Errorf("config: describe: value of type %T is cyclic, too deep or too large to encode", cfg)
@@ -115,8 +115,20 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 		return false
 	}
 	t := v.Type()
-	if t.Implements(yamlMarshalerType) || t.Implements(textMarshalerType) {
-		return true // encodes itself; its method is not called here
+	if t.Implements(yamlMarshalerType) && (v.Kind() != reflect.Pointer || !v.IsNil()) {
+		// yaml.v3 encodes what MarshalYAML returns, recursively, so the
+		// result is checked like any other value. MarshalYAML is called
+		// here once more than yaml.v3 calls it: it must return the same
+		// value each time. A method that fails or panics makes the
+		// encoding fail too, which Describe reports.
+		r, ok := marshalYAML(v)
+		if !ok || r == nil {
+			return true
+		}
+		return w.ok(reflect.ValueOf(r), depth+1)
+	}
+	if t.Implements(textMarshalerType) {
+		return true // encodes as the string MarshalText returns
 	}
 	switch v.Kind() {
 	case reflect.String:
@@ -208,6 +220,18 @@ func (w *describeWalk) fields(v reflect.Value, depth int, outer bool) bool {
 		}
 	}
 	return true
+}
+
+// marshalYAML calls v's MarshalYAML method, reporting false if it fails
+// or panics.
+func marshalYAML(v reflect.Value) (r any, ok bool) {
+	defer func() {
+		if recover() != nil {
+			r, ok = nil, false
+		}
+	}()
+	r, err := v.Interface().(yaml.Marshaler).MarshalYAML()
+	return r, err == nil
 }
 
 func (w *describeWalk) elems(v reflect.Value, depth int) bool {

@@ -257,12 +257,49 @@ func checkType(t reflect.Type, done map[reflect.Type]bool) error {
 		if inlineRepeats(t, map[reflect.Type]bool{}) {
 			return fmt.Errorf("config: %s is not supported: it inlines itself, a pointer to itself, or the same struct more than once", t)
 		}
-		for i := range t.NumField() {
-			if _, _, ok := fieldKey(t.Field(i)); ok {
-				if err := checkType(t.Field(i).Type, done); err != nil {
-					return err
-				}
+		return checkFields(t, done)
+	}
+	return nil
+}
+
+// checkFields checks the fields of struct t that yaml.v3 decodes into, as
+// its getStructInfo flattens them. yaml.v3 decodes an inline map's values
+// itself and flattens an inlined struct into t unless the struct has a
+// (new-style) UnmarshalYAML method, whatever other methods the map or
+// struct type has: a legacy UnmarshalYAML or one on an inline map type is
+// never called. Their contents are checked here even where [hasHook]
+// would exempt the type as an ordinary field. [inlineRepeats] has passed
+// for t, so the inline tree is finite.
+func checkFields(t reflect.Type, done map[reflect.Type]bool) error {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		_, inline, ok := fieldKey(f)
+		switch {
+		case !ok:
+			continue
+		case !inline:
+			if err := checkType(f.Type, done); err != nil {
+				return err
 			}
+			continue
+		case f.Type.Kind() == reflect.Map:
+			if f.Type.Key() != stringType {
+				return fmt.Errorf("config: %s is not supported: map keys must be of type string", f.Type)
+			}
+			if err := checkType(f.Type.Elem(), done); err != nil {
+				return err
+			}
+			continue
+		}
+		ft, ok := deref(f.Type)
+		if !ok {
+			return fmt.Errorf("config: %s is not supported: it is a pointer to itself", f.Type)
+		}
+		if ft.Kind() != reflect.Struct || reflect.PointerTo(ft).Implements(unmarshalerType) {
+			continue // yaml.v3 rejects the field, or the struct decodes itself
+		}
+		if err := checkFields(ft, done); err != nil {
+			return err
 		}
 	}
 	return nil

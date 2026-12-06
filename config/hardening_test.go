@@ -184,6 +184,12 @@ func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
 	for name, v := range map[string]any{
 		"repeated string": manyBig,
 		"inline loop":     selfInline{Name: "leaf"},
+		"marshaler result": func() any {
+			var p selfPtrValue
+			p = &p
+			return struct{ R marshalsTo }{marshalsTo{p}}
+		}(),
+		"marshaler returns itself": struct{ R returnsItself }{},
 		"inline marshaler": func() any {
 			var p selfPtrValue
 			p = &p
@@ -265,4 +271,29 @@ type inlinedLeaf struct {
 type withInlinePtr struct {
 	Name  string       `yaml:"name"`
 	Inner *inlinedLeaf `yaml:",inline"`
+}
+
+// marshalsTo marshals as the value it holds.
+type marshalsTo struct{ v any }
+
+func (m marshalsTo) MarshalYAML() (any, error) { return m.v, nil }
+
+// returnsItself marshals as itself, which yaml.v3 marshals again, forever.
+type returnsItself struct{}
+
+func (r returnsItself) MarshalYAML() (any, error) { return r, nil }
+
+func TestDescribeMarshalerResults(t *testing.T) {
+	// A marshaler's result is encoded and checked like any other value.
+	if out, err := Describe(struct {
+		R marshalsTo `yaml:"r"`
+	}{marshalsTo{[]int{1, 2}}}); err != nil || out != "r:\n  - 1\n  - 2\n" {
+		t.Errorf("Describe(marshaler) = %q, %v", out, err)
+	}
+	// A nil pointer to a marshaler is null, without calling the method.
+	if out, err := Describe(struct {
+		R *marshalsTo `yaml:"r"`
+	}{}); err != nil || out != "r: null\n" {
+		t.Errorf("Describe(nil marshaler) = %q, %v", out, err)
+	}
 }

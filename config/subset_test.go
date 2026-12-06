@@ -157,3 +157,41 @@ func TestDecodeInlineFieldsAsYAMLv3(t *testing.T) {
 		t.Errorf("Decode(unknown key) = %v", err)
 	}
 }
+
+// hookedRest decodes itself as an ordinary field, but yaml.v3 decodes an
+// inline map's values without calling the map type's UnmarshalYAML.
+type hookedRest map[string]map[keyName]int
+
+func (*hookedRest) UnmarshalYAML(*yaml.Node) error { return nil }
+
+// legacyInline has only the legacy UnmarshalYAML, which yaml.v3 ignores
+// for an inlined struct: it flattens the fields instead.
+type legacyInline struct {
+	M map[keyName]int `yaml:"m"`
+}
+
+func (*legacyInline) UnmarshalYAML(func(any) error) error { return nil }
+
+func TestDecodeChecksInlineContentsDespiteHooks(t *testing.T) {
+	const in = "m:\n  <<: {a: 2.5}\n  a: 4\n"
+	var inlineMap struct {
+		Rest hookedRest `yaml:",inline"`
+	}
+	if err := Decode([]byte(in), &inlineMap); err == nil || !strings.Contains(err.Error(), "map[config.keyName]int is not supported") {
+		t.Errorf("Decode(inline hooked map) = %v, %+v", err, inlineMap)
+	}
+	var legacy struct {
+		L legacyInline `yaml:",inline"`
+	}
+	if err := Decode([]byte(in), &legacy); err == nil || !strings.Contains(err.Error(), "map[config.keyName]int is not supported") {
+		t.Errorf("Decode(inline legacy hook) = %v, %+v", err, legacy)
+	}
+	// As ordinary fields, both decode themselves and may hold any map.
+	var fields struct {
+		Rest hookedRest   `yaml:"rest"`
+		L    legacyInline `yaml:"l"`
+	}
+	if err := Decode([]byte("rest: {}\nl: {}\n"), &fields); err != nil {
+		t.Errorf("Decode(hooked fields) = %v", err)
+	}
+}
