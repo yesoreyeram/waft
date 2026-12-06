@@ -232,6 +232,59 @@ func TestKeyedLimiterEvictionRace(t *testing.T) {
 	}
 }
 
+// stillClock never advances; Sleep runs a hook and reports the context.
+type stillClock struct {
+	now     time.Time
+	onSleep func()
+}
+
+func (c *stillClock) Now() time.Time { return c.now }
+
+func (c *stillClock) Sleep(ctx context.Context, d time.Duration) error {
+	if c.onSleep != nil {
+		f := c.onSleep
+		c.onSleep = nil
+		f()
+	}
+	return ctx.Err()
+}
+
+// The hint of a cancelled wait is the wait a new caller sees, not the
+// cancelled reservation's own slot.
+func TestKeyedLimiterCancelledWaitHint(t *testing.T) {
+	clock := &stillClock{now: time.Unix(1000, 0)}
+	l, err := NewKeyedLimiter(KeyedLimiterConfig{Rate: 1, Burst: 1, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Allow("k"); err != nil {
+		t.Fatal(err)
+	}
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	clock.onSleep = func() {
+		// While A waits for its slot at +1s, B reserves the slot at +2s;
+		// then A is cancelled.
+		if err := l.Wait(context.Background(), "k"); err != nil {
+			t.Errorf("B: %v", err)
+		}
+		cancelA()
+	}
+	errA := l.Wait(ctxA, "k")
+	if !errors.Is(errA, context.Canceled) || !errors.Is(errA, ErrRateLimited) {
+		t.Fatalf("A = %v", errA)
+	}
+	hint, _ := RetryAfterOf(errA)
+	errNew := l.Allow("k")
+	actual, ok := RetryAfterOf(errNew)
+	if !ok || hint != actual {
+		t.Fatalf("cancelled wait hint %v, a new caller waits %v (%v)", hint, actual, errNew)
+	}
+	if actual != 3*time.Second {
+		t.Fatalf("new caller waits %v, want 3s", actual)
+	}
+}
+
 func TestKeyedLimiterConcurrent(t *testing.T) {
 	l, _ := newTestLimiter(t, KeyedLimiterConfig{Rate: 1, Burst: 10, MaxKeys: 5})
 	var wg sync.WaitGroup

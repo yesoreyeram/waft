@@ -65,8 +65,9 @@ type KeyedLimiterConfig struct {
 // connector. Memory is bounded: at most MaxKeys keys are tracked, and keys
 // unused for IdleTimeout, with a full bucket, are forgotten.
 //
-// It is safe for concurrent use. Key lookup, eviction and every token
-// decision happen under one mutex, held only for a few map and token
+// It is safe for concurrent use. Every clock read, key lookup, eviction and
+// token decision happen under one mutex, so the token buckets always see
+// time in order. The mutex is held only for a few map and token
 // bucket operations; waits and hooks run outside it.
 type KeyedLimiter struct {
 	name    string
@@ -155,8 +156,9 @@ func (l *KeyedLimiter) Allow(key string) error {
 // returns a [CodeRateLimited] error that wraps ctx.Err() and gives the
 // token back; when other callers reserved tokens after it, only the part
 // they did not depend on is given back, so a cancelled wait can make the
-// limit stricter for a moment but never looser. If ctx is already done,
-// Wait returns ctx.Err().
+// limit stricter for a moment but never looser. The hint of that error is
+// the wait a new caller sees for the key at that moment (zero if the key
+// was forgotten). If ctx is already done, Wait returns ctx.Err().
 func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -182,7 +184,13 @@ func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 		l.mu.Lock()
 		now = l.clock.Now()
 		r.CancelAt(now)
-		d = r.DelayFrom(now)
+		// The hint is the wait a new caller would see now: that of the
+		// key's current bucket (the reservation's own slot is stale once
+		// cancelled), or none if the key was forgotten meanwhile.
+		d = 0
+		if el, ok := l.keys[key]; ok {
+			d = l.delay(el.Value.(*limiterEntry).limiter, now)
+		}
 		l.mu.Unlock()
 		return l.reject(key, d, err)
 	}

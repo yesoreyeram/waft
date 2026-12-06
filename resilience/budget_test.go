@@ -1,6 +1,7 @@
 package resilience
 
 import (
+	"context"
 	"errors"
 	"math"
 	"sync"
@@ -100,6 +101,54 @@ func TestRetryBudgetAcceptsEveryStep(t *testing.T) {
 		}
 		if b.deposit != int64(i) {
 			t.Fatalf("Ratio %v: deposit %d, want %d", ratio, b.deposit, i)
+		}
+	}
+}
+
+// tickClock advances by step on every Now call, so concurrent callers read
+// distinct, increasing times.
+type tickClock struct {
+	mu   sync.Mutex
+	now  time.Time
+	step time.Duration
+}
+
+func (c *tickClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(c.step)
+	return c.now
+}
+
+func (c *tickClock) Sleep(ctx context.Context, d time.Duration) error { return ctx.Err() }
+
+// The per-second allowance must hold under concurrency: callers that read
+// the clock in one order and reach the limiter in another must not get
+// elapsed time credited twice.
+func TestRetryBudgetMinPerSecondConcurrent(t *testing.T) {
+	for round := range 20 {
+		start := time.Unix(0, 0)
+		// Half a token per clock read: callers compete for tokens.
+		clock := &tickClock{now: start, step: 100 * time.Millisecond}
+		b, err := NewRetryBudget(RetryBudgetConfig{MinPerSecond: 5, Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var allowed atomic.Int64
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for range 2000 {
+					if b.AllowRetry() {
+						allowed.Add(1)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		elapsed := clock.Now().Sub(start)
+		if limit := 5 + int64(elapsed.Seconds()*5); allowed.Load() > limit {
+			t.Fatalf("round %d: allowed %d retries in %v, at most %d", round, allowed.Load(), elapsed, limit)
 		}
 	}
 }

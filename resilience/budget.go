@@ -112,13 +112,18 @@ func (b *RetryBudget) RecordRequest() {
 // [Retry] calls it before each retry.
 func (b *RetryBudget) AllowRetry() bool {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.balance >= budgetScale {
 		b.balance -= budgetScale
-		b.mu.Unlock()
 		return true
 	}
-	b.mu.Unlock()
-	return b.reserve != nil && b.reserve.AllowN(b.clock.Now(), 1)
+	if b.reserve == nil {
+		return false
+	}
+	// Read the clock and decide in one critical section: rate.Limiter
+	// rewinds its refill time when called with an older timestamp, so
+	// out-of-order calls would credit elapsed time twice.
+	return b.reserve.AllowN(b.clock.Now(), 1)
 }
 
 // Available returns the number of whole retries banked from earlier
