@@ -70,14 +70,22 @@ func Assert(t testing.TB, name string, got []byte, opts ...Option) {
 	}
 }
 
+// validName reports whether name is a golden file name: a clean,
+// slash-separated relative path without "." or ".." elements, empty
+// elements or backslashes (see [fs.ValidPath]). Every valid name maps to
+// one file, and [Path] and the file opened under testdata always agree.
+func validName(name string) bool {
+	return name != "." && fs.ValidPath(name) && !strings.Contains(name, "\\")
+}
+
 // Path returns the golden file path used for name.
 func Path(name string) string {
 	return filepath.Join(Dir, filepath.FromSlash(name)+".golden")
 }
 
 func assert(name string, got []byte, update bool) error {
-	if name == "" || !filepath.IsLocal(filepath.FromSlash(name)) {
-		return fmt.Errorf("invalid name %q: want a relative path inside %s", name, Dir)
+	if !validName(name) {
+		return fmt.Errorf("invalid name %q: want a clean, slash-separated relative path inside %s, such as render/basic", name, Dir)
 	}
 	path := Path(name)
 	// rel is opened through an os.Root on testdata, so neither ".." nor a

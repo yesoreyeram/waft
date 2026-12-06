@@ -371,7 +371,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			ProtoMinor:       minor,
 			Header:           in.Response.Header.Clone(),
 			Trailer:          in.Response.Trailer.Clone(),
-			Body:             io.NopCloser(bytes.NewReader(respBody)),
+			Body:             ctxBody{req.Context(), bytes.NewReader(respBody)},
 			ContentLength:    contentLength,
 			Uncompressed:     in.Response.Uncompressed,
 			Close:            in.Response.Close,
@@ -661,6 +661,23 @@ func checkResponseMeta(r Response) error {
 	}
 	return nil
 }
+
+// ctxBody is a replayed response body. Like the body of a real response,
+// it fails with the request context's error once that context is done,
+// even if bytes remain.
+type ctxBody struct {
+	ctx context.Context
+	r   *bytes.Reader
+}
+
+func (b ctxBody) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return b.r.Read(p)
+}
+
+func (ctxBody) Close() error { return nil }
 
 // readBody reads all of r and closes it once, failing if it is longer than
 // limit. A nil r is an empty body. Cancelling ctx closes r, which unblocks a

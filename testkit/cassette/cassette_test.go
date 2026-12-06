@@ -1105,3 +1105,25 @@ func TestCloseIdleConnections(t *testing.T) {
 		t.Errorf("CloseIdleConnections forwarded %d times, want 1", next.closed)
 	}
 }
+
+func TestReplayBodyHonoursContext(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://x/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := play.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	cancel()
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, context.Canceled) {
+		t.Errorf("reading a replayed body after cancel: err = %v, want context.Canceled", err)
+	}
+}

@@ -113,7 +113,7 @@ func TestAssertUpdateError(t *testing.T) {
 }
 
 func TestAssertRejectsBadNames(t *testing.T) {
-	for _, name := range []string{"", "../escape", "/abs/path", "a/../../b"} {
+	for _, name := range []string{"", ".", "../escape", "/abs/path", "a/../../b", "a/../b", "a/./b", "a//b", "a/", "./a", `a\\b`} {
 		t.Run(name, func(t *testing.T) {
 			if err := assert(name, nil, true); err == nil || !strings.Contains(err.Error(), "invalid name") {
 				t.Errorf("assert(%q) = %v", name, err)
