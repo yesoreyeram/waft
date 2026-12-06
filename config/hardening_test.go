@@ -189,7 +189,7 @@ func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
 			p = &p
 			return withInlineMarshaler{Inner: marshalsItself{P: p}}
 		}(),
-		"escaped output":  escaped,
+		"escaped output": escaped,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := Describe(v)
