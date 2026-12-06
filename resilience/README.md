@@ -1,0 +1,111 @@
+# resilience
+
+Reliability patterns as small, composable functions: retries with backoff and jitter, a retry budget, a circuit breaker, a bulkhead, a keyed rate limiter and deadline helpers. Decisions follow the error categories of [`faults`](../faults).
+
+```sh
+go get github.com/yesoreyeram/waft/resilience
+```
+
+Layer 1. Depends on `faults` and `golang.org/x/time/rate`.
+
+## What it gives you
+
+- **`Retry(ctx, policy, fn)`**: exponential backoff with full jitter (a random delay in `[0, ceiling]`). Retries only errors in category `retryable`, and `limit` errors only when they carry a retry-after hint. Honours hints up to `MaxRetryAfter`. Checks the context before every attempt, never calls `fn` once it is done, and stops early when the next delay would reach the deadline. Optional per-attempt timeout. Never retries an error that already reports an exhausted retry loop, so nested retries do not multiply.
+- **`RetryBudget`**: a token bucket that limits retries to a ratio of requests (for example 10%), plus a minimum number of retries per second for quiet periods. The ratio is set in steps of 0.001; other values are rejected, never rounded. The per-second allowance reads the clock and decides under the budget's lock, so concurrent callers never get elapsed time credited twice. Share one per dependency.
+- **`CircuitBreaker`**: closed, open and half-open states. Trips on consecutive failures or on a failure ratio over a sliding window of fixed ring buckets (constant memory); the ratio is checked after every counted result, successes included. Lets a limited number of probes through after the cool-down. Which errors count as failures is configurable; by default `retryable` and `internal` do, request errors (`invalid`, `not_found`, `auth`, `policy`, `conflict`, `limit`) and `permanent` do not, and cancellations and rejections by this package are ignored. Results of calls admitted before a state change are ignored. If a hook run before the call (the move to half-open) ends the context, fn is not called and the probe slot is released.
+- **`Bulkhead`**: a concurrency limit per dependency with an optional bounded wait queue; waiting respects the context.
+- **`KeyedLimiter`**: one `x/time/rate` token bucket per key (tenant, connector, ...), with at most `MaxKeys` keys and idle eviction, so memory never grows without bound. `Allow` never blocks; `Wait` waits at most `MaxWait` and never past the context deadline. Every clock read, key lookup, eviction and token decision happen in one critical section, so the token buckets always see time in order, so eviction never resets a key that a caller is using, and refused calls change no state (no token debt). A wait cancelled by its context gives its token back, minus what later reservations depend on; its retry-after hint is the wait a new caller sees for the key at that moment.
+- **Deadline helpers**: `WithMargin` (shrink a deadline by a safety margin), `WithAttemptTimeout` (per-attempt timeout under the overall deadline) and `Remaining`. None ever extends a parent deadline.
+- **`Clock`**: every type takes an injectable clock (`SystemClock` by default), so tests are deterministic.
+- **`Hooks`**: optional callbacks on every retry, circuit state change and rejection, for metrics and logs.
+
+## Errors
+
+Every rejection is a `*faults.Error` with a stable code. Templates (`ErrCircuitOpen`, ...) match with `errors.Is`.
+
+| Code | Category | Retry-after hint | When |
+| --- | --- | --- | --- |
+| `resilience.circuit_open` | `retryable` | time left while open; none while half-open | the circuit breaker rejects a call |
+| `resilience.bulkhead_full` | `limit` | none | no free slot and no room in the queue, or the context ended while waiting |
+| `resilience.rate_limited` | `limit` | time until a token is available | the keyed limiter rejects a call |
+| `resilience.retry_budget_exhausted` | that of the last error | that of the last error | `Retry` gives up because the budget denies a retry |
+| `resilience.retries_exhausted` | that of the last error | that of the last error | `Retry` gives up on a retryable error: attempts used up, context done, or deadline too close |
+| `resilience.invalid_config` | `invalid` | none | a constructor rejects its configuration |
+
+The two give-up errors wrap the last attempt's error and copy its category and public message, so `faults.CategoryOf`, `faults.HTTPStatus`, `errors.Is` and `errors.As` still see the underlying failure, while `faults.CodeOf` says why the loop stopped. When the context stopped the loop, the context error is joined to the cause, so `errors.Is(err, context.Canceled)` holds. Errors that `Retry` does not retry are returned unchanged.
+
+Errors carry a retry-after hint through the `RetryAfterer` interface (`RetryAfter() time.Duration`). Use `WithRetryAfter(err, d)` to attach one, for example from an HTTP `Retry-After` header, and `RetryAfterOf(err)` to read it.
+
+## Hooks
+
+Hooks are called synchronously, never while an internal lock is held. A panic in a hook propagates to the caller, like a panic in the wrapped function, after any bulkhead slot or half-open probe taken for the call has been released. `Rejection.Key` is a caller-supplied rate-limit key: it may be high-cardinality or sensitive, so never use it as a metric attribute. Keys never appear in errors.
+
+To follow the `obs` conventions, record hook events with the `obs` attribute names, for example `waft.dependency.name` for `Name` and `waft.error.code` for `faults.CodeOf(err)`.
+
+## Limits
+
+Constructors validate their configuration and return a `resilience.invalid_config` error for values out of range. Zero fields take documented defaults. At most 100 attempts per `Retry`; every duration at most 24 hours; backoff multiplier from 1 to 100; backoff arithmetic saturates at `MaxDelay` and cannot overflow. All types are safe for concurrent use, keep bounded state and start no goroutines; timers are stopped on every path.
+
+## Example
+
+```go
+budget, _ := resilience.NewRetryBudget(resilience.RetryBudgetConfig{Ratio: 0.1, MinPerSecond: 5})
+policy, err := resilience.NewRetryPolicy(resilience.RetryConfig{
+	Name:           "github",
+	MaxAttempts:    4,
+	InitialDelay:   100 * time.Millisecond,
+	MaxDelay:       5 * time.Second,
+	AttemptTimeout: 10 * time.Second,
+	Budget:         budget,
+	Hooks: resilience.Hooks{
+		OnRetry: func(e resilience.RetryEvent) {
+			logger.Warn("retrying", obs.AttrDependency, e.Name, obs.AttrErrorCode, faults.CodeOf(e.Err), "delay", e.Delay)
+		},
+	},
+})
+if err != nil {
+	return err
+}
+breaker, err := resilience.NewCircuitBreaker(resilience.CircuitBreakerConfig{
+	Name:         "github",
+	FailureRatio: 0.5,
+	MinRequests:  20,
+	OpenDuration: 30 * time.Second,
+})
+if err != nil {
+	return err
+}
+bulkhead, err := resilience.NewBulkhead(resilience.BulkheadConfig{Name: "github", MaxConcurrent: 16, MaxQueue: 64})
+if err != nil {
+	return err
+}
+
+ctx, cancel := resilience.WithMargin(ctx, 2*time.Second) // time to report a partial result
+defer cancel()
+err = resilience.Retry(ctx, policy, func(ctx context.Context) error {
+	return breaker.Execute(ctx, func(ctx context.Context) error {
+		return bulkhead.Execute(ctx, fetchIssues)
+	})
+})
+```
+
+See `example_test.go` for runnable examples.
+
+## Non-goals
+
+- Hedged requests, adaptive concurrency limits or load shedding by priority.
+- Distributed state: budgets, breakers and limiters are per process.
+- Logging or metrics of its own: hooks hand events to the caller, who records them with `obs`.
+- A global registry of breakers or limiters; create them in constructors and pass them down.
+- HTTP specifics such as parsing `Retry-After` headers; that belongs to `httpx`.
+
+## Dependencies
+
+| Module | Why |
+| --- | --- |
+| `github.com/yesoreyeram/waft/faults` | Error categories that drive retry and failure decisions, and the error type of every rejection |
+| `golang.org/x/time/rate` | Token buckets for the keyed limiter and the retry budget's per-second minimum; maintained by the Go team, no further dependencies |
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

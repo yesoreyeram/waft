@@ -1,0 +1,396 @@
+package resilience
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"github.com/yesoreyeram/waft/faults"
+)
+
+var (
+	errUnavailable = faults.New(faults.Retryable, "test.unavailable", "Unavailable.")
+	errInvalid     = faults.New(faults.Invalid, "test.invalid", "Invalid.")
+	errLimit       = faults.New(faults.Limit, "test.limited", "Limited.")
+)
+
+func newTestPolicy(t *testing.T, cfg RetryConfig) (*RetryPolicy, *fakeClock) {
+	t.Helper()
+	fc := newFakeClock()
+	if cfg.Clock == nil {
+		cfg.Clock = fc
+	}
+	if cfg.Rand == nil {
+		cfg.Rand = rand.New(rand.NewPCG(1, 2))
+	}
+	p, err := NewRetryPolicy(cfg)
+	if err != nil {
+		t.Fatalf("NewRetryPolicy: %v", err)
+	}
+	return p, fc
+}
+
+// sequence returns a fn that returns errs in order, then nil, and counts
+// calls.
+func sequence(calls *int, errs ...error) func(context.Context) error {
+	return func(context.Context) error {
+		*calls++
+		if *calls <= len(errs) {
+			return errs[*calls-1]
+		}
+		return nil
+	}
+}
+
+func repeat(err error, n int) []error {
+	out := make([]error, n)
+	for i := range out {
+		out[i] = err
+	}
+	return out
+}
+
+func TestRetryDecisions(t *testing.T) {
+	tests := []struct {
+		name      string
+		cfg       RetryConfig
+		errs      []error
+		wantCalls int
+		wantCode  string // "" for nil error
+		wantIs    error
+		wantCat   faults.Category
+		minSleep  time.Duration
+	}{
+		{name: "success first", errs: nil, wantCalls: 1},
+		{name: "retryable then success", errs: []error{errUnavailable}, wantCalls: 2},
+		{name: "invalid returned unchanged", errs: []error{errInvalid}, wantCalls: 1,
+			wantCode: "test.invalid", wantIs: errInvalid, wantCat: faults.Invalid},
+		{name: "unknown error not retried", errs: []error{errors.New("boom")}, wantCalls: 1,
+			wantCode: faults.CodeUnknown, wantCat: faults.Internal},
+		{name: "canceled not retried", errs: []error{context.Canceled}, wantCalls: 1,
+			wantCode: faults.CodeCanceled, wantIs: context.Canceled, wantCat: faults.Permanent},
+		{name: "deadline exceeded of attempt retried", errs: []error{context.DeadlineExceeded}, wantCalls: 2},
+		{name: "exhausted", cfg: RetryConfig{MaxAttempts: 4}, errs: repeat(errUnavailable, 10), wantCalls: 4,
+			wantCode: CodeRetriesExhausted, wantIs: errUnavailable, wantCat: faults.Retryable},
+		{name: "single attempt", cfg: RetryConfig{MaxAttempts: 1}, errs: repeat(errUnavailable, 10), wantCalls: 1,
+			wantCode: CodeRetriesExhausted, wantIs: errUnavailable, wantCat: faults.Retryable},
+		{name: "limit without hint", errs: []error{errLimit}, wantCalls: 1,
+			wantCode: "test.limited", wantIs: errLimit, wantCat: faults.Limit},
+		{name: "limit with hint", errs: []error{WithRetryAfter(errLimit, 3*time.Second)}, wantCalls: 2,
+			minSleep: 3 * time.Second},
+		{name: "retryable with hint waits at least hint", errs: []error{WithRetryAfter(errUnavailable, 5*time.Second)},
+			wantCalls: 2, minSleep: 5 * time.Second},
+		{name: "hint above MaxRetryAfter", cfg: RetryConfig{MaxRetryAfter: time.Second},
+			errs: []error{WithRetryAfter(errUnavailable, 2*time.Second)}, wantCalls: 1,
+			wantCode: "test.unavailable", wantIs: errUnavailable, wantCat: faults.Retryable},
+		{name: "nested exhausted not retried",
+			errs: []error{giveUp(ErrRetriesExhausted, errUnavailable, "inner", nil)}, wantCalls: 1,
+			wantCode: CodeRetriesExhausted, wantIs: errUnavailable, wantCat: faults.Retryable},
+		{name: "nested budget exhausted not retried",
+			errs: []error{fmt.Errorf("inner: %w", giveUp(ErrRetryBudgetExhausted, errUnavailable, "inner", nil))}, wantCalls: 1,
+			wantCode: CodeRetryBudgetExhausted, wantIs: errUnavailable, wantCat: faults.Retryable},
+		{name: "wrapped retryable", errs: []error{fmt.Errorf("get: %w", errUnavailable)}, wantCalls: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, fc := newTestPolicy(t, tt.cfg)
+			calls := 0
+			err := Retry(context.Background(), p, sequence(&calls, tt.errs...))
+			if calls != tt.wantCalls {
+				t.Errorf("calls = %d, want %d", calls, tt.wantCalls)
+			}
+			if tt.wantCode == "" {
+				if err != nil {
+					t.Fatalf("Retry = %v, want nil", err)
+				}
+			} else {
+				if got := faults.CodeOf(err); got != tt.wantCode {
+					t.Errorf("CodeOf = %q, want %q (err %v)", got, tt.wantCode, err)
+				}
+				if got := faults.CategoryOf(err); got != tt.wantCat {
+					t.Errorf("CategoryOf = %q, want %q", got, tt.wantCat)
+				}
+				if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+					t.Errorf("errors.Is(%v, %v) = false", err, tt.wantIs)
+				}
+			}
+			sleeps := fc.Sleeps()
+			if len(sleeps) != calls-1 {
+				t.Errorf("sleeps = %d, want %d", len(sleeps), calls-1)
+			}
+			for _, s := range sleeps {
+				if s < tt.minSleep {
+					t.Errorf("sleep %v < %v", s, tt.minSleep)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryExhaustedKeepsPublicMessage(t *testing.T) {
+	p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 2})
+	err := Retry(context.Background(), p, func(context.Context) error { return errUnavailable })
+	if !errors.Is(err, ErrRetriesExhausted) {
+		t.Fatalf("not ErrRetriesExhausted: %v", err)
+	}
+	if got := faults.PublicMessage(err); got != "Unavailable." {
+		t.Errorf("PublicMessage = %q", got)
+	}
+	if got := faults.HTTPStatus(err); got != 503 {
+		t.Errorf("HTTPStatus = %d", got)
+	}
+}
+
+func TestRetryBackoffWithinCeilings(t *testing.T) {
+	cfg := RetryConfig{MaxAttempts: 8, InitialDelay: 100 * time.Millisecond, MaxDelay: time.Second, Multiplier: 2}
+	p, fc := newTestPolicy(t, cfg)
+	_ = Retry(context.Background(), p, func(context.Context) error { return errUnavailable })
+	sleeps := fc.Sleeps()
+	if len(sleeps) != 7 {
+		t.Fatalf("sleeps = %v", sleeps)
+	}
+	for i, s := range sleeps {
+		ceiling := backoffCeiling(cfg.InitialDelay, cfg.MaxDelay, cfg.Multiplier, i+1)
+		if s < 0 || s > ceiling {
+			t.Errorf("sleep %d = %v, want in [0, %v]", i, s, ceiling)
+		}
+	}
+	// The same seed gives the same delays.
+	p2, fc2 := newTestPolicy(t, cfg)
+	_ = Retry(context.Background(), p2, func(context.Context) error { return errUnavailable })
+	if fmt.Sprint(fc2.Sleeps()) != fmt.Sprint(sleeps) {
+		t.Errorf("same seed, different delays: %v vs %v", fc2.Sleeps(), sleeps)
+	}
+}
+
+func TestRetryDefaultRand(t *testing.T) {
+	fc := newFakeClock()
+	p, err := NewRetryPolicy(RetryConfig{Clock: fc, MaxAttempts: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = Retry(context.Background(), p, func(context.Context) error { return errUnavailable })
+	for _, s := range fc.Sleeps() {
+		if s < 0 || s > DefaultMaxDelay {
+			t.Errorf("sleep %v out of range", s)
+		}
+	}
+}
+
+func TestBackoffCeiling(t *testing.T) {
+	tests := []struct {
+		initial, maxDelay time.Duration
+		mult              float64
+		retry             int
+		want              time.Duration
+	}{
+		{100 * time.Millisecond, time.Second, 2, 1, 100 * time.Millisecond},
+		{100 * time.Millisecond, time.Second, 2, 2, 200 * time.Millisecond},
+		{100 * time.Millisecond, time.Second, 2, 4, 800 * time.Millisecond},
+		{100 * time.Millisecond, time.Second, 2, 5, time.Second},
+		{100 * time.Millisecond, time.Second, 2, 1000, time.Second},
+		{100 * time.Millisecond, time.Second, 1, 1000, 100 * time.Millisecond},
+		{time.Second, 500 * time.Millisecond, 2, 1, 500 * time.Millisecond},
+		{time.Hour, MaxDurationLimit, MaxMultiplierLimit, 100, MaxDurationLimit},
+		{time.Nanosecond, time.Duration(math.MaxInt64), 1e300, 3, time.Duration(math.MaxInt64)},
+		{0, time.Second, 2, 1, 0},
+		{time.Second, time.Second, 2, 0, 0},
+		{time.Second, time.Second, math.NaN(), 1, 0},
+		{time.Second, time.Second, 0.5, 1, 0},
+	}
+	for _, tt := range tests {
+		got := backoffCeiling(tt.initial, tt.maxDelay, tt.mult, tt.retry)
+		if got != tt.want {
+			t.Errorf("backoffCeiling(%v, %v, %v, %d) = %v, want %v", tt.initial, tt.maxDelay, tt.mult, tt.retry, got, tt.want)
+		}
+	}
+}
+
+func TestRetryContext(t *testing.T) {
+	t.Run("done before first attempt", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		err := Retry(ctx, p, sequence(&calls))
+		if !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Fatalf("Retry = %v, calls %d", err, calls)
+		}
+		if faults.CodeOf(err) != faults.CodeCanceled {
+			t.Errorf("code = %q", faults.CodeOf(err))
+		}
+	})
+	t.Run("canceled during wait", func(t *testing.T) {
+		p, fc := newTestPolicy(t, RetryConfig{MaxAttempts: 5})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fc.onSleep = func(time.Duration) { cancel() }
+		calls := 0
+		err := Retry(ctx, p, sequence(&calls, repeat(errUnavailable, 5)...))
+		if calls != 1 {
+			t.Errorf("calls = %d, want 1", calls)
+		}
+		if !errors.Is(err, ErrRetriesExhausted) || !errors.Is(err, context.Canceled) || !errors.Is(err, errUnavailable) {
+			t.Errorf("Retry = %v", err)
+		}
+		if faults.CategoryOf(err) != faults.Retryable {
+			t.Errorf("category = %v", faults.CategoryOf(err))
+		}
+	})
+	t.Run("canceled by fn", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 5})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		budget, _ := NewRetryBudget(RetryBudgetConfig{Ratio: 1})
+		p.budget = budget
+		retried := false
+		p.hooks.OnRetry = func(RetryEvent) { retried = true }
+		err := Retry(ctx, p, func(context.Context) error {
+			calls++
+			cancel()
+			return errUnavailable
+		})
+		if calls != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrRetriesExhausted) {
+			t.Fatalf("Retry = %v, calls %d", err, calls)
+		}
+		if retried || budget.Available() != 1 {
+			t.Fatalf("retry reported %v, budget %d: spent on a canceled context", retried, budget.Available())
+		}
+	})
+	t.Run("deadline too close", func(t *testing.T) {
+		p, fc := newTestPolicy(t, RetryConfig{MaxAttempts: 5, InitialDelay: time.Minute, MaxDelay: time.Minute})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		calls := 0
+		// A hint longer than the time left makes the next attempt pointless.
+		hinted := WithRetryAfter(errUnavailable, 59*time.Minute)
+		p.maxRetryAfter = 2 * time.Hour
+		fc.Advance(2 * time.Minute)
+		err := Retry(ctx, p, sequence(&calls, repeat(hinted, 5)...))
+		if calls != 1 || len(fc.Sleeps()) != 0 {
+			t.Fatalf("calls %d, sleeps %v", calls, fc.Sleeps())
+		}
+		if !errors.Is(err, ErrRetriesExhausted) || !errors.Is(err, errUnavailable) {
+			t.Fatalf("Retry = %v", err)
+		}
+	})
+}
+
+func TestRetryAttemptTimeout(t *testing.T) {
+	p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 1, AttemptTimeout: time.Minute})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	parent, _ := ctx.Deadline()
+	err := Retry(ctx, p, func(ctx context.Context) error {
+		dl, ok := ctx.Deadline()
+		if !ok || !dl.Before(parent) {
+			return fmt.Errorf("attempt deadline %v not before %v", dl, parent)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryBudgetAndHooks(t *testing.T) {
+	fc := newFakeClock()
+	budget, err := NewRetryBudget(RetryBudgetConfig{Ratio: 0.5, Clock: fc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retries []RetryEvent
+	var rejections []Rejection
+	p, _ := newTestPolicy(t, RetryConfig{
+		Name: "dep", MaxAttempts: 10, Budget: budget, Clock: fc,
+		Hooks: Hooks{
+			OnRetry:  func(e RetryEvent) { retries = append(retries, e) },
+			OnReject: func(r Rejection) { rejections = append(rejections, r) },
+		},
+	})
+	// Two requests earn one retry.
+	budget.RecordRequest()
+	calls := 0
+	err = Retry(context.Background(), p, sequence(&calls, repeat(errUnavailable, 10)...))
+	if calls != 2 {
+		t.Errorf("calls = %d, want 2", calls)
+	}
+	if !errors.Is(err, ErrRetryBudgetExhausted) || !errors.Is(err, errUnavailable) {
+		t.Errorf("Retry = %v", err)
+	}
+	if faults.CategoryOf(err) != faults.Retryable {
+		t.Errorf("category = %v", faults.CategoryOf(err))
+	}
+	if len(retries) != 1 || retries[0].Attempt != 1 || retries[0].Name != "dep" || !errors.Is(retries[0].Err, errUnavailable) {
+		t.Errorf("retries = %+v", retries)
+	}
+	if len(rejections) != 1 || faults.CodeOf(rejections[0].Err) != CodeRetryBudgetExhausted {
+		t.Errorf("rejections = %+v", rejections)
+	}
+}
+
+func TestRetryPanics(t *testing.T) {
+	p, _ := newTestPolicy(t, RetryConfig{})
+	defer func() {
+		if r := recover(); r != "boom" {
+			t.Fatalf("recover = %v, want boom", r)
+		}
+	}()
+	_ = Retry(context.Background(), p, func(context.Context) error { panic("boom") })
+	t.Fatal("panic was swallowed")
+}
+
+func TestRetryNil(t *testing.T) {
+	p, _ := newTestPolicy(t, RetryConfig{})
+	for _, err := range []error{
+		Retry(context.Background(), nil, func(context.Context) error { return nil }),
+		Retry(context.Background(), p, nil),
+	} {
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("got %v, want invalid config", err)
+		}
+	}
+}
+
+func TestNewRetryPolicyValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  RetryConfig
+		ok   bool
+	}{
+		{"defaults", RetryConfig{}, true},
+		{"max attempts limit", RetryConfig{MaxAttempts: MaxAttemptsLimit}, true},
+		{"max attempts too many", RetryConfig{MaxAttempts: MaxAttemptsLimit + 1}, false},
+		{"max attempts negative", RetryConfig{MaxAttempts: -1}, false},
+		{"initial negative", RetryConfig{InitialDelay: -1}, false},
+		{"initial above max", RetryConfig{InitialDelay: time.Minute, MaxDelay: time.Second}, false},
+		{"initial above default max", RetryConfig{InitialDelay: time.Minute}, true},
+		{"max delay too long", RetryConfig{MaxDelay: MaxDurationLimit + 1}, false},
+		{"multiplier below 1", RetryConfig{Multiplier: 0.5}, false},
+		{"multiplier NaN", RetryConfig{Multiplier: math.NaN()}, false},
+		{"multiplier Inf", RetryConfig{Multiplier: math.Inf(1)}, false},
+		{"multiplier limit", RetryConfig{Multiplier: MaxMultiplierLimit}, true},
+		{"max retry after negative", RetryConfig{MaxRetryAfter: -1}, false},
+		{"max retry after too long", RetryConfig{MaxRetryAfter: MaxDurationLimit + 1}, false},
+		{"attempt timeout negative", RetryConfig{AttemptTimeout: -1}, false},
+		{"attempt timeout too long", RetryConfig{AttemptTimeout: MaxDurationLimit + 1}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := NewRetryPolicy(tt.cfg)
+			if tt.ok != (err == nil) {
+				t.Fatalf("NewRetryPolicy err = %v, want ok %v", err, tt.ok)
+			}
+			if err != nil {
+				if p != nil || !errors.Is(err, ErrInvalidConfig) || faults.CategoryOf(err) != faults.Invalid {
+					t.Fatalf("bad error %v", err)
+				}
+			}
+		})
+	}
+}
