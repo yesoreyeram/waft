@@ -174,6 +174,33 @@ func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
 			}
 		})
 	}
+	big := strings.Repeat("x", 1<<20)
+	manyBig := make([]string, 32) // 32 MiB of strings in 33 values
+	for i := range manyBig {
+		manyBig[i] = big
+	}
+	// 8 MiB of control characters, each escaped as \x01: 32 MiB of YAML.
+	escaped := strings.Repeat("\x01", 8<<20)
+	for name, v := range map[string]any{
+		"repeated string": manyBig,
+		"inline loop":     selfInline{Name: "leaf"},
+		"escaped output":  escaped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := Describe(v)
+			if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") || strings.Contains(err.Error(), "leaf") {
+				t.Errorf("Describe = %q, %v", out, err)
+			}
+		})
+	}
+	// Fields yaml.v3 skips are not walked.
+	type withIgnored struct {
+		Name  string         `yaml:"name"`
+		Cache map[string]any `yaml:"-"`
+	}
+	if out, err := Describe(withIgnored{Name: "app", Cache: selfMap}); err != nil || out != "name: app\n" {
+		t.Errorf("Describe(ignored cyclic field) = %q, %v", out, err)
+	}
 	// Sharing without a cycle is fine while it stays small.
 	leaf := map[string]int{"a": 1}
 	if out, err := Describe(map[string]any{"x": leaf, "y": leaf}); err != nil || !strings.Contains(out, "a: 1") {

@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding"
+	"errors"
 	"fmt"
 	"reflect"
 
@@ -23,13 +24,20 @@ import (
 // of its methods and refuses a value that refers to itself (through a
 // pointer, map or slice), is nested deeper than [maxDescribeDepth], or
 // would expand to more than [maxDescribeNodes] values, counting a value
-// reached twice twice: yaml.v3 follows references without a bound, and a
+// reached twice twice, or would hold more than [maxDescribeBytes] of
+// strings, again counted once per reference. It also
+// refuses a struct type that inlines itself (see [inlineRepeats]), which
+// yaml.v3 expands from the type alone, and output past
+// [maxDescribeBytes]: yaml.v3 follows references without a bound, and a
 // stack overflow or exhausted memory cannot be recovered from. Values
-// that encode themselves (MarshalYAML, MarshalText) count as one.
+// that encode themselves (MarshalYAML, MarshalText) count as one, and
+// fields yaml.v3 skips (unexported, or tagged "-") are not walked.
 func Describe(cfg any) (out string, err error) {
 	failed := fmt.Errorf("config: describe: value of type %T could not be encoded", cfg)
-	if w := (describeWalk{left: maxDescribeNodes, onPath: map[describeRef]bool{}}); !w.ok(reflect.ValueOf(cfg), 0) {
-		return "", fmt.Errorf("config: describe: value of type %T is cyclic, too deep or too large to encode", cfg)
+	tooLarge := fmt.Errorf("config: describe: value of type %T is cyclic, too deep or too large to encode", cfg)
+	w := describeWalk{left: maxDescribeNodes, bytes: maxDescribeBytes, onPath: map[describeRef]bool{}, structs: map[reflect.Type]bool{}}
+	if !w.ok(reflect.ValueOf(cfg), 0) {
+		return "", tooLarge
 	}
 	// yaml.v3 panics on types it cannot encode, such as funcs and channels.
 	defer func() {
@@ -37,13 +45,16 @@ func Describe(cfg any) (out string, err error) {
 			out, err = "", failed
 		}
 	}()
-	var buf bytes.Buffer
+	buf := cappedBuffer{left: maxDescribeBytes}
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
 	if enc.Encode(cfg) != nil || enc.Close() != nil {
+		if buf.full {
+			return "", tooLarge
+		}
 		return "", failed
 	}
-	return buf.String(), nil
+	return buf.b.String(), nil
 }
 
 const (
@@ -52,7 +63,28 @@ const (
 	// maxDescribeNodes bounds the values [Describe] encodes, each value
 	// reached through several references counted once per reference.
 	maxDescribeNodes = 1 << 20
+	// maxDescribeBytes bounds the strings [Describe]
+	// encodes, counted once per reference, and the YAML it returns.
+	maxDescribeBytes = 16 << 20
 )
+
+// cappedBuffer is a bytes.Buffer that refuses writes past left bytes.
+type cappedBuffer struct {
+	b    bytes.Buffer
+	left int
+	full bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if len(p) > c.left {
+		c.full = true
+		return 0, errDescribeTooLarge
+	}
+	c.left -= len(p)
+	return c.b.Write(p)
+}
+
+var errDescribeTooLarge = errors.New("output too large")
 
 // describeRef identifies a pointer, map or slice on the current path.
 type describeRef struct {
@@ -63,8 +95,10 @@ type describeRef struct {
 
 // describeWalk checks a value before [Describe] encodes it (see there).
 type describeWalk struct {
-	left   int
-	onPath map[describeRef]bool
+	left    int // values left
+	bytes   int // string bytes left
+	onPath  map[describeRef]bool
+	structs map[reflect.Type]bool // struct types checked, and whether they passed
 }
 
 var (
@@ -85,6 +119,9 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 		return true // encodes itself; its method is not called here
 	}
 	switch v.Kind() {
+	case reflect.String:
+		w.bytes -= v.Len()
+		return w.bytes >= 0
 	case reflect.Interface:
 		return v.IsNil() || w.ok(v.Elem(), depth+1)
 	case reflect.Pointer:
@@ -112,8 +149,19 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 	case reflect.Array:
 		return w.elems(v, depth)
 	case reflect.Struct:
+		passed, checked := w.structs[t]
+		if !checked {
+			// yaml.v3 expands the inline fields of t from the type, nil
+			// pointers or not, and recursively: a struct that inlines
+			// itself overflows the stack.
+			passed = !inlineRepeats(t, map[reflect.Type]bool{})
+			w.structs[t] = passed
+		}
+		if !passed {
+			return false
+		}
 		for i := range v.NumField() {
-			if f := t.Field(i); (f.IsExported() || f.Anonymous) && !w.ok(v.Field(i), depth+1) { // the fields yaml.v3 encodes
+			if _, _, encoded := fieldKey(t.Field(i)); encoded && !w.ok(v.Field(i), depth+1) {
 				return false
 			}
 		}
