@@ -160,10 +160,51 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 		if !passed {
 			return false
 		}
-		for i := range v.NumField() {
-			if _, _, encoded := fieldKey(t.Field(i)); encoded && !w.ok(v.Field(i), depth+1) {
+		return w.fields(v, depth, true)
+	}
+	return true
+}
+
+// fields walks the fields of struct v that yaml.v3 encodes, as its
+// getStructInfo and structv select them: the fields of an inlined struct
+// are encoded in place, without calling the struct's own MarshalYAML or
+// MarshalText, so they are walked here whatever methods it has; an inlined
+// struct that decodes itself (UnmarshalYAML) is not encoded at all; and
+// only the outermost struct's inline map is. [inlineRepeats] has passed
+// for v's type, so the inline tree is finite.
+func (w *describeWalk) fields(v reflect.Value, depth int, outer bool) bool {
+	t := v.Type()
+	for i := range v.NumField() {
+		f := t.Field(i)
+		_, inline, encoded := fieldKey(f)
+		switch {
+		case !encoded:
+			continue
+		case !inline:
+			if !w.ok(v.Field(i), depth+1) {
 				return false
 			}
+			continue
+		case f.Type.Kind() == reflect.Map:
+			if outer && !w.ok(v.Field(i), depth+1) {
+				return false
+			}
+			continue
+		}
+		ft, ok := deref(f.Type)
+		if !ok || ft.Kind() != reflect.Struct || reflect.PointerTo(ft).Implements(unmarshalerType) {
+			continue // not encoded: yaml.v3 refuses the type or skips the field
+		}
+		fv := v.Field(i)
+		for fv.Kind() == reflect.Pointer && !fv.IsNil() {
+			fv = fv.Elem()
+		}
+		if fv.Kind() != reflect.Struct {
+			continue // a nil pointer: yaml.v3 skips its fields
+		}
+		w.left--
+		if w.left < 0 || depth+1 > maxDescribeDepth || !w.fields(fv, depth+1, false) {
+			return false
 		}
 	}
 	return true

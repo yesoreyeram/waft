@@ -184,6 +184,11 @@ func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
 	for name, v := range map[string]any{
 		"repeated string": manyBig,
 		"inline loop":     selfInline{Name: "leaf"},
+		"inline marshaler": func() any {
+			var p selfPtrValue
+			p = &p
+			return withInlineMarshaler{Inner: marshalsItself{P: p}}
+		}(),
 		"escaped output":  escaped,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -206,4 +211,58 @@ func TestDescribeRejectsCyclicAndHugeValues(t *testing.T) {
 	if out, err := Describe(map[string]any{"x": leaf, "y": leaf}); err != nil || !strings.Contains(out, "a: 1") {
 		t.Errorf("Describe(shared leaf) = %q, %v", out, err)
 	}
+}
+
+// selfPtrValue is a pointer type that points to itself.
+type selfPtrValue *selfPtrValue
+
+// marshalsItself has a MarshalYAML method that yaml.v3 does not call when
+// the struct is inlined: it encodes the fields instead.
+type marshalsItself struct {
+	P selfPtrValue `yaml:"p"`
+}
+
+func (marshalsItself) MarshalYAML() (any, error) { return "leaf", nil }
+
+type withInlineMarshaler struct {
+	Inner marshalsItself `yaml:",inline"`
+}
+
+func TestDescribeInlineFieldSelection(t *testing.T) {
+	// An inlined struct that decodes itself is not encoded at all, so a
+	// cycle in it does not stop Describe.
+	selfMap := map[string]any{}
+	selfMap["self"] = selfMap
+	out, err := Describe(withInlineUnmarshaler{Name: "app", Inner: decodesItself{M: selfMap}})
+	if err != nil || out != "name: app\n" {
+		t.Errorf("Describe(inline unmarshaler) = %q, %v", out, err)
+	}
+	// A nil inlined pointer contributes no fields.
+	if out, err := Describe(withInlinePtr{Name: "app"}); err != nil || out != "name: app\n" {
+		t.Errorf("Describe(nil inline pointer) = %q, %v", out, err)
+	}
+	// Inlined fields are encoded in place.
+	if out, err := Describe(withInlinePtr{Name: "app", Inner: &inlinedLeaf{Port: 80}}); err != nil || out != "name: app\nport: 80\n" {
+		t.Errorf("Describe(inline pointer) = %q, %v", out, err)
+	}
+}
+
+type decodesItself struct {
+	M map[string]any `yaml:"m"`
+}
+
+func (*decodesItself) UnmarshalYAML(*yaml.Node) error { return nil }
+
+type withInlineUnmarshaler struct {
+	Name  string        `yaml:"name"`
+	Inner decodesItself `yaml:",inline"`
+}
+
+type inlinedLeaf struct {
+	Port int `yaml:"port"`
+}
+
+type withInlinePtr struct {
+	Name  string       `yaml:"name"`
+	Inner *inlinedLeaf `yaml:",inline"`
 }
