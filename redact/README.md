@@ -36,6 +36,10 @@ error messages before anything leaves the process. Standard library only.
   entry), so a value shared by many attributes cannot multiply it. Once
   the budget is spent, the rest of a group, record or `With` call is one
   `[redacted]=[redacted]` attribute, not a copy of every attribute left.
+- `Header` has the same budget per call: each value is a visit, and each
+  KiB of a value or a header name one more. Names are taken in sorted
+  order; a value past the budget is the plain mask, unread. The result
+  keeps every name and the number of values under it.
 - Values are never handed to `fmt` or to `slog.Value.String`, whose
   recursion has no bound and no cycle check. Under a sensitive key (or in a
   sensitive `WithGroup`) a value is masked without being looked into; with

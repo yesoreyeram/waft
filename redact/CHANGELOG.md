@@ -110,3 +110,12 @@ All notable changes to this module are documented here. The format follows
     two-field structs, with 2^n leaves but no bytes, used to be walked
     leaf by leaf. Counting the values held by interface keys stops at the
     100 levels that comparing keys looks at.
+  - `Header` shares one budget per call: each value costs a visit, and
+    each KiB of a value or a header name one more, charged before it is
+    read. Names are taken in sorted order, so the values reached do not
+    depend on map order. Values past the budget, and every value of a name
+    too long to check, are replaced with the plain mask without being
+    scanned or hashed; the result keeps the same names and value counts.
+    A 1 MiB value repeated 10,000 times was scanned (or hashed) 10,000
+    times. `URL` reads one string, a fixed number of times, and `String`
+    already bounds its own work.

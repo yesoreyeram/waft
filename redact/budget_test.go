@@ -3,9 +3,11 @@ package redact
 import (
 	"io"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -232,5 +234,83 @@ func TestSharedMapValuesCharged(t *testing.T) {
 	runBounded(t, func() { bytes = allocBytes(func() { got = formatTest(in) }) })
 	if bytes > 32<<20 || !strings.Contains(got, Mask) {
 		t.Errorf("format allocated %d bytes; masked %v", bytes, strings.Contains(got, Mask))
+	}
+}
+
+// TestHeaderBounded checks that Header shares one budget per call: a 1 MiB
+// value repeated 10,000 times, under one key or across many, is scanned
+// (or hashed) only while the budget lasts, and every value left gets the
+// plain mask, keeping the keys and the number of values.
+func TestHeaderBounded(t *testing.T) {
+	var scanned atomic.Int64
+	rules := DefaultRules()
+	rules.Patterns = append(rules.Patterns, PatternRule{
+		Name:      "count",
+		Regexp:    regexp.MustCompile(`never`),
+		Prefilter: func(s string) bool { scanned.Add(int64(len(s))); return false },
+	})
+	plain, err := New(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashed, err := New(rules, WithHashKey([]byte("k")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("x", 1<<20)
+	values := make([]string, 10_000)
+	for i := range values {
+		values[i] = big
+	}
+	manyKeys := http.Header{}
+	for i := range 10_000 {
+		manyKeys["X-Big-"+strconv.Itoa(i)] = []string{big}
+	}
+	for _, tt := range []struct {
+		name string
+		r    *Redactor
+		h    http.Header
+	}{
+		{"one key", plain, http.Header{"X-Big": values}},
+		{"many keys", plain, manyKeys},
+		{"sensitive hashed", hashed, http.Header{"Authorization": values}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			scanned.Store(0)
+			var got http.Header
+			var bytes uint64
+			runBounded(t, func() { bytes = allocBytes(func() { got = tt.r.Header(tt.h) }) })
+			if n := scanned.Load(); n > 16<<20 {
+				t.Errorf("scanned %d bytes", n)
+			}
+			// The copy of the header (string headers, slices and the
+			// map) is linear in its entries. Value text is copied only to
+			// hash it, for the about 10 MiB the budget allows.
+			if bytes > 16<<20 {
+				t.Errorf("allocated %d bytes", bytes)
+			}
+			if len(got) != len(tt.h) {
+				t.Fatalf("got %d keys, want %d", len(got), len(tt.h))
+			}
+			masked := 0
+			for k, vs := range tt.h {
+				if len(got[k]) != len(vs) {
+					t.Fatalf("key %s: got %d values, want %d", k, len(got[k]), len(vs))
+				}
+				for _, v := range got[k] {
+					if v == Mask {
+						masked++
+					}
+				}
+			}
+			if masked < 9_000 {
+				t.Errorf("%d values masked plainly, want those past the budget", masked)
+			}
+		})
+	}
+	// Within the budget, Header is unchanged.
+	h := http.Header{"Authorization": {"Basic dXNlcjpwYXNz"}, "Accept": {"application/json"}}
+	if got := plain.Header(h); got["Accept"][0] != "application/json" || got["Authorization"][0] != Mask {
+		t.Errorf("Header = %v", got)
 	}
 }

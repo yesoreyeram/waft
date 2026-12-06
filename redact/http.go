@@ -1,26 +1,44 @@
 package redact
 
 import (
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
 // Header returns a redacted copy of h; h itself is not changed. Values of
 // headers whose name is a sensitive key are replaced as a whole; other
 // values are redacted with [Redactor.String]. Header returns nil if h is nil.
+//
+// The work is bounded as for [Redactor.Attr]: one call has a budget of
+// 10,000 visits. Each value costs one visit, and each KiB of a value or a
+// name one more, charged before it is read. Names are taken in sorted
+// order, so which values the budget reaches does not depend on map
+// iteration order. A value the budget does not reach, or every value of a
+// name it cannot afford to check, is replaced with the plain [Mask]
+// without being read, hashed or copied. The result always has the same
+// names, and the same number of values for each, as h; its slices are a
+// copy, one entry per entry of h.
 func (r *Redactor) Header(h http.Header) http.Header {
 	if h == nil {
 		return nil
 	}
+	b := budget{left: maxVisits}
 	out := make(http.Header, len(h))
-	for name, values := range h {
-		sensitive := r.SensitiveKey(name)
+	for _, name := range slices.Sorted(maps.Keys(h)) {
+		values := h[name]
+		checked := b.takeN(textCost(len(name)))
+		sensitive := checked && r.SensitiveKey(name)
 		redacted := make([]string, len(values))
 		for i, v := range values {
-			if sensitive {
+			switch {
+			case !checked || !b.take() || !b.takeN(textCost(len(v))):
+				redacted[i] = Mask
+			case sensitive:
 				redacted[i] = r.mask(v)
-			} else {
+			default:
 				redacted[i] = r.String(v)
 			}
 		}
