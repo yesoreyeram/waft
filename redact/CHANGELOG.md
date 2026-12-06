@@ -1,0 +1,121 @@
+# Changelog
+
+All notable changes to this module are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the module uses
+[semantic versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- `Redactor` built with `New` from explicit `Rules`: key rules, pattern rules
+  with optional `Check` and `Prefilter`, and classification tags.
+- `DefaultRules` for common secrets (bearer tokens, JWTs, API keys, PEM private
+  keys, URL passwords, assignments) and personal data (email addresses, card
+  numbers with a Luhn check).
+- `String`, `Error`, `SensitiveKey`, `Attr`, `Header` and `URL`.
+- `NewHandler`, a `slog.Handler` wrapper that redacts messages, attributes,
+  nested groups and `slog.LogValuer` values. Errors and other `slog.KindAny`
+  values reach the next handler only as their checked text, never as the
+  original value. The zero `slog.Attr` and empty groups, which handlers omit,
+  are passed through unchanged, even under a sensitive key.
+- `WithHashKey` for keyed HMAC-SHA256 masks and `WithClasses` to keep only
+  some classes of rules.
+- Every pattern rule finds its matches in the original text, not in text that
+  an earlier rule has rewritten, so rule order does not matter: a card number
+  behind `password=` or `Bearer ` is masked whole. Overlapping and adjacent
+  matches are merged into one mask, hashed over the merged original text.
+  A rule with a capturing group is searched again from the start of each
+  value it replaces, so `password= token='a b'` masks both values. The rules
+  run again on the result until it is stable, so redaction is idempotent for
+  any rules, custom ones included. Text wholly inside an existing mask, or a
+  run of adjacent masks, is not redacted again, and a match that overlaps
+  part of a mask is widened to the whole mask, never cutting it in two.
+  Pathological input that would need too many passes, or a search costing
+  more than a fixed multiple of its length, is masked as a whole.
+- An unquoted `assignment` value ends only at whitespace or the end of the
+  text: punctuation such as `,` `;` `&` `}` `)` `]` is part of the value, even
+  at its start. A quoted value runs to its closing quote, honouring backslash
+  escapes.
+- `Attr` and `Handler` bound their traversal: one budget per top-level call
+  (`Attr`, `Handle`, `WithAttrs`) caps nested groups and `LogValue` calls at
+  100 levels and 10,000 visits in all, and values past it are masked. A
+  `LogValuer` that returns a group holding itself no longer recurses without
+  end.
+- Values of kind `slog.KindAny`, and hashed values of sensitive keys, are
+  written as text by the package's own formatter, never by `fmt` or
+  `slog.Value.String`, so a map, slice or pointer that holds itself, or one
+  nested 100,000 deep, no longer overflows the stack. The formatter walks
+  structs, maps (sorted keys), slices, arrays, pointers and interfaces under
+  the same budget (each element, field, map entry and `Error`/`String` call
+  is a visit; 1 MiB of text per value), calls `Error` or `String` but never
+  `Format`, and writes the mask for a cycle, a channel, function or unsafe
+  pointer, and any part past the budget. Its text is close to `%+v`; nested
+  pointers are written as `&` and their target rather than an address.
+  All of the formatter's work is charged to the budget: a `slog.Value` or
+  `slog.Attr` (or a pointer to one) inside a value, and an `errors.Join`
+  error, are written by the formatter itself rather than by their `String`
+  or `Error` methods, which recurse without a bound (a group that holds
+  itself no longer overflows the stack); any string, map key, number or
+  `Error`/`String` result that would take the text past 1 MiB is masked
+  before it is copied, as is the rest of the value; a `*big.Int`,
+  `*big.Rat` or `net.IP` too long to fit is masked without calling
+  `String`; a method call on a large value costs one visit per KiB it
+  copies; and sorting a map costs one visit per key value past the first
+  that comparing keys may look at, so a map whose keys cost more than the
+  budget left (`map[[1000000]byte]T`) is masked whole. A user `String` or
+  `Error` method that builds a huge string is only bounded after it
+  returns. Errors logged through `Attr` and `Handler` are written by the
+  same formatter, with the same text as `Error()`.
+- A sensitive key, or a sensitive `WithGroup`, masks its value without
+  looking into it. With `WithHashKey` the value is hashed over the bounded
+  formatter's text, or given the plain mask if a part of it was cut.
+- `URL` fails closed: a query or fragment parameter whose key or value is not
+  validly percent-encoded is masked (the whole parameter if the key is
+  malformed). Fragment parameters are decoded as paths, keeping `+`. Userinfo
+  passwords are masked whenever `ClassSecret` rules are enabled, otherwise
+  only if they contain a pattern match.
+  A query or fragment parameter whose decoded key, or whose decoded
+  `key=value` text as a whole, holds a pattern match is masked entirely, so a
+  token split at a padding `=` (`#Bearer%20abcdefgh==`) is caught.
+- The `url-credentials` pattern accepts complete masks in the user name, so
+  `postgres://[redacted]:hunter2@db/x` (also with a hashed mask) still has its
+  password masked.
+- Calls into code outside the package (`Error`, `String` and `LogValue`
+  methods) are guarded in `Error`, `Attr` and `Handler`: a method
+  that panics, as one may for a typed nil pointer, yields the mask, with no
+  panic message or stack trace.
+- `Redactor.Error` writes the error with the bounded formatter, like logged errors, so an `errors.Join` tree with shared branches costs one visit per error instead of expanding every branch. A map whose distinct keys compare equal (NaN keys) is masked instead of being written in random iteration order, so hashes of sensitive values are deterministic.
+- Every place where work or memory grows with the input is charged to the
+  shared budget before it is done, and fails closed:
+  - Copying a group no longer allocates the whole group up front: the
+    redacted copy grows one visited attribute at a time (the zero `Attr`
+    costs a visit too), and once the budget is spent the rest of a group,
+    record or `WithAttrs` call is replaced with one `[redacted]=[redacted]`
+    attribute instead of a masked copy of every attribute left. A
+    10,000-attribute group that holds itself made 1,010,000 attributes;
+    it now makes about 10,000. An attribute or formatted value too deep
+    to look into costs a visit too.
+  - A `LogValue` call costs one more visit per KiB its value receiver
+    copies, as `Error` and `String` calls did, also through a pointer.
+  - Each KiB of an attribute key, of a string value redacted, and of
+    formatted text costs one more visit, so one long string shared by many
+    attributes is not scanned again for each of them; a key or string that
+    costs more than the visits left has its value masked.
+  - Reading a map entry, which copies its key and value, costs one more
+    visit per KiB of the entry, charged for the whole map before any entry
+    is read.
+  - The cost of sorting map keys is found once per key type, in time
+    linear in the types it is made of; a key type of many levels of
+    two-field structs, with 2^n leaves but no bytes, used to be walked
+    leaf by leaf. Counting the values held by interface keys stops at the
+    100 levels that comparing keys looks at.
+  - `Header` shares one budget per call: each value costs a visit, and
+    each KiB of a value or a header name one more, charged before it is
+    read. Names are taken in sorted order, so the values reached do not
+    depend on map order. Values past the budget, and every value of a name
+    too long to check, are replaced with the plain mask without being
+    scanned or hashed; the result keeps the same names and value counts.
+    A 1 MiB value repeated 10,000 times was scanned (or hashed) 10,000
+    times. `URL` reads one string, a fixed number of times, and `String`
+    already bounds its own work.

@@ -4,5 +4,6 @@ use (
 	./frame
 	./faults
 	./obs
+	./redact
 	./tools/layercheck
 )

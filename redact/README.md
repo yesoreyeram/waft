@@ -1,0 +1,133 @@
+# redact
+
+Removes secrets and personal data from log records, HTTP headers, URLs and
+error messages before anything leaves the process. Standard library only.
+
+- **Key rules** mark key names as sensitive (`password`, `token`,
+  `authorization`, `api_key`, `cookie`, ...). The whole value under a matching
+  key is replaced: slog attributes and groups, HTTP headers, URL query and
+  fragment parameters.
+- **Pattern rules** find sensitive values in free text: bearer tokens, JWTs,
+  well-known API key shapes, PEM private keys, URL passwords,
+  `password=...` style assignments, email addresses and card numbers (with a
+  Luhn check to avoid false positives).
+- Every rule carries a **class** (`secret`, `pii`); `WithClasses` keeps only
+  some classes.
+- Redacted text becomes `[redacted]`, or with `WithHashKey` a keyed
+  HMAC-SHA256 digest such as `[redacted:1a2b3c4d]`, so equal values can be
+  correlated without being exposed.
+- Every pattern finds its matches in the original text, so one rule's mask
+  never hides another rule's match (`password=4111 1111 1111 1111` is masked
+  whole). Overlapping and adjacent matches become one mask.
+- An unquoted `key=value` value ends only at whitespace: `password=a,b;c`
+  masks `a,b;c`. In `{"password":x,"id":1}` the rest of the object is masked
+  too; this fails closed. Quoted values run to the closing quote.
+- Redaction is idempotent, whatever the rules: text inside an existing mask,
+  or inside a run of adjacent masks, is never redacted again, while text glued
+  to a mask (`[redacted]hunter2`) still is. A URL whose user name is already a
+  mask (`postgres://[redacted]:hunter2@db`) still has its password masked.
+- The slog traversal is bounded (100 levels; 10,000 attributes, `LogValue`
+  calls and formatted elements, fields and map entries per record or call);
+  a self-referential `LogValuer`, or a map, slice or pointer that holds
+  itself, is masked rather than recursing forever. Work that grows with the
+  size of a value is charged to the same budget before it is done (one more
+  visit per KiB of text read or written, and per KiB copied by a value
+  receiver's `LogValue`, `Error` or `String` method or by reading a map
+  entry), so a value shared by many attributes cannot multiply it. Once
+  the budget is spent, the rest of a group, record or `With` call is one
+  `[redacted]=[redacted]` attribute, not a copy of every attribute left.
+- `Header` has the same budget per call: each value is a visit, and each
+  KiB of a value or a header name one more. Names are taken in sorted
+  order; a value past the budget is the plain mask, unread. The result
+  keeps every name and the number of values under it.
+- Values are never handed to `fmt` or to `slog.Value.String`, whose
+  recursion has no bound and no cycle check. Under a sensitive key (or in a
+  sensitive `WithGroup`) a value is masked without being looked into; with
+  `WithHashKey` it is hashed over the text of the package's own bounded
+  formatter, or masked plainly if a part of it was cut.
+- URLs fail closed: a query or fragment parameter that is not validly
+  percent-encoded is masked, since it cannot be checked. Fragments are decoded
+  as paths, so a `+` stays a `+`. Userinfo passwords are always masked when
+  `secret` rules are enabled; with `WithClasses(redact.ClassPII)` alone they
+  are masked only if they contain personal data. A parameter whose decoded
+  key, or whose decoded `key=value` text as a whole, holds a pattern match is
+  masked entirely, since a `=` may belong to a token
+  (`#Bearer%20abcdefgh==`).
+- Empty groups, which slog handlers omit, stay omitted, even under a
+  sensitive key.
+- The slog handler logs errors as their redacted `Error()` text, and other
+  values of kind `slog.KindAny` as checked text close to `%+v`, so the next
+  handler never sees another form of the value such as its `MarshalText` or
+  `MarshalJSON` output. The text is written by the package's own formatter:
+  `Error()` or `String()` if the type has one (`Format` is never called),
+  structs as `{Name:value}`, slices as `[a b]`, maps as `map[k:v]` with
+  sorted keys, pointers as `&` and what they point to. A cycle, a channel or
+  function, or a part past the traversal budget is written as the mask. A
+  `LogValue`, `Error` or `String` method that panics, as one may for a typed
+  nil pointer, is logged as the mask, without the panic message; it never
+  crashes the handler. A method that never returns is user code and is not
+  bounded. All of the formatter's own work is charged to the traversal
+  budget: `slog.Value`, `slog.Attr` and `errors.Join` errors are written by
+  the formatter itself, not their unbounded `String`/`Error` methods; any
+  string, key or method result that would pass 1 MiB of text is masked
+  before it is copied; and a map whose keys are too costly to sort (such as
+  `[1000000]byte` keys) is masked whole.
+- A `Redactor` is immutable and safe for concurrent use. There is no global
+  state.
+
+## Example
+
+```go
+r, err := redact.New(redact.DefaultRules())
+if err != nil {
+	return err
+}
+
+// Logs: wrap any slog.Handler.
+log := slog.New(redact.NewHandler(slog.NewJSONHandler(os.Stdout, nil), r))
+log.Info("calling api", "api_key", key, "user", "alice@example.com")
+// {"level":"INFO","msg":"calling api","api_key":"[redacted]","user":"[redacted]"}
+
+// Headers, URLs and errors.
+safeHeaders := r.Header(req.Header)             // redacted copy
+safeURL := r.URL(req.URL)                       // userinfo password, sensitive and malformed params masked
+safeErr := r.Error(err)                         // "dial postgres://app:[redacted]@db/app: timeout"
+text := r.String("Authorization: Bearer eyJ...") // "Authorization: Bearer [redacted]"
+```
+
+Add your own rules:
+
+```go
+rules := redact.DefaultRules()
+rules.Keys = append(rules.Keys, redact.KeyRule{Name: "ssn", Class: redact.ClassPII})
+rules.Patterns = append(rules.Patterns, redact.PatternRule{
+	Name:   "internal-ticket",
+	Class:  redact.ClassSecret,
+	Regexp: regexp.MustCompile(`TKT-(\d+)`), // only the first group is replaced
+})
+r, err := redact.New(rules)
+```
+
+## Cost
+
+Text with nothing to redact costs a few hundred nanoseconds per string: each
+default pattern has a cheap prefilter that skips its regular expression when a
+required literal is missing. Run `go test -bench=. ./...` for numbers on your
+machine.
+
+## Non-goals
+
+- **Detecting every secret.** Patterns are a safety net; keep secrets out of
+  logs in the first place.
+- **Redacting arbitrary structs.** Values of kind `slog.KindAny` are checked
+  through their text (close to `%+v`), passed on as that string, and masked
+  as a whole if it contains a match.
+  Implement `slog.LogValuer` to control what a type logs.
+- **URL paths.** Tokens embedded in paths are not removed.
+- **Reversible masking or tokenisation.** Hashes are one-way and truncated to
+  32 bits; they are for correlation, not lookup.
+- **Encrypting or storing secrets.** See the `secrets` module.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

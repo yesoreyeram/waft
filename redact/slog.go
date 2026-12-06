@@ -1,0 +1,333 @@
+package redact
+
+import (
+	"context"
+	"iter"
+	"log/slog"
+	"reflect"
+	"slices"
+)
+
+// Attr returns a redacted copy of a; a itself is not changed. It resolves
+// [slog.LogValuer] values first. Every method of a value that Attr calls
+// (LogValue, Error, String) is guarded: if it panics, as it may for a
+// typed nil pointer, the value is replaced with the mask, and the panic
+// message is not passed on. Then:
+//
+//   - if the key is sensitive, the whole value (a group included) is
+//     replaced with the mask, without being looked into. With
+//     [WithHashKey] the mask is the hash of the value's text, written by
+//     the package's own bounded formatter (see below); if a part of the
+//     value had to be masked to write it (a cycle, or a part past the
+//     budget), the plain [Mask] is used instead;
+//   - strings are redacted with [Redactor.String];
+//   - groups are redacted attribute by attribute;
+//   - errors are replaced with their redacted message, a string, so the next
+//     handler never sees another form of the error (MarshalText, MarshalJSON
+//     or Format output);
+//   - other values of kind [slog.KindAny] are written as text by the
+//     package's own formatter and passed on as that string, replaced with
+//     the mask as a whole if it contains a pattern match; the value itself
+//     never reaches the next handler, so its MarshalJSON or MarshalText
+//     output cannot leak. Implement [slog.LogValuer] to control how a type
+//     is logged.
+//
+// The formatter never hands a value to fmt. Its text is close to %+v:
+// "<nil>", numbers, booleans and strings as %v writes them; the result of
+// Error or String for a type that has one (never Format); structs as
+// "{Name:value Other:value}", slices and arrays as "[a b]", maps as
+// "map[k:v k2:v2]" with sorted keys, and non-nil pointers as "&" and what
+// they point to, at any depth. A slog.Value or slog.Attr (or a pointer to
+// one) and an error made by errors.Join are written as their String or
+// Error method would write them, but by the formatter itself, under the
+// budget, since those methods recurse without a bound. It fails closed one
+// part at a time: a channel, a function, an unsafe pointer, a pointer, map
+// or slice that holds itself (a cycle), a map whose keys cost more to
+// sort than the budget left (such as a map with [1000000]byte keys), and
+// any part past the budget below is written as the mask. An Error, String
+// or LogValue method that never returns, or that builds a huge string, is
+// user code, and is not bounded; a result too long for the text budget is
+// masked once it returns.
+//
+// Numbers, booleans, times and durations are kept unless their key is
+// sensitive. The zero Attr and empty groups, which handlers omit, are
+// passed on unchanged, even under a sensitive key: they hold no data.
+//
+// The traversal is bounded, so a LogValuer that returns itself, a map
+// that holds itself, or very deep, wide or shared values, cannot make it
+// run without end, or do or allocate much more than the budget allows.
+// Each call has one budget, shared by every nested group, LogValue call
+// and formatted value: at most 100 levels of groups, LogValuers and nested
+// values on any path, and at most 10,000 visits in all, and at most 1 MiB
+// of text for one formatted value. Each attribute (the zero Attr
+// included), LogValue call and formatted value (each element, field, map
+// entry and method call) is a visit, and so is a value too deep to look
+// into. Work that grows with the input is charged before it is done: a
+// LogValue, Error or String call on a value over 1 KiB costs one more
+// visit per KiB it copies; each KiB of a key, of a string redacted and of
+// formatted text, and of the key and value of a map entry read, one
+// more; and sorting a map one more per key value past the first that
+// comparing keys may look at. An attribute reached after the budget runs
+// out is not copied: the rest of its group (or record, or WithAttrs call)
+// is replaced with one attribute whose key and value are [Mask]. An
+// attribute whose key or string value costs more than the visits left
+// keeps its key, and its value is replaced with the mask; inside a
+// formatted value, the rest of the value is. A string, key or method
+// result that would take a formatted value past 1 MiB, or past the
+// budget, is masked before it is copied, and so is the rest of that
+// value.
+func (r *Redactor) Attr(a slog.Attr) slog.Attr {
+	b := budget{left: maxVisits}
+	return r.attr(a, &b, 0)
+}
+
+// maxDepth is the deepest level of nested groups, LogValuer calls and
+// formatted values that [Redactor.Attr] and [Handler] look into. A value
+// below it is masked.
+const maxDepth = 100
+
+// maxVisits is the number of attributes, LogValue calls and formatted
+// values (elements, fields, map entries, Error and String calls) that one
+// call to [Redactor.Attr], or one [Handler.Handle] or [Handler.WithAttrs]
+// call, visits; work that grows with the size of a value (text, and large
+// values copied) costs one more visit per KiB. Values reached after that
+// are masked.
+const maxVisits = 10_000
+
+// budget bounds one traversal: one is made per top-level call (Attr,
+// Handle, WithAttrs) and passed to every recursive step.
+type budget struct {
+	left int // attributes and LogValue calls still allowed
+}
+
+// take uses up one visit, or reports false if none is left.
+func (b *budget) take() bool {
+	if b.left <= 0 {
+		return false
+	}
+	b.left--
+	return true
+}
+
+// attr redacts a at the given depth, using up budget b.
+func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
+	if a.Equal(slog.Attr{}) {
+		return a // the zero Attr tells handlers to omit it
+	}
+	// Checking the key reads all of it: charge it like any other text.
+	// An attribute too deep to look into uses up its visit too.
+	if !b.take() || depth > maxDepth || !b.takeN(textCost(len(a.Key))) {
+		return slog.String(a.Key, Mask)
+	}
+	v, depth, _ := resolve(a.Value, b, depth)
+	if isEmptyGroup(v) {
+		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+	}
+	if r.SensitiveKey(a.Key) {
+		return slog.String(a.Key, r.maskValue(v, b, depth))
+	}
+	return slog.Attr{Key: a.Key, Value: r.value(v, b, depth)}
+}
+
+// value redacts a resolved value whose key is not sensitive, found at the
+// given depth, using up budget b.
+func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
+	switch v.Kind() {
+	case slog.KindString:
+		// Redacting a string reads all of it: charge it before, so that
+		// one long string shared by many attributes is not read again
+		// for each of them past the budget.
+		s := v.String()
+		if !b.takeN(textCost(len(s))) {
+			return slog.StringValue(Mask)
+		}
+		if red := r.String(s); red != s {
+			return slog.StringValue(red)
+		}
+	case slog.KindGroup:
+		group := v.Group()
+		return slog.GroupValue(redactAttrs(slices.Values(group), len(group), b, func(a slog.Attr) slog.Attr {
+			return r.attr(a, b, depth+1)
+		})...)
+	case slog.KindAny:
+		if _, ok := v.Any().(error); ok {
+			// Always pass on the checked message: the next handler
+			// might log another form of the error, such as its
+			// MarshalText or MarshalJSON output. The formatter writes
+			// it as Error does, but under the budget: an error made by
+			// errors.Join calls Error on every error it holds.
+			s, _ := formatAny(v.Any(), b, depth)
+			return slog.StringValue(r.String(s))
+		}
+		// Pass on only the checked text, never the value itself: the next
+		// handler might log another form of it, such as its MarshalJSON or
+		// MarshalText output. The value is never handed to fmt, whose
+		// recursion has no bound and no cycle check.
+		s, _ := formatAny(v.Any(), b, depth)
+		if r.String(s) != s {
+			return slog.StringValue(r.mask(s))
+		}
+		return slog.StringValue(s)
+	}
+	return v
+}
+
+// restAttr stands for the attributes of a group, record or WithAttrs call
+// that are left once the budget is spent: they are not copied or looked
+// into.
+var restAttr = slog.String(Mask, Mask)
+
+// redactAttrs returns the n attributes of seq redacted with redact, using
+// up budget b. Every attribute uses at least one visit, the zero Attr
+// included, and the result grows as attributes are redacted, never sized
+// by n beyond the visits left: a wide group shared by many attributes, or
+// holding itself, is not copied whole each time it is reached. Once the
+// budget is spent, the attributes left are replaced with one restAttr.
+func redactAttrs(seq iter.Seq[slog.Attr], n int, b *budget, redact func(slog.Attr) slog.Attr) []slog.Attr {
+	// Grow out as attributes are redacted: sizing it by the visits left
+	// would reserve them again at every level of a group that holds
+	// itself.
+	out := make([]slog.Attr, 0, min(n, 8))
+	for a := range seq {
+		if b.left <= 0 {
+			return append(out, restAttr)
+		}
+		if a.Equal(slog.Attr{}) {
+			b.left-- // redact passes it on as it is, at no cost
+		}
+		out = append(out, redact(a))
+	}
+	return out
+}
+
+// Handler is a [slog.Handler] that redacts the message and attributes of
+// every record before passing it to the next handler. Build it with
+// [NewHandler]. Records and attributes passed to it are not changed.
+// Attributes are redacted as by [Redactor.Attr], except that all the
+// attributes of one record, or of one WithAttrs call, share one traversal
+// budget.
+type Handler struct {
+	next slog.Handler
+	r    *Redactor
+	// maskAll is set inside a group whose name is a sensitive key: every
+	// attribute in it is replaced with the mask.
+	maskAll bool
+}
+
+// NewHandler returns a Handler that redacts records with r and passes them
+// to next. It panics if next or r is nil.
+func NewHandler(next slog.Handler, r *Redactor) *Handler {
+	if next == nil || r == nil {
+		panic("redact: NewHandler needs a non-nil handler and redactor")
+	}
+	return &Handler{next: next, r: r}
+}
+
+// Enabled reports whether the next handler handles records at level.
+func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+// Handle redacts the message and attributes of rec into a new record and
+// passes it to the next handler.
+func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
+	out := slog.NewRecord(rec.Time, rec.Level, h.r.String(rec.Message), rec.PC)
+	b := budget{left: maxVisits}
+	out.AddAttrs(redactAttrs(rec.Attrs, rec.NumAttrs(), &b, func(a slog.Attr) slog.Attr {
+		return h.attr(a, &b)
+	})...)
+	return h.next.Handle(ctx, out)
+}
+
+// WithAttrs returns a Handler whose next handler has the redacted attrs.
+func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	b := budget{left: maxVisits}
+	out := redactAttrs(slices.Values(attrs), len(attrs), &b, func(a slog.Attr) slog.Attr {
+		return h.attr(a, &b)
+	})
+	return &Handler{next: h.next.WithAttrs(out), r: h.r, maskAll: h.maskAll}
+}
+
+// WithGroup returns a Handler that opens group name on the next handler. If
+// name is a sensitive key, every attribute added to the group is masked as
+// the value of a sensitive key is by [Redactor.Attr].
+func (h *Handler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	return &Handler{
+		next:    h.next.WithGroup(name),
+		r:       h.r,
+		maskAll: h.maskAll || h.r.SensitiveKey(name),
+	}
+}
+
+// attr redacts a top-level attribute of a record or WithAttrs call, using
+// up budget b.
+func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
+	if !h.maskAll {
+		return h.r.attr(a, b, 0)
+	}
+	if a.Equal(slog.Attr{}) {
+		return a // the zero Attr tells handlers to omit it
+	}
+	if !b.take() || !b.takeN(textCost(len(a.Key))) {
+		return slog.String(a.Key, Mask)
+	}
+	v, depth, _ := resolve(a.Value, b, 0)
+	if isEmptyGroup(v) {
+		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+	}
+	return slog.String(a.Key, h.r.maskValue(v, b, depth))
+}
+
+// maskValue returns the mask for the resolved value v of a sensitive key,
+// found at the given depth. Without a hash key it is [Mask], and v is not
+// looked into at all. With one, it is the hash of the text of v, written
+// by a [formatter] that uses up budget b; if some part of v was not
+// looked into (a cycle, or a value past the depth or the budget) it is
+// [Mask], since that text does not stand for v alone.
+func (r *Redactor) maskValue(v slog.Value, b *budget, depth int) string {
+	if r.hashKey == nil {
+		return Mask
+	}
+	f := formatter{b: b}
+	f.slogValue(v, depth)
+	if f.cut {
+		return Mask
+	}
+	return r.mask(string(f.buf))
+}
+
+// resolve is like [slog.Value.Resolve], but it counts each LogValue call
+// as one level of depth and one visit of budget b, and gives [Mask] once
+// maxDepth or the budget is reached, or if a LogValue method panics,
+// instead of an error value that holds the panic and a stack trace. It
+// returns the depth after the calls, and false if it gave the mask.
+func resolve(v slog.Value, b *budget, depth int) (slog.Value, int, bool) {
+	for v.Kind() == slog.KindLogValuer {
+		depth++
+		lv := v.LogValuer()
+		// A LogValue method with a value receiver copies its receiver,
+		// as Error and String do: charge one more visit per KiB.
+		if depth > maxDepth || !b.take() || !b.takeN(copyCost(reflect.TypeOf(lv), logValuerType)) {
+			return slog.StringValue(Mask), depth, false
+		}
+		type result struct {
+			v  slog.Value
+			ok bool // false if LogValue panicked
+		}
+		res := guard(func() result { return result{lv.LogValue(), true} }, result{})
+		if !res.ok {
+			return slog.StringValue(Mask), depth, false
+		}
+		v = res.v
+	}
+	return v, depth, true
+}
+
+// isEmptyGroup reports whether the resolved value v is a group with no
+// attributes. Handlers omit such groups, so there is nothing to mask.
+func isEmptyGroup(v slog.Value) bool {
+	return v.Kind() == slog.KindGroup && len(v.Group()) == 0
+}

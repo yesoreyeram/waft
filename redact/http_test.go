@@ -1,0 +1,130 @@
+package redact
+
+import (
+	"net/http"
+	"net/url"
+	"reflect"
+	"testing"
+)
+
+func TestHeader(t *testing.T) {
+	r := newDefault(t)
+	in := http.Header{
+		"Authorization": {"Bearer " + testGitHub},
+		"Cookie":        {"session=abc", "theme=dark"},
+		"X-Api-Key":     {"k"},
+		"X-Request-Id":  {"42"},
+		"X-Forwarded":   {"for=alice@example.com"},
+		"Empty":         nil,
+	}
+	orig := in.Clone()
+	got := r.Header(in)
+	want := http.Header{
+		"Authorization": {"[redacted]"},
+		"Cookie":        {"[redacted]", "[redacted]"},
+		"X-Api-Key":     {"[redacted]"},
+		"X-Request-Id":  {"42"},
+		"X-Forwarded":   {"for=[redacted]"},
+		"Empty":         {},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Header()\n got %v\nwant %v", got, want)
+	}
+	if !reflect.DeepEqual(in, orig) {
+		t.Errorf("input header changed: %v", in)
+	}
+	if r.Header(nil) != nil {
+		t.Error("Header(nil) != nil")
+	}
+}
+
+func TestURL(t *testing.T) {
+	r := newDefault(t)
+	tests := []struct {
+		name, in, want string
+	}{
+		{"plain", "https://example.com/a?b=c", "https://example.com/a?b=c"},
+		{"password", "postgres://app:hunter2@db:5432/x", "postgres://app:%5Bredacted%5D@db:5432/x"},
+		{"username only", "https://bob@example.com/", "https://bob@example.com/"},
+		{"token username", "https://" + testGitHub + "@github.com/o/r.git", "https://%5Bredacted%5D@github.com/o/r.git"},
+		{"sensitive query", "https://x.io/?access_token=abc&page=2", "https://x.io/?access_token=[redacted]&page=2"},
+		{"encoded key", "https://x.io/?api%5Fkey=abc", "https://x.io/?api%5Fkey=[redacted]"},
+		{"value pattern", "https://x.io/?q=alice%40example.com&x", "https://x.io/?q=[redacted]&x"},
+		{"bare value pattern", "https://x.io/?" + testJWT, "https://x.io/?[redacted]"},
+		{"empty value", "https://x.io/?password=&a=1", "https://x.io/?password=&a=1"},
+		{"bad escape", "https://x.io/?token=%zz", "https://x.io/?token=[redacted]"},
+		{"signed url", "https://s3.io/o?X-Amz-Signature=abcd&X-Amz-Expires=60", "https://s3.io/o?X-Amz-Signature=[redacted]&X-Amz-Expires=60"},
+		{"fragment", "https://app.io/cb#access_token=abc&state=s", "https://app.io/cb#access_token=[redacted]&state=s"},
+		{"plain fragment", "https://app.io/doc#section-2", "https://app.io/doc#section-2"},
+		{"fragment keeps plus", "https://app.io/cb#Bearer%20abc+def+ghi", "https://app.io/cb#[redacted]"},
+		{"query plus is space", "https://x.io/?q=a+b", "https://x.io/?q=a+b"},
+		{"malformed value", "https://x.io/?q=alice%40example.com%zz&page=2", "https://x.io/?q=[redacted]&page=2"},
+		{"malformed key", "https://x.io/?alice%40example.com%zz=1&page=2", "https://x.io/?[redacted]&page=2"},
+		{"malformed key no value", "https://x.io/?%zz=&page=2", "https://x.io/?[redacted]&page=2"},
+		{"malformed bare", "https://x.io/?alice%40example.com%zz&page=2", "https://x.io/?[redacted]&page=2"},
+		// A padding '=' splits a token into a key and a value: the key
+		// is checked too, and the whole parameter masked.
+		{"padded bearer fragment", "https://app.io/cb#Bearer%20abcdefgh==&state=s", "https://app.io/cb#[redacted]&state=s"},
+		{"padded bearer query", "https://x.io/?Bearer%20abcdefgh==&page=2", "https://x.io/?[redacted]&page=2"},
+		{"key pattern with value", "https://x.io/?alice%40example.com=1&page=2", "https://x.io/?[redacted]&page=2"},
+		{"whole parameter pattern", "https://x.io/?secret%22=hunter2&page=2", "https://x.io/?[redacted]&page=2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := url.Parse(tt.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := *u
+			if got := r.URL(u); got != tt.want {
+				t.Errorf("URL(%q)\n got %q\nwant %q", tt.in, got, tt.want)
+			}
+			if !reflect.DeepEqual(*u, before) {
+				t.Errorf("input URL changed: %#v", u)
+			}
+		})
+	}
+	if got := r.URL(nil); got != "" {
+		t.Errorf("URL(nil) = %q", got)
+	}
+}
+
+func TestURLHashed(t *testing.T) {
+	r := newDefault(t, WithHashKey([]byte("k")))
+	u, _ := url.Parse("https://u:pw@x.io/?token=abc")
+	got := r.URL(u)
+	back, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("redacted URL %q does not parse: %v", got, err)
+	}
+	pw, _ := back.User.Password()
+	if pw != r.mask("pw") {
+		t.Errorf("password = %q, want %q", pw, r.mask("pw"))
+	}
+	if tok := back.Query().Get("token"); tok != r.mask("abc") {
+		t.Errorf("token = %q, want %q", tok, r.mask("abc"))
+	}
+}
+
+// TestURLClasses checks that a Redactor without secret rules keeps userinfo
+// passwords but still masks personal data.
+func TestURLClasses(t *testing.T) {
+	in := "postgres://app:hunter2@db/x?q=alice%40example.com&page=2"
+	u, err := url.Parse(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pii := newDefault(t, WithClasses(ClassPII))
+	if got, want := pii.URL(u), "postgres://app:hunter2@db/x?q=[redacted]&page=2"; got != want {
+		t.Errorf("PII only: URL(%q)\n got %q\nwant %q", in, got, want)
+	}
+	secret := newDefault(t, WithClasses(ClassSecret))
+	if got, want := secret.URL(u), "postgres://app:%5Bredacted%5D@db/x?q=alice%40example.com&page=2"; got != want {
+		t.Errorf("secret only: URL(%q)\n got %q\nwant %q", in, got, want)
+	}
+	// A password that holds personal data is masked even without secret rules.
+	u, _ = url.Parse("ftp://bob:alice%40example.com@h/")
+	if got, want := pii.URL(u), "ftp://bob:%5Bredacted%5D@h/"; got != want {
+		t.Errorf("PII password: got %q, want %q", got, want)
+	}
+}
