@@ -334,6 +334,12 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 	key := matchKey{method, url, sum}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// The request may have been cancelled while it waited for the lock,
+	// and meanwhile another request may have used its interaction: report
+	// the cancellation, as a real transport would, not a mismatch.
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	if queue := t.pending[key]; len(queue) > 0 {
 		i := queue[0]
 		in := t.interactions[i]
@@ -352,8 +358,8 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 		if proto == "" { // recorded before the protocol was kept
 			proto, major, minor = "HTTP/1.1", 1, 1
 		}
-		// The request may have been cancelled while it waited for the lock;
-		// a cancelled request must leave the interaction for a later one.
+		// Decoding takes time too; a request cancelled meanwhile must
+		// leave the interaction for a later one.
 		if err := req.Context().Err(); err != nil {
 			return nil, err
 		}

@@ -1138,3 +1138,29 @@ func TestResponseBodyHonoursContext(t *testing.T) {
 		})
 	}
 }
+
+func TestReplayCancelledWhileWaitingReportsCancellation(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://x/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	play.mu.Lock() // another replay holds the lock
+	done := make(chan error, 1)
+	go func() {
+		_, err := play.RoundTrip(req)
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	clear(play.pending) // and uses the only interaction
+	cancel()
+	play.mu.Unlock()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("request cancelled while waiting: err = %v, want context.Canceled, not a mismatch", err)
+	}
+}
