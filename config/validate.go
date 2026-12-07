@@ -65,7 +65,10 @@ func (e *Errors) Addf(path, format string, args ...any) {
 // becoming prefix.path, or prefix[i] when the path starts with "[". Nest
 // looks for them through wrapped errors and every error of a join (such as
 // [errors.Join] or fmt.Errorf with several %w), so each problem is
-// recorded; the text of a wrapper around field errors is dropped. Any
+// recorded; the text of a wrapper around field errors is dropped. An
+// error that exposes field errors only through its own As method keeps
+// their paths too, but As can expose only one value of each type, so
+// multi-error types should implement Unwrap() []error. Any
 // other error is recorded with path prefix. A nil err records nothing, so
 // the result of a part's Validate can be passed directly:
 //
@@ -96,7 +99,35 @@ func (e *Errors) Nest(prefix string, err error) {
 		}
 	case interface{ Unwrap() error }:
 		e.Nest(prefix, x.Unwrap())
-	default: // an error whose As method finds field errors
+	default:
+		// An error whose As method finds field errors, such as a
+		// multi-error type without Unwrap() []error. As yields at most
+		// one value of each type, so the field errors it exposes are
+		// recorded with their paths; implement Unwrap() []error to
+		// expose several of one type.
+		e.nestFound(prefix, err)
+	}
+}
+
+// nestFound records under prefix the field errors that errors.As finds in
+// err, or err's text if As finds only nil pointers.
+func (e *Errors) nestFound(prefix string, err error) {
+	before := len(e.list)
+	var many *Errors
+	if errors.As(err, &many) && many != nil {
+		for _, fe := range many.list {
+			e.Add(joinPath(prefix, fe.Path), fe.Message)
+		}
+	}
+	var onePtr *FieldError
+	if errors.As(err, &onePtr) && onePtr != nil {
+		e.Add(joinPath(prefix, onePtr.Path), onePtr.Message)
+	}
+	var one FieldError
+	if errors.As(err, &one) && (onePtr == nil || one != *onePtr) {
+		e.Add(joinPath(prefix, one.Path), one.Message)
+	}
+	if len(e.list) == before {
 		e.Add(prefix, err.Error())
 	}
 }

@@ -128,3 +128,62 @@ func TestErrorsNestJoined(t *testing.T) {
 		})
 	}
 }
+
+// asMulti exposes its field errors only through As, as some multi-error
+// types do.
+type asMulti struct{ inner *Errors }
+
+func (m asMulti) Error() string { return m.inner.Error() }
+
+func (m asMulti) As(target any) bool {
+	if p, ok := target.(**Errors); ok {
+		*p = m.inner
+		return true
+	}
+	return false
+}
+
+// asOne exposes one field error, by value and by pointer.
+type asOne struct{ fe FieldError }
+
+func (a asOne) Error() string { return a.fe.Error() }
+
+func (a asOne) As(target any) bool {
+	switch p := target.(type) {
+	case *FieldError:
+		*p = a.fe
+		return true
+	case **FieldError:
+		*p = &a.fe
+		return true
+	}
+	return false
+}
+
+func TestErrorsNestFoundThroughAs(t *testing.T) {
+	var inner Errors
+	inner.Add("addr", "must not be empty")
+	inner.Add("[1].port", "out of range")
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"several through As", asMulti{&inner}, []string{"http.addr: must not be empty", "http[1].port: out of range"}},
+		{"joined", errors.Join(asMulti{&inner}, errors.New("boom")), []string{"http.addr: must not be empty", "http[1].port: out of range", "http: boom"}},
+		{"one by value and pointer", asOne{FieldError{"tls", "bad"}}, []string{"http.tls: bad"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs Errors
+			errs.Nest("http", tt.err)
+			var got []string
+			for _, fe := range errs.Fields() {
+				got = append(got, fe.Error())
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
