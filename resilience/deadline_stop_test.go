@@ -3,6 +3,7 @@ package resilience
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -87,5 +88,64 @@ func TestRetryDeadlineDuringWaitReportsDeadline(t *testing.T) {
 	})
 	if calls != 1 || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errUnavailable) || !errors.Is(err, ErrRetriesExhausted) {
 		t.Fatalf("Retry = %v, calls %d", err, calls)
+	}
+}
+
+// Exits after a failed attempt must not bypass the context check: the
+// final attempt, a non-retryable error, and a budget decision during which
+// the context ends.
+func TestRetryEveryExitChecksContext(t *testing.T) {
+	tests := []struct {
+		name     string
+		max      int
+		fnErr    error
+		wantLast error
+	}{
+		{"final attempt", 1, errUnavailable, errUnavailable},
+		{"non-retryable", 5, errInvalid, errInvalid},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+", clock passes the deadline during the attempt", func(t *testing.T) {
+			fc := testkit.NewFakeClock(time.Now())
+			p, _ := newTestPolicy(t, RetryConfig{Clock: fc, MaxAttempts: tt.max})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			defer cancel()
+			err := Retry(ctx, p, func(context.Context) error {
+				fc.Advance(2 * time.Hour)
+				return tt.fnErr
+			})
+			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, tt.wantLast) {
+				t.Fatalf("Retry = %v; want %v and context.DeadlineExceeded", err, tt.wantLast)
+			}
+		})
+	}
+	for _, allowed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled during the budget decision, allowed %v", allowed), func(t *testing.T) {
+			budgetClock := &cancelOnNow{stillClock: stillClock{now: time.Unix(1000, 0)}}
+			budget, err := NewRetryBudget(RetryBudgetConfig{MinPerSecond: 1, Clock: budgetClock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !allowed && !budget.AllowRetry() { // drain the per-second allowance
+				t.Fatal("allowance empty")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			budgetClock.arm(cancel) // the budget's clock read cancels ctx
+			var hooks []string
+			fc := testkit.NewFakeClock(time.Now())
+			p, _ := newTestPolicy(t, RetryConfig{Clock: fc, MaxAttempts: 5, Budget: budget, Hooks: Hooks{
+				OnReject: func(Rejection) { hooks = append(hooks, "reject") },
+				OnRetry:  func(RetryEvent) { hooks = append(hooks, "retry") },
+			}})
+			calls := 0
+			err = Retry(ctx, p, func(context.Context) error { calls++; return errUnavailable })
+			if calls != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, errUnavailable) {
+				t.Fatalf("Retry = %v, calls %d", err, calls)
+			}
+			if errors.Is(err, ErrRetryBudgetExhausted) || len(hooks) != 0 {
+				t.Fatalf("reported as a budget decision: %v, hooks %v", err, hooks)
+			}
+		})
 	}
 }
