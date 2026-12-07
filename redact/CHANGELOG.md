@@ -139,6 +139,17 @@ All notable changes to this module are documented here. The format follows
     A 1 MiB value repeated 10,000 times was scanned (or hashed) 10,000
     times. `URL` reads one string, a fixed number of times, and `String`
     already bounds its own work.
+- Group names get the same protection as keys. A `WithGroup` name is
+  charged like a key under a budget of its own (a visit and one per KiB);
+  one that costs more is not checked or passed on, since the next handler
+  writes it with every record: the group is opened as `[redacted]` and
+  every attribute in it is masked. Group attributes in `Attr` and `Handle`,
+  and slog attributes inside formatted values, were already charged.
+- `Header` charges sorting its names: a visit per comparison and one more
+  per KiB of the shorter name compared. A header whose names cost more than
+  the budget to sort (very many names, or names sharing a long prefix) has
+  every value replaced with the plain mask, unread, keeping its names and
+  value counts.
 - `URL` checks a query or fragment parameter with an empty value as a
   whole, `key=`, as `String` would see it: a rule such as `TKT-(\d+)=` now
   masks `?TKT-123=` and `#TKT-123=`. Empty parameters without a match are

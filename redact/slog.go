@@ -286,9 +286,19 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 // WithGroup returns a Handler that opens group name on the next handler. If
 // name is a sensitive key, every attribute added to the group is masked as
 // the value of a sensitive key is by [Redactor.Attr].
+//
+// The name is charged like a key, under a budget of its own: one visit,
+// and one more per KiB. A name that costs more than the budget is neither
+// checked nor passed on, since the next handler writes it with every
+// record: the group is opened as [Mask] instead, and every attribute
+// added to it is masked, as in a sensitive group.
 func (h *Handler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
+	}
+	b := budget{left: maxVisits}
+	if !chargeKey(name, &b) {
+		return &Handler{next: h.next.WithGroup(Mask), r: h.r, maskAll: true}
 	}
 	return &Handler{
 		next:    h.next.WithGroup(name),

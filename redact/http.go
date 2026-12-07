@@ -16,7 +16,9 @@ import (
 // 10,000 visits. Each value costs one visit, and each KiB of a value or a
 // name one more, charged before it is read. Names are taken in sorted
 // order, so which values the budget reaches does not depend on map
-// iteration order. A value the budget does not reach, or every value of a
+// iteration order; sorting costs one visit per comparison, and one more
+// per KiB of the shorter name compared. If the names cost more than the
+// budget to sort, every value is the plain [Mask], unread. A value the budget does not reach, or every value of a
 // name it cannot afford to check, is replaced with the plain [Mask]
 // without being read, hashed or copied. The result always has the same
 // names, and the same number of values for each, as h; its slices are a
@@ -27,7 +29,18 @@ func (r *Redactor) Header(h http.Header) http.Header {
 	}
 	b := budget{left: maxVisits}
 	out := make(http.Header, len(h))
-	for _, name := range slices.Sorted(maps.Keys(h)) {
+	names, ok := sortNames(h, &b)
+	if !ok {
+		for name, values := range h {
+			masked := make([]string, len(values))
+			for i := range masked {
+				masked[i] = Mask
+			}
+			out[name] = masked
+		}
+		return out
+	}
+	for _, name := range names {
 		values := h[name]
 		checked := b.takeN(textCost(len(name)))
 		sensitive := checked && r.SensitiveKey(name)
@@ -45,6 +58,37 @@ func (r *Redactor) Header(h http.Header) http.Header {
 		out[name] = redacted
 	}
 	return out
+}
+
+// budgetSpent is the panic that stops [sortNames] once the budget is
+// spent.
+type budgetSpent struct{}
+
+// sortNames returns the names of h in sorted order, charging budget b one
+// visit per comparison and one more per KiB of the shorter name compared
+// (what comparing two names may read), or reports false, having stopped,
+// once the budget is spent: names sharing a long prefix, or very many
+// names, are not sorted at the caller's expense.
+func sortNames(h http.Header, b *budget) (names []string, ok bool) {
+	if len(h) > b.left {
+		return nil, false // not even one comparison per name
+	}
+	names = slices.Collect(maps.Keys(h))
+	defer func() {
+		if p := recover(); p != nil {
+			if _, spent := p.(budgetSpent); !spent {
+				panic(p)
+			}
+			names, ok = nil, false
+		}
+	}()
+	slices.SortFunc(names, func(x, y string) int {
+		if !b.takeN(1 + textCost(min(len(x), len(y)))) {
+			panic(budgetSpent{})
+		}
+		return strings.Compare(x, y)
+	})
+	return names, true
 }
 
 // URL returns u as a string with secrets removed; u itself is not changed.

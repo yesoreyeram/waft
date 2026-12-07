@@ -563,3 +563,75 @@ func TestTypedNilWrappedErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestOversizedGroupNamesNotForwarded checks that a group name, from
+// WithGroup or a group attribute, gets the same protection as a key: one
+// that costs more than the budget is not passed on, so the next handler
+// does not write it with every record.
+func TestOversizedGroupNamesNotForwarded(t *testing.T) {
+	r := newDefault(t)
+	name := strings.Repeat("g", 16<<20)
+	var buf bytes.Buffer
+	h := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r))
+	runBounded(t, func() {
+		g := h.WithGroup(name)
+		for range 8 {
+			g.Info("m", "k", "password=hunter2")
+		}
+		h.Info("m", slog.Group(name, "k", 1))
+		h.With(slog.Group(name, "k", 1)).Info("m")
+	})
+	if buf.Len() > 1<<20 || strings.Contains(buf.String(), "hunter2") {
+		t.Errorf("handler wrote %d bytes: %.300s", buf.Len(), buf.String())
+	}
+	if got := r.Attr(slog.Group(name, "k", 1)); got.Key != Mask {
+		t.Errorf("Attr kept a %d-byte group name", len(got.Key))
+	}
+	if got := formatTest(slog.Group(name, "k", 1)); len(got) > 1<<10 {
+		t.Errorf("format wrote %d bytes", len(got))
+	}
+	// A short sensitive group name still masks its attributes.
+	buf.Reset()
+	h.WithGroup("password").Info("m", "k", "v")
+	if !strings.Contains(buf.String(), `"password":{"k":"[redacted]"}`) {
+		t.Errorf("handler wrote %s", buf.String())
+	}
+}
+
+// TestHeaderSortCharged checks that sorting header names is charged to the
+// budget, a visit per comparison and one more per KiB compared: a header
+// with more names than the budget can sort has every value masked, unread,
+// and keeps its names and value counts.
+func TestHeaderSortCharged(t *testing.T) {
+	r := newDefault(t)
+	prefix := strings.Repeat("p", 512)
+	for name, h := range map[string]http.Header{
+		"many names":  {},
+		"long prefix": {},
+	} {
+		for i := range 5_000 {
+			n := "X-" + strconv.Itoa(i)
+			if name == "long prefix" {
+				n = prefix + n
+			}
+			h[n] = []string{"x", "y"}
+		}
+		t.Run(name, func(t *testing.T) {
+			var got http.Header
+			runBounded(t, func() { got = r.Header(h) })
+			if len(got) != len(h) {
+				t.Fatalf("got %d names, want %d", len(got), len(h))
+			}
+			for k, vs := range h {
+				if len(got[k]) != len(vs) || got[k][0] != Mask || got[k][1] != Mask {
+					t.Fatalf("%s: got %q", k, got[k])
+				}
+			}
+		})
+	}
+	// A header of usual size is sorted and redacted.
+	h := http.Header{"B": {"x"}, "A": {"y"}, "Authorization": {"Bearer abc"}}
+	if got := r.Header(h); got["A"][0] != "y" || got["B"][0] != "x" || got["Authorization"][0] != Mask {
+		t.Errorf("Header = %v", got)
+	}
+}
