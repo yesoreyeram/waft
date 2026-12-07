@@ -130,6 +130,54 @@ func FuzzBreaker(f *testing.F) {
 // FuzzKeyedLimiter checks that the limiter never tracks more than MaxKeys
 // keys, keeps its map and LRU list in step, and gives sane retry-after
 // hints, for any sequence of keys and clock advances.
+// FuzzWindow feeds the breaker's window interleaved fresh and stale
+// samples and checks that its newest bucket never moves back and that no
+// sample within the window is lost: the counts always match a model where
+// each sample lands in max(its own bucket, the newest bucket so far).
+func FuzzWindow(f *testing.F) {
+	f.Add([]byte{20, 4, 21, 0, 30, 1, 2}, uint8(4))
+	f.Add([]byte{255, 0, 255, 0}, uint8(1))
+	f.Fuzz(func(t *testing.T, samples []byte, buckets uint8) {
+		n := int64(buckets%8) + 1
+		epoch := time.Unix(0, 0)
+		w := newWindow(epoch, time.Duration(n)*time.Second, int(n)) // 1s buckets
+		var model []int64                                           // bucket of each sample
+		var failures []bool
+		head := int64(-1)
+		for i, s := range samples {
+			raw := int64(s % 64) // seconds since epoch; often stale
+			failure := s >= 128
+			w.add(epoch.Add(time.Duration(raw)*time.Second+time.Duration(s%7)*100*time.Millisecond), failure)
+			eff := max(raw, head)
+			if w.head < head {
+				t.Fatalf("sample %d: head moved back from %d to %d", i, head, w.head)
+			}
+			head = eff
+			if w.head != head {
+				t.Fatalf("sample %d: head %d, model %d", i, w.head, head)
+			}
+			model = append(model, eff)
+			failures = append(failures, failure)
+			wantTotal, wantFailed := 0, 0
+			for j, b := range model {
+				if b > head-n {
+					wantTotal++
+					if failures[j] {
+						wantFailed++
+					}
+				}
+			}
+			// A stale query time is clamped to the newest bucket too.
+			for _, q := range []time.Time{epoch, epoch.Add(time.Duration(head) * time.Second)} {
+				total, failed := w.counts(q)
+				if total != wantTotal || failed != wantFailed {
+					t.Fatalf("sample %d: counts(%v) = %d, %d; want %d, %d", i, q.Sub(epoch), total, failed, wantTotal, wantFailed)
+				}
+			}
+		}
+	})
+}
+
 func FuzzKeyedLimiter(f *testing.F) {
 	f.Add([]byte{1, 2, 3, 4, 5, 200, 1, 2}, uint8(3))
 	f.Add([]byte("aaaaabbbbbcccccdddddeeeee"), uint8(1))

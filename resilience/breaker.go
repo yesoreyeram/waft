@@ -158,7 +158,12 @@ type CircuitBreaker struct {
 	clock        Clock
 	hooks        Hooks
 
-	mu        sync.Mutex
+	mu sync.Mutex
+	// latest is the newest time the breaker has used. Every time read from
+	// the Clock is clamped to it (see observe), so state changes and window
+	// updates never go back in time, whatever order the readings arrive in
+	// and even if the Clock goes backwards.
+	latest    time.Time
 	state     State
 	gen       uint64 // incremented on every state change
 	failures  int    // consecutive failures, closed state
@@ -222,6 +227,7 @@ func NewCircuitBreaker(cfg CircuitBreakerConfig) (*CircuitBreaker, error) {
 		isFailure:    cfg.IsFailure,
 		clock:        clock,
 		hooks:        cfg.Hooks,
+		latest:       now,
 	}
 	if cfg.FailureRatio > 0 {
 		b.window = newWindow(now, cfg.Window, cfg.WindowBuckets)
@@ -311,10 +317,9 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 type admission struct {
 	b        *CircuitBreaker
 	gen      uint64
-	at       time.Time // the breaker's clock when the call was admitted
-	ran      bool      // fn was called
-	returned bool      // fn returned (did not panic)
-	settled  bool      // the outcome was recorded
+	ran      bool // fn was called
+	returned bool // fn returned (did not panic)
+	settled  bool // the outcome was recorded
 }
 
 // finish records outcome o, reading the breaker's clock, and returns the
@@ -329,8 +334,11 @@ func (p *admission) finish(o outcome) []StateChange {
 
 // release settles the call if it was not settled, which happens only when
 // something panicked: fn (a failure), or a hook, IsFailure or the Clock
-// (ignored, which frees the probe slot). It does not read the Clock, which
-// may be what panicked: a failure is recorded at the admission time.
+// (ignored, which frees the probe slot; that needs no time). A failure is
+// recorded at the time fn panicked: release reads the Clock, and if the
+// Clock panics too, uses the newest time the breaker knows. Either way
+// record clamps it to that newest time, so the cool-down is never measured
+// from a time older than one already used.
 func (p *admission) release() {
 	if p.settled {
 		return
@@ -339,9 +347,20 @@ func (p *admission) release() {
 	if p.ran && !p.returned {
 		o = outcomeFailure
 	}
-	events := p.b.record(p.gen, o, func() time.Time { return p.at })
+	events := p.b.record(p.gen, o, p.b.nowOrZero)
 	p.settled = true
 	p.b.emit(events)
+}
+
+// nowOrZero reads the Clock, returning the zero time (which observe turns
+// into the newest known time) if the Clock panics.
+func (b *CircuitBreaker) nowOrZero() (t time.Time) {
+	defer func() {
+		if recover() != nil {
+			t = time.Time{}
+		}
+	}()
+	return b.clock.Now()
 }
 
 // isRejection reports whether err is a rejection by a component of this
@@ -377,7 +396,7 @@ func (b *CircuitBreaker) classify(ctx context.Context, err error) outcome {
 func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	now := b.clock.Now()
+	now := b.observe(b.clock.Now())
 	if cerr := contextStop(ctx, now, 0); cerr != nil {
 		return nil, nil, cerr
 	}
@@ -396,7 +415,7 @@ func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, 
 		}
 		b.admitted++
 	}
-	return &admission{b: b, gen: b.gen, at: now}, events, nil
+	return &admission{b: b, gen: b.gen}, events, nil
 }
 
 // record applies the outcome of a call admitted in generation gen and
@@ -416,7 +435,7 @@ func (b *CircuitBreaker) record(gen uint64, o outcome, clock func() time.Time) [
 		}
 		return nil
 	}
-	now := clock()
+	now := b.observe(clock())
 	switch b.state {
 	case StateClosed:
 		if b.window != nil {
@@ -444,6 +463,16 @@ func (b *CircuitBreaker) record(gen uint64, o outcome, clock func() time.Time) [
 		}
 	}
 	return nil
+}
+
+// observe returns t, or the newest time the breaker has already used if
+// that is later, and records the result as the newest. The caller holds
+// b.mu. Every clock reading goes through it before it touches state.
+func (b *CircuitBreaker) observe(t time.Time) time.Time {
+	if t.After(b.latest) {
+		b.latest = t
+	}
+	return b.latest
 }
 
 func (b *CircuitBreaker) tripped(now time.Time) bool {
@@ -490,6 +519,7 @@ type window struct {
 	epoch   time.Time
 	width   time.Duration
 	buckets []bucket
+	head    int64 // newest bucket number used; -1 before the first
 }
 
 type bucket struct {
@@ -498,7 +528,7 @@ type bucket struct {
 }
 
 func newWindow(epoch time.Time, length time.Duration, n int) *window {
-	w := &window{epoch: epoch, width: length / time.Duration(n), buckets: make([]bucket, n)}
+	w := &window{epoch: epoch, width: length / time.Duration(n), buckets: make([]bucket, n), head: -1}
 	w.reset()
 	return w
 }
@@ -509,16 +539,19 @@ func (w *window) reset() {
 	}
 }
 
-// indexAt returns the bucket number of t. Times before the epoch (a clock
-// that went backwards) fall into bucket 0.
+// indexAt returns the bucket number of t, never older than the newest
+// bucket already used: a stale time is counted in the newest bucket, so it
+// can never move the window back or overwrite a newer bucket (which would
+// lose recent counts). Times before the epoch fall into bucket 0.
 func (w *window) indexAt(t time.Time) int64 {
-	return int64(max(t.Sub(w.epoch), 0) / w.width)
+	return max(int64(max(t.Sub(w.epoch), 0)/w.width), w.head)
 }
 
 func (w *window) add(t time.Time, failure bool) {
 	idx := w.indexAt(t)
+	w.head = idx
 	b := &w.buckets[idx%int64(len(w.buckets))]
-	if b.index != idx {
+	if b.index < idx { // never >: idx is the newest bucket
 		*b = bucket{index: idx}
 	}
 	b.total = satInc(b.total)

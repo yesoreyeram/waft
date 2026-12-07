@@ -83,9 +83,14 @@ type KeyedLimiter struct {
 	clock   Clock
 	hooks   Hooks
 
-	mu   sync.Mutex
-	keys map[string]*list.Element // of *limiterEntry
-	lru  *list.List               // front: most recently used
+	mu sync.Mutex
+	// latest is the newest time the limiter has used. Every Clock reading
+	// is clamped to it (see observe) before it reaches a token bucket, so
+	// the buckets never see time go backwards (rate.Limiter would rewind
+	// its refill time and credit elapsed time twice).
+	latest time.Time
+	keys   map[string]*list.Element // of *limiterEntry
+	lru    *list.List               // front: most recently used
 }
 
 type limiterEntry struct {
@@ -162,7 +167,7 @@ func (l *KeyedLimiter) Allow(key string) error {
 func (l *KeyedLimiter) allow(key string) (d time.Duration, full, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.clock.Now()
+	now := l.observe(l.clock.Now())
 	e, wait := l.lookup(key, now)
 	if e == nil {
 		return wait, true, false
@@ -241,7 +246,7 @@ const (
 func (l *KeyedLimiter) startWait(ctx context.Context, key string) (waitDecision, time.Duration, *waitReservation, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.clock.Now()
+	now := l.observe(l.clock.Now())
 	// ctx may have ended, or the Clock may have passed its deadline, while
 	// Wait waited for the lock or read the clock. Check before the lookup,
 	// which changes state (it may create or forget keys).
@@ -294,7 +299,7 @@ func (w *waitReservation) finish(ctx context.Context, err error) (bool, time.Dur
 	l := w.l
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.clock.Now()
+	now := l.observe(l.clock.Now())
 	if err == nil {
 		// The wait finished, but ctx may have ended at the same moment, or
 		// the Clock may be past ctx's deadline: never grant the token then.
@@ -347,6 +352,16 @@ func (w *waitReservation) release() {
 	w.l.mu.Lock()
 	defer w.l.mu.Unlock()
 	w.cancel(w.e.lastUsed)
+}
+
+// observe returns t, or the newest time the limiter has already used if
+// that is later, and records the result as the newest. The caller holds
+// l.mu.
+func (l *KeyedLimiter) observe(t time.Time) time.Time {
+	if t.After(l.latest) {
+		l.latest = t
+	}
+	return l.latest
 }
 
 // delay returns how long until lim has a whole token at now, without
