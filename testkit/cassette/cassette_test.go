@@ -1290,7 +1290,7 @@ func TestParseRejectsTextJSONWouldChange(t *testing.T) {
 		"invalid UTF-8":       interaction("a\xffb"),
 		"lone high surrogate": interaction(`a\ud800b`),
 		"lone low surrogate":  interaction(`a\udc00b`),
-		"high then non-low":   interaction(`\ud800A`),
+		"high then non-low":   interaction(`\ud800\u0041`),
 		"high at end":         interaction(`\ud800`),
 		"invalid in header":   `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","header":{"X":["\ud800"]},"body_sha256":"` + hash(nil) + `"},"response":{"status_code":200}}]}`,
 	} {
@@ -1300,18 +1300,31 @@ func TestParseRejectsTextJSONWouldChange(t *testing.T) {
 			}
 		})
 	}
-	for name, body := range map[string]string{
-		"surrogate pair":    `😀`,
-		"escaped backslash": `\\ud800`,
-		"escaped quote":     `\"😀`,
-		"replacement char":  `�`,
-		"non-ASCII":         "café",
+	// Accepted text decodes to exactly the bytes its escapes stand for.
+	for name, tc := range map[string]struct{ body, want string }{
+		"surrogate pair":       {`\ud83d\ude00`, "\U0001F600"},
+		"upper-case pair":      {`\uD83D\uDE00`, "\U0001F600"},
+		"pair after text":      {`a\ud83d\ude00b`, "a\U0001F600b"},
+		"two pairs":            {`\ud83d\ude00\ud83d\ude01`, "\U0001F600\U0001F601"},
+		"escaped backslash":    {`\\ud800`, `\ud800`},
+		"escaped quote":        {`\"\ud83d\ude00`, "\"\U0001F600"},
+		"replacement escape":   {`\ufffd`, "\uFFFD"},
+		"non-surrogate escape": {`\u0041\u00e9`, "A\u00e9"},
+		"literal non-ASCII":    {"caf\u00e9 \U0001F600", "caf\u00e9 \U0001F600"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Parse([]byte(interaction(body))); err != nil {
-				t.Errorf("Parse = %v", err)
+			c, err := Parse([]byte(interaction(tc.body)))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			if got := c.Interactions[0].Response.Body; got != tc.want {
+				t.Errorf("body = %q, want %q", got, tc.want)
 			}
 		})
+	}
+	// A high surrogate escape followed by an escaped non-surrogate.
+	if _, err := Parse([]byte(interaction(`\ud800\u0041`))); err == nil {
+		t.Error("Parse accepted a high surrogate followed by an escaped A")
 	}
 }
 
