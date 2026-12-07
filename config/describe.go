@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
+	"unsafe"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -115,6 +118,13 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 		return false
 	}
 	t := v.Type()
+	switch {
+	case t == nodeType:
+		n := v.Interface().(yaml.Node)
+		return w.node(&n, depth)
+	case t == nodePtrType && !v.IsNil():
+		return w.enter(describeRef{v.Pointer(), t, 0}, func() bool { return w.node(v.Interface().(*yaml.Node), depth) })
+	}
 	if t.Implements(yamlMarshalerType) && (v.Kind() != reflect.Pointer || !v.IsNil()) {
 		// yaml.v3 encodes what MarshalYAML returns, recursively, so the
 		// result is checked like any other value. MarshalYAML is called
@@ -183,6 +193,9 @@ func (w *describeWalk) fields(v reflect.Value, depth int, outer bool) bool {
 		case !encoded:
 			continue
 		case !inline:
+			if omitEmpty(f) && yamlZero(v.Field(i)) {
+				continue // yaml.v3 omits it
+			}
 			if !w.ok(v.Field(i), depth+1) {
 				return false
 			}
@@ -227,6 +240,97 @@ func marshalYAML(v reflect.Value) (r any, ok bool) {
 	}()
 	r, err := v.Interface().(yaml.Marshaler).MarshalYAML()
 	return r, err == nil
+}
+
+var nodePtrType = reflect.PointerTo(nodeType)
+
+// node walks a yaml.Node as yaml.v3 encodes one: its text and its
+// children, but not the target of an alias, of which only the name is
+// written.
+func (w *describeWalk) node(n *yaml.Node, depth int) bool {
+	w.left--
+	w.bytes -= len(n.Value) + len(n.Tag) + len(n.Anchor) + len(n.HeadComment) + len(n.LineComment) + len(n.FootComment)
+	if w.left < 0 || w.bytes < 0 || depth > maxDescribeDepth {
+		return false
+	}
+	if n.Kind == yaml.AliasNode {
+		return true
+	}
+	if len(n.Content) > w.left {
+		return false
+	}
+	for _, c := range n.Content {
+		if c == nil {
+			continue // yaml.v3 fails on it, which Describe reports
+		}
+		if !w.enter(describeRef{uintptr(unsafe.Pointer(c)), nodePtrType, 0}, func() bool { return w.node(c, depth+1) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// omitEmpty reports whether field f is tagged ,omitempty.
+func omitEmpty(f reflect.StructField) bool {
+	tag := f.Tag.Get("yaml")
+	if tag == "" && !strings.Contains(string(f.Tag), ":") {
+		tag = string(f.Tag)
+	}
+	_, flags, _ := strings.Cut(tag, ",")
+	return slices.Contains(strings.Split(flags, ","), "omitempty")
+}
+
+// yamlZero reports whether yaml.v3 counts v as empty for ,omitempty, as
+// its isZero does, calling IsZero where v has one. A panic counts as not
+// empty: the field is then walked, and the encoder fails on the same
+// panic, which Describe reports.
+func yamlZero(v reflect.Value) (zero bool) {
+	defer func() {
+		if recover() != nil {
+			zero = false
+		}
+	}()
+	return isZeroYAML(v)
+}
+
+type isZeroer interface{ IsZero() bool }
+
+func isZeroYAML(v reflect.Value) bool {
+	kind := v.Kind()
+	if z, ok := v.Interface().(isZeroer); ok {
+		if (kind == reflect.Pointer || kind == reflect.Interface) && v.IsNil() {
+			return true
+		}
+		return z.IsZero()
+	}
+	switch kind {
+	case reflect.String:
+		return v.Len() == 0
+	case reflect.Interface, reflect.Pointer:
+		return v.IsNil()
+	case reflect.Slice, reflect.Map:
+		return v.Len() == 0
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int() == 0
+	case reflect.Float32, reflect.Float64:
+		return v.Float() == 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return v.Uint() == 0
+	case reflect.Bool:
+		return !v.Bool()
+	case reflect.Struct:
+		t := v.Type()
+		for i := v.NumField() - 1; i >= 0; i-- {
+			if t.Field(i).PkgPath != "" {
+				continue // unexported, as yaml.v3 skips it
+			}
+			if !isZeroYAML(v.Field(i)) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // entries walks the keys and values of map v, which must not be on the

@@ -46,7 +46,9 @@ func FuzzDecode(f *testing.F) {
 		if _, err := ParseSecretRef(cfg.DB.Password.String()); !cfg.DB.Password.IsZero() && err != nil {
 			t.Fatalf("Decode accepted an invalid secret reference")
 		}
-		if _, err := Describe(cfg); err != nil {
+		// Describe may refuse a value too large to encode (a long enough
+		// input can reach its byte limit); any other error is a bug.
+		if _, err := Describe(cfg); err != nil && !strings.Contains(err.Error(), "cyclic, too deep or too large to encode") {
 			t.Fatalf("Describe: %v", err)
 		}
 	})

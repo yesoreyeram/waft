@@ -386,6 +386,12 @@ func TestSecretRef(t *testing.T) {
 		{"file:///a/../etc/passwd", ""},
 		{"file:///a//b", ""},
 		{"file:///a b", ""},
+		{"file:///a\u009bb", ""},      // C1 control (CSI)
+		{"file:///a\u0085b", ""},      // next line
+		{"file:///a\u2028b", ""},      // line separator
+		{"file:///a\u202eb", ""},      // bidirectional override
+		{"file:///a\xffb", ""},        // invalid UTF-8
+		{"file:///caf\u00e9", "file"}, // printable non-ASCII is fine
 		{"vault://path", ""},
 		{"vault://path#", ""},
 		{"vault://#key", ""},

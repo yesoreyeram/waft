@@ -8,6 +8,8 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -263,10 +265,17 @@ func validWord(s, extra string) bool {
 	return true
 }
 
-// printable reports whether s has no control characters or spaces.
+// printable reports whether s is valid UTF-8 of printable characters
+// without spaces: no C0 or C1 controls (such as U+009B, a terminal escape),
+// no line or paragraph separators, no format characters such as
+// bidirectional overrides, and no other non-printing characters, which
+// String and Format would otherwise write verbatim into logs.
 func printable(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
 	for _, c := range s {
-		if c <= ' ' || c == 0x7f {
+		if c == ' ' || !unicode.IsPrint(c) {
 			return false
 		}
 	}

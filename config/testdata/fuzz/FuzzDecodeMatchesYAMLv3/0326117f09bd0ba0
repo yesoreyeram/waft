@@ -1,4 +1,0 @@
-go test fuzz v1
-string("08B$0807")
-byte('\x02')
-bool(true)

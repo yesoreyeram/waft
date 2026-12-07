@@ -331,3 +331,87 @@ func TestDescribeInlineHookMapEntries(t *testing.T) {
 		t.Errorf("Describe(inline hook map) = %q, %v", out, err)
 	}
 }
+
+func TestDescribeOmitsEmptyFieldsBeforeWalking(t *testing.T) {
+	// yaml.v3 skips an empty ,omitempty field, so Describe must not
+	// refuse the value over what the field would have held.
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	out, err := Describe(struct {
+		Name string        `yaml:"name"`
+		Skip zeroByMethod  `yaml:"skip,omitempty"`
+		Big  []string      `yaml:"big,omitempty"`
+		Loop omitIfEmptied `yaml:"loop,omitempty"`
+	}{Name: "app", Skip: zeroByMethod{cyclic}})
+	if err != nil || out != "name: app\n" {
+		t.Errorf("Describe(omitted fields) = %q, %v", out, err)
+	}
+	// A non-empty ,omitempty field is still checked.
+	out, err = Describe(struct {
+		Loop map[string]any `yaml:"loop,omitempty"`
+	}{cyclic})
+	if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") {
+		t.Errorf("Describe(non-empty cyclic) = %q, %v", out, err)
+	}
+	// An IsZero that panics counts as non-empty, so the field is walked
+	// and the panic reported rather than raised.
+	out, err = Describe(struct {
+		P panicsOnIsZero `yaml:"p,omitempty"`
+	}{})
+	if out != "" || err == nil {
+		t.Errorf("Describe(panicking IsZero) = %q, %v", out, err)
+	}
+}
+
+// zeroByMethod reports itself empty whatever it holds.
+type zeroByMethod struct{ M map[string]any }
+
+func (zeroByMethod) IsZero() bool { return true }
+
+// omitIfEmptied is a struct whose fields are all empty.
+type omitIfEmptied struct{ A string }
+
+type panicsOnIsZero struct{ A int }
+
+func (panicsOnIsZero) IsZero() bool { panic("boom") }
+
+func TestDescribeNodeAliases(t *testing.T) {
+	// yaml.v3 writes only an alias's name, so a node whose alias points
+	// back at an ancestor encodes fine and Describe accepts it.
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte("a: &x\n  b: 1\nc: *x\n"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	root := doc.Content[0]
+	alias := root.Content[3]
+	if alias.Kind != yaml.AliasNode {
+		t.Fatalf("kind = %v", alias.Kind)
+	}
+	alias.Alias = root // a loop only through the alias
+	out, err := Describe(struct {
+		N *yaml.Node `yaml:"n"`
+	}{root})
+	if err != nil || !strings.Contains(out, "*x") {
+		t.Errorf("Describe(alias loop) = %q, %v", out, err)
+	}
+	// A loop through Content is still refused.
+	loop := &yaml.Node{Kind: yaml.SequenceNode}
+	loop.Content = []*yaml.Node{loop}
+	out, err = Describe(struct {
+		N *yaml.Node `yaml:"n"`
+	}{loop})
+	if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") {
+		t.Errorf("Describe(content loop) = %q, %v", out, err)
+	}
+	// Node text counts toward the byte limit.
+	big := &yaml.Node{Kind: yaml.SequenceNode}
+	s := strings.Repeat("x", 1<<20)
+	for range 20 {
+		big.Content = append(big.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: s})
+	}
+	if out, err = Describe(struct {
+		N yaml.Node `yaml:"n"`
+	}{*big}); out != "" || err == nil {
+		t.Errorf("Describe(huge node) = %d bytes, %v", len(out), err)
+	}
+}
