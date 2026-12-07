@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -665,4 +667,114 @@ func TestRuleOrderIndependent(t *testing.T) {
 			t.Errorf("j=%d: not idempotent", j)
 		}
 	}
+}
+
+// headerOf returns a header with names X-0 to X-(n-1), each with one value,
+// inserted in the order given by perm.
+func headerOf(perm []int) http.Header {
+	h := make(http.Header, len(perm))
+	for _, i := range perm {
+		h["X-"+strconv.Itoa(i)] = []string{"v" + strconv.Itoa(i)}
+	}
+	return h
+}
+
+// TestHeaderDeterministicNearLimit checks that the same header, built in
+// many insertion orders and so iterated in many orders, gives the same
+// result near the budget limit, and that redacting it again changes
+// nothing: the cost of sorting names is decided before sorting, from the
+// names alone, not counted comparison by comparison in whatever order the
+// sort meets them.
+func TestHeaderDeterministicNearLimit(t *testing.T) {
+	r := newDefault(t)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for n := 600; n <= 1_100; n += 20 {
+		var first http.Header
+		for try := range 20 {
+			perm := rng.Perm(n)
+			if try == 0 {
+				slices.Sort(perm)
+			}
+			got := r.Header(headerOf(perm))
+			if first == nil {
+				first = got
+				if again := r.Header(got); !reflect.DeepEqual(again, got) {
+					t.Fatalf("n=%d: redacting again changed the header", n)
+				}
+				continue
+			}
+			if !reflect.DeepEqual(got, first) {
+				t.Fatalf("n=%d: insertion order %d changed the result", n, try)
+			}
+		}
+	}
+}
+
+// TestMapKeyCostDeterministic checks that a map whose key cost depends on
+// the values of its keys is charged as a whole before any key is: whether
+// it is masked, and the budget left after it, do not depend on the order
+// map iteration gives the keys.
+func TestMapKeyCostDeterministic(t *testing.T) {
+	m := map[any]int{}
+	for i := range 40 {
+		m[strings.Repeat("k", 1<<10*(i%5))+strconv.Itoa(i)] = i
+	}
+	in := []any{m, "after"}
+	for left := 1; left < 200; left++ {
+		var first string
+		var firstLeft int
+		for try := range 10 {
+			b := budget{left: left}
+			got, _ := formatAny(in, &b, 0)
+			if try == 0 {
+				first, firstLeft = got, b.left
+			} else if got != first || b.left != firstLeft {
+				t.Fatalf("left=%d: got %.80q (left %d), then %.80q (left %d)", left, first, firstLeft, got, b.left)
+			}
+		}
+	}
+}
+
+// FuzzHeader checks that Header gives the same result whatever the order
+// in which the header was built, and for rules in reverse order, and that
+// redacting its result again changes nothing.
+func FuzzHeader(f *testing.F) {
+	f.Add("Authorization", "Bearer abcdefgh12345678", uint16(3))
+	f.Add("X-Data", "password=hunter2", uint16(900))
+	f.Add("[redacted]", "[redacted:0123abcd]x", uint16(1_000))
+	f.Add(strings.Repeat("n", 2000), "v", uint16(400))
+	r := newDefault(f)
+	rules := DefaultRules()
+	slices.Reverse(rules.Patterns)
+	slices.Reverse(rules.Keys)
+	rev, err := New(rules)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Fuzz(func(t *testing.T, name, value string, count uint16) {
+		n := int(count % 1_500)
+		build := func(order []int) http.Header {
+			h := make(http.Header, n+1)
+			h[name] = []string{value, value + "2"}
+			for _, i := range order {
+				h[name+"-"+strconv.Itoa(i)] = []string{value}
+			}
+			return h
+		}
+		order := make([]int, n)
+		for i := range order {
+			order[i] = i
+		}
+		got := r.Header(build(order))
+		slices.Reverse(order)
+		if again := r.Header(build(order)); !reflect.DeepEqual(again, got) {
+			t.Fatalf("insertion order changed the result")
+		}
+		if again := rev.Header(build(order)); !reflect.DeepEqual(again, got) {
+			t.Fatalf("rule order changed the result")
+		}
+		if again := r.Header(got); !reflect.DeepEqual(again, got) {
+			t.Fatalf("redacting again changed the result")
+		}
+	})
 }

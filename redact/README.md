@@ -40,9 +40,10 @@ error messages before anything leaves the process. Standard library only.
   not passed on to the next handler.
 - `Header` has the same budget per call: each value is a visit, and each
   KiB of a value or a header name one more. Names are taken in sorted
-  order, and sorting is charged too (a visit per comparison, one more per
-  KiB compared); a value past the budget is the plain mask, unread. The
-  result keeps every name and the number of values under it.
+  order, and sorting is charged before it starts, from the number and
+  length of the names alone, so the result does not depend on map order; a
+  value past the budget is the plain mask, unread. The result keeps every
+  name and the number of values under it.
 - A `WithGroup` name is charged like a key; one too long for the budget is
   not passed on: the group is opened as `[redacted]`, its attributes masked.
 - Values are never handed to `fmt` or to `slog.Value.String`, whose

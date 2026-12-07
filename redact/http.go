@@ -2,6 +2,7 @@ package redact
 
 import (
 	"maps"
+	"math/bits"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,10 +17,14 @@ import (
 // 10,000 visits. Each value costs one visit, and each KiB of a value or a
 // name one more, charged before it is read. Names are taken in sorted
 // order, so which values the budget reaches does not depend on map
-// iteration order; sorting costs one visit per comparison, and one more
-// per KiB of the shorter name compared. If the names cost more than the
-// budget to sort, every value is the plain [Mask], unread. A value the budget does not reach, or every value of a
-// name it cannot afford to check, is replaced with the plain [Mask]
+// iteration order. Sorting is charged before it starts, from quantities
+// that do not depend on that order either: n·⌈log2(n+1)⌉ comparisons for
+// n names, each one visit and one more per KiB of the longest name (see
+// [sortCost]). If that costs more than the budget, every value is the
+// plain [Mask], unread. So the same header gives the same result in any
+// map order, and redacting the result again changes nothing. A value the
+// budget does not reach, or every value of a name it cannot afford to
+// check, is replaced with the plain [Mask]
 // without being read, hashed or copied. The result always has the same
 // names, and the same number of values for each, as h; its slices are a
 // copy, one entry per entry of h.
@@ -60,35 +65,38 @@ func (r *Redactor) Header(h http.Header) http.Header {
 	return out
 }
 
-// budgetSpent is the panic that stops [sortNames] once the budget is
-// spent.
-type budgetSpent struct{}
-
-// sortNames returns the names of h in sorted order, charging budget b one
-// visit per comparison and one more per KiB of the shorter name compared
-// (what comparing two names may read), or reports false, having stopped,
-// once the budget is spent: names sharing a long prefix, or very many
-// names, are not sorted at the caller's expense.
+// sortNames returns the names of h in sorted order, having charged budget
+// b their [sortCost], or reports false, charging nothing and sorting
+// nothing, if b does not have it: very many names, or long ones, are not
+// sorted at the caller's expense. The cost is charged before sorting and
+// depends only on the names, not on the order map iteration gives them, so
+// whether a header fits does not change from call to call.
 func sortNames(h http.Header, b *budget) (names []string, ok bool) {
-	if len(h) > b.left {
-		return nil, false // not even one comparison per name
+	maxLen := 0
+	for name := range h {
+		maxLen = max(maxLen, len(name))
+	}
+	if !b.takeN(sortCost(len(h), maxLen, b.left)) {
+		return nil, false
 	}
 	names = slices.Collect(maps.Keys(h))
-	defer func() {
-		if p := recover(); p != nil {
-			if _, spent := p.(budgetSpent); !spent {
-				panic(p)
-			}
-			names, ok = nil, false
-		}
-	}()
-	slices.SortFunc(names, func(x, y string) int {
-		if !b.takeN(1 + textCost(min(len(x), len(y)))) {
-			panic(budgetSpent{})
-		}
-		return strings.Compare(x, y)
-	})
+	slices.Sort(names)
 	return names, true
+}
+
+// sortCost is the number of visits that sorting n strings of at most
+// maxLen bytes is charged: n·⌈log2(n+1)⌉ comparisons, each one visit and
+// one more per KiB of maxLen, which a comparison may read. Past limit it
+// returns limit+1.
+func sortCost(n, maxLen, limit int) int {
+	if n > limit {
+		return limit + 1
+	}
+	per := 1 + textCost(maxLen)
+	if per > limit {
+		return limit + 1
+	}
+	return min(n*bits.Len(uint(n))*per, limit+1) // n, per <= maxVisits+1: no overflow
 }
 
 // URL returns u as a string with secrets removed; u itself is not changed.

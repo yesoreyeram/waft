@@ -154,11 +154,20 @@ All notable changes to this module are documented here. The format follows
   writes it with every record: the group is opened as `[redacted]` and
   every attribute in it is masked. Group attributes in `Attr` and `Handle`,
   and slog attributes inside formatted values, were already charged.
-- `Header` charges sorting its names: a visit per comparison and one more
-  per KiB of the shorter name compared. A header whose names cost more than
-  the budget to sort (very many names, or names sharing a long prefix) has
-  every value replaced with the plain mask, unread, keeping its names and
-  value counts.
+- `Header` charges sorting its names before it sorts, from the names alone:
+  n·⌈log2(n+1)⌉ comparisons for n names, each a visit and one more per KiB
+  of the longest name. A header whose names cost more than the budget to
+  sort (very many names, or long ones) has every value replaced with the
+  plain mask, unread, keeping its names and value counts. Because the
+  charge does not depend on the order map iteration gives the names (a
+  count of the comparisons the sort actually made did), the same header
+  gives the same result on every call and in any insertion order, and
+  redacting the result again changes nothing.
+- A map whose key cost depends on the values of its keys (strings or
+  interfaces) is charged as a whole before any key is, rather than key by
+  key in map iteration order, so whether it is masked, and the budget left
+  for what follows it, no longer change from call to call. A map whose
+  keys cost more than the visits left uses them all up and is masked.
 - `URL` checks a query or fragment parameter with an empty value as a
   whole, `key=`, as `String` would see it: a rule such as `TKT-(\d+)=` now
   masks `?TKT-123=` and `#TKT-123=`. Empty parameters without a match are

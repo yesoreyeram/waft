@@ -683,15 +683,27 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 		return
 	}
 	defer f.pop()
-	type entry struct{ k, v reflect.Value }
-	entries := make([]entry, 0, n)
-	for it := v.MapRange(); it.Next(); {
-		k := it.Key()
-		if static < 0 && !f.b.takeN(keyCost(k, f.b.left+1)-1) {
+	if static < 0 {
+		// Keys whose cost depends on their value are counted before any
+		// is charged, so that the decision, and the budget left after
+		// it, do not depend on the order map iteration gives them. The
+		// count stops once it passes the visits left; such a map uses
+		// them all up (the counting was work) and is masked.
+		left, total := f.b.left, 0
+		for it := v.MapRange(); it.Next() && total <= left; {
+			total += keyCost(it.Key(), left+1) - 1
+		}
+		if total > left {
+			f.b.left = 0
 			f.mask()
 			return
 		}
-		entries = append(entries, entry{k, it.Value()})
+		f.b.left -= total
+	}
+	type entry struct{ k, v reflect.Value }
+	entries := make([]entry, 0, n)
+	for it := v.MapRange(); it.Next(); {
+		entries = append(entries, entry{it.Key(), it.Value()})
 	}
 	slices.SortStableFunc(entries, func(a, b entry) int { return compareKeys(a.k, b.k, 0) })
 	// Distinct keys that compare equal (NaNs, or keys holding them) keep
