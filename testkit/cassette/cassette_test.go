@@ -1185,3 +1185,36 @@ func TestReplayHeaderlessResponseHasHeaderMap(t *testing.T) {
 	}
 	resp.Header.Set("X-Added", "1") // must not panic
 }
+
+func TestResponseBodyReadAfterClose(t *testing.T) {
+	path := writeCassette(t, `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"`+hash(nil)+`"},"response":{"status_code":200,"body":"ok"}}]}`)
+	play, err := New(Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok")), ContentLength: 2, Request: r}, nil
+	})
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: upstream})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tr := range map[string]*Transport{"replay": play, "record": rec} {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequest("GET", "http://x/a", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := resp.Body.Read(make([]byte, 8)); n != 0 || err == nil || err == io.EOF {
+				t.Errorf("read after Close = %d, %v; want an error", n, err)
+			}
+		})
+	}
+}

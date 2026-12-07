@@ -38,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -280,7 +281,7 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	if err != nil {
 		return nil, fmt.Errorf("cassette: response body: %w", err)
 	}
-	resp.Body = ctxBody{req.Context(), bytes.NewReader(respBody)}
+	resp.Body = newCtxBody(req.Context(), respBody)
 	contentLength := resp.ContentLength // a copy: the caller owns resp
 
 	in := Interaction{
@@ -381,7 +382,7 @@ func (t *Transport) replay(req *http.Request, body []byte) (*http.Response, erro
 			ProtoMinor:       minor,
 			Header:           header,
 			Trailer:          in.Response.Trailer.Clone(),
-			Body:             ctxBody{req.Context(), bytes.NewReader(respBody)},
+			Body:             newCtxBody(req.Context(), respBody),
 			ContentLength:    contentLength,
 			Uncompressed:     in.Response.Uncompressed,
 			Close:            in.Response.Close,
@@ -674,20 +675,35 @@ func checkResponseMeta(r Response) error {
 
 // ctxBody is a replayed response body. Like the body of a real response,
 // it fails with the request context's error once that context is done,
-// even if bytes remain.
+// even if bytes remain, and with [errBodyClosed] once it is closed, so a
+// client that reads after Close fails here as it would against a server.
 type ctxBody struct {
-	ctx context.Context
-	r   *bytes.Reader
+	ctx    context.Context
+	r      *bytes.Reader
+	closed atomic.Bool
 }
 
-func (b ctxBody) Read(p []byte) (int, error) {
+// errBodyClosed is the error net/http reports for a read after Close.
+var errBodyClosed = errors.New("http: read on closed response body")
+
+func newCtxBody(ctx context.Context, b []byte) *ctxBody {
+	return &ctxBody{ctx: ctx, r: bytes.NewReader(b)}
+}
+
+func (b *ctxBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, errBodyClosed
+	}
 	if err := b.ctx.Err(); err != nil {
 		return 0, err
 	}
 	return b.r.Read(p)
 }
 
-func (ctxBody) Close() error { return nil }
+func (b *ctxBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
 
 // readBody reads all of r and closes it once, failing if it is longer than
 // limit. A nil r is an empty body. Cancelling ctx closes r, which unblocks a
