@@ -529,3 +529,36 @@ func TestErrorsNestStopsAtCapInCollectors(t *testing.T) {
 		t.Errorf("the error was formatted %d times after the cap", formatted)
 	}
 }
+
+// panicking is an error whose Error method panics.
+type panicking struct{}
+
+func (panicking) Error() string { panic("boom") }
+
+func TestErrorsNestErrorMethodPanics(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"typed nil in a wrapped join", fmt.Errorf("ctx: %w", errors.Join((*FieldError)(nil), errors.New("boom"))), []string{"http: validation returned a nil *config.FieldError as its error", "http: boom"}},
+		// The join cannot be formatted, so "b: " is not applied; "a: " is,
+		// as fmt.Errorf formatted b, with a PANIC marker, when it was made.
+		{"typed nil in a twice wrapped join", fmt.Errorf("a: %w", fmt.Errorf("b: %w", errors.Join(errors.New("x"), (*FieldError)(nil)))), []string{"http: a: x", "http: validation returned a nil *config.FieldError as its error"}},
+		{"panicking leaf", panicking{}, []string{"http: validation returned a config.panicking whose Error method panicked"}},
+		{"panicking leaf in a join", errors.Join(panicking{}, errors.New("b")), []string{"http: validation returned a config.panicking whose Error method panicked", "http: b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs Errors
+			errs.Nest("http", tt.err)
+			var got []string
+			for _, fe := range errs.Fields() {
+				got = append(got, fe.Error())
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

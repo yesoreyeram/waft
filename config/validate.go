@@ -208,14 +208,14 @@ func (n *nester) walk(prefix string, err error, depth int) {
 			// As yields at most one error of each type, so an error
 			// that exposes its parts only through As may hold more
 			// problems than were recorded: keep its whole text too.
-			n.add(prefix, err.Error(), false)
+			n.add(prefix, errorText(err), false)
 		}
 	}
 	n.dropRepeats(start, fromAs)
 	if len(n.out) == start && !n.full {
 		// Never let a non-nil error record nothing, which would let an
 		// invalid configuration pass.
-		n.add(prefix, err.Error(), false)
+		n.add(prefix, errorText(err), false)
 	}
 }
 
@@ -239,8 +239,12 @@ func (n *nester) wrap(prefix string, w, inner error, start, from int) {
 	if !plain {
 		return // field errors only: the wrapper's text is dropped
 	}
-	text := w.Error()
-	if context, ok := strings.CutSuffix(text, inner.Error()); ok {
+	text, ok := safeText(w)
+	innerText, innerOK := safeText(inner)
+	if !ok || !innerOK {
+		return // keep what was recorded: the text is not available
+	}
+	if context, ok := strings.CutSuffix(text, innerText); ok {
 		// The context goes in front of each plain problem; field errors
 		// keep their paths and messages.
 		for i := from; i < len(n.out); i++ {
@@ -256,6 +260,26 @@ func (n *nester) wrap(prefix string, w, inner error, start, from int) {
 	clear(n.out[from:])
 	n.out = n.out[:from]
 	n.add(prefix, text, false)
+}
+
+// safeText returns err's text, or false if its Error method panics, as
+// a typed nil in a join does when the join formats it.
+func safeText(err error) (text string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			text, ok = "", false
+		}
+	}()
+	return err.Error(), true
+}
+
+// errorText returns err's text, or a fixed problem if its Error method
+// panics, so the error is still recorded as a problem.
+func errorText(err error) string {
+	if text, ok := safeText(err); ok {
+		return text
+	}
+	return fmt.Sprintf("validation returned a %T whose Error method panicked", err)
 }
 
 // nestAs records under prefix the field errors that a's own As method
@@ -286,7 +310,8 @@ func (n *nester) nestAs(prefix string, a interface{ As(any) bool }, err error) (
 	if len(texts) == 0 {
 		return false
 	}
-	return slices.Contains(texts, err.Error())
+	text, ok := safeText(err)
+	return ok && slices.Contains(texts, text)
 }
 
 // dropRepeats removes from n.out[mid:] each entry that repeats one in
