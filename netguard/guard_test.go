@@ -742,3 +742,55 @@ func TestDocumentedErrorTypes(t *testing.T) {
 		t.Fatalf("canceled dial: %v", err)
 	}
 }
+
+// TestFixedEndpoints checks that every cloud metadata, credentials and
+// platform endpoint in the README table stays blocked with broad
+// AllowedPrefixes covering it, in every IPv6 form that embeds it, and
+// that New refuses a rule naming it with the right advice.
+func TestFixedEndpoints(t *testing.T) {
+	broad := []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("168.63.0.0/16"), netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("fd00::/8"), netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("2002::/16"),
+	}
+	g := mustNew(t, Policy{AllowedPrefixes: broad})
+	endpoints := []string{
+		"169.254.169.254", "169.254.169.252", "169.254.169.253", "169.254.169.123",
+		"169.254.170.2", "169.254.170.23", "169.254.0.23", "100.100.100.200",
+		"168.63.129.16", "192.0.0.192",
+		"fd00:ec2::254", "fd00:ec2::253", "fd00:ec2::123", "fd00:ec2::23",
+		"fd20:ce::254", "fd00:c1::a9fe:a9fe", "fd00:a9fe:a9fe::1", "fe80::a9fe:a9fe",
+	}
+	for _, s := range endpoints {
+		addr := netip.MustParseAddr(s)
+		forms := []netip.Addr{addr}
+		if addr.Is4() {
+			a := addr.As4()
+			nat64 := netip.MustParseAddr("64:ff9b::").As16()
+			copy(nat64[12:], a[:])
+			six := netip.MustParseAddr("2002::").As16()
+			copy(six[2:6], a[:])
+			forms = append(forms, netip.AddrFrom16(addr.As16()), netip.AddrFrom16(nat64), netip.AddrFrom16(six))
+		}
+		for _, f := range forms {
+			if err := g.CheckAddr(f); faults.CodeOf(err) != CodeAddressBlocked {
+				t.Errorf("%s (form of %s) not blocked with broad prefixes: %v", f, s, err)
+			}
+		}
+		host := s
+		if addr.Is6() {
+			host = "[" + s + "]"
+		}
+		_, err := New(Policy{Allow: []string{"http://" + host}, AllowedPrefixes: broad})
+		if fe, _ := faults.As(err); fe == nil || !strings.Contains(fe.Detail, "no policy can allow it") {
+			t.Errorf("%s: New = %v", s, err)
+		}
+	}
+	// Neighbours the broad prefixes cover stay reachable.
+	for _, s := range []string{"169.254.20.10", "169.254.170.24", "fd00:ec2::252", "100.100.100.201", "192.0.0.193"} {
+		if err := g.CheckAddr(netip.MustParseAddr(s)); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+}

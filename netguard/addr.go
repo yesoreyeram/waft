@@ -9,7 +9,8 @@ type blockedRange struct {
 	prefix netip.Prefix
 	reason string
 	// fixed ranges stay blocked even when Policy.AllowedPrefixes covers
-	// them: cloud metadata endpoints, 0.0.0.0/8 and ::.
+	// them: cloud metadata, credentials and platform endpoints,
+	// 0.0.0.0/8 and ::.
 	fixed bool
 }
 
@@ -23,14 +24,28 @@ type blockedRange struct {
 // addresses outside 2000::/3 that no entry names are blocked as not
 // global unicast.
 var blockedRanges = []blockedRange{
-	// Cloud metadata and platform endpoints.
-	block("169.254.169.254/32", "cloud metadata endpoint", true),
-	block("169.254.170.2/32", "cloud metadata endpoint (ECS)", true),
-	block("169.254.169.253/32", "cloud platform DNS endpoint", true),
-	block("100.100.100.200/32", "cloud metadata endpoint (Alibaba)", true),
-	block("168.63.129.16/32", "cloud platform endpoint (Azure)", true),
-	block("fd00:ec2::254/128", "cloud metadata endpoint (AWS IPv6)", true),
-	block("fd00:ec2::23/128", "cloud platform endpoint (AWS IPv6)", true),
+	// Cloud and platform endpoints that serve instance metadata,
+	// credentials or platform services (DNS, time) to the machine they
+	// run on. They are fixed: no AllowedPrefixes entry lifts them. Keep
+	// this list in step with the README table.
+	block("169.254.169.254/32", "cloud metadata and credentials endpoint", true),          // AWS, GCP, Azure, Oracle, DigitalOcean, OpenStack, Hetzner, Akamai, IBM, Huawei
+	block("169.254.169.252/32", "cloud credentials endpoint (GKE metadata server)", true), // GKE Workload Identity
+	block("169.254.169.253/32", "cloud platform DNS endpoint (AWS)", true),                // AmazonProvidedDNS
+	block("169.254.169.123/32", "cloud platform time endpoint (AWS)", true),               // Amazon Time Sync
+	block("169.254.170.2/32", "cloud credentials endpoint (ECS task metadata)", true),
+	block("169.254.170.23/32", "cloud credentials endpoint (EKS Pod Identity)", true),
+	block("169.254.0.23/32", "cloud metadata endpoint (Tencent Cloud)", true),
+	block("100.100.100.200/32", "cloud metadata and credentials endpoint (Alibaba Cloud)", true),
+	block("168.63.129.16/32", "cloud platform endpoint (Azure WireServer)", true),
+	block("192.0.0.192/32", "cloud metadata endpoint (Oracle Cloud, legacy)", true),
+	block("fd00:ec2::254/128", "cloud metadata and credentials endpoint (AWS IMDS)", true),
+	block("fd00:ec2::253/128", "cloud platform DNS endpoint (AWS)", true),
+	block("fd00:ec2::123/128", "cloud platform time endpoint (AWS)", true),
+	block("fd00:ec2::23/128", "cloud credentials endpoint (EKS Pod Identity)", true),
+	block("fd20:ce::254/128", "cloud metadata and credentials endpoint (GCP)", true),
+	block("fd00:c1::a9fe:a9fe/128", "cloud metadata and credentials endpoint (Oracle Cloud)", true),
+	block("fd00:a9fe:a9fe::1/128", "cloud metadata endpoint (Akamai/Linode)", true),
+	block("fe80::a9fe:a9fe/128", "cloud metadata endpoint (OpenStack)", true),
 
 	// IPv4.
 	block("0.0.0.0/8", "unspecified or this-network address", true),
@@ -92,10 +107,13 @@ var (
 // contains; for an IPv4-mapped address, an IPv4 prefix that contains the
 // mapped IPv4 address also counts. For NAT64 and 6to4 addresses only a
 // prefix containing the IPv6 address counts. Fixed blocks are never
-// lifted: the cloud metadata and platform endpoints 169.254.169.254,
-// 169.254.170.2, 169.254.169.253, 100.100.100.200, 168.63.129.16,
-// fd00:ec2::254 and fd00:ec2::23, the range 0.0.0.0/8 and the address ::,
-// including when one of these IPv4 addresses is embedded in an IPv6
+// lifted: the cloud metadata, credentials and platform endpoints
+// 169.254.169.254, 169.254.169.252, 169.254.169.253, 169.254.169.123,
+// 169.254.170.2, 169.254.170.23, 169.254.0.23, 100.100.100.200,
+// 168.63.129.16, 192.0.0.192, fd00:ec2::254, fd00:ec2::253,
+// fd00:ec2::123, fd00:ec2::23, fd20:ce::254, fd00:c1::a9fe:a9fe,
+// fd00:a9fe:a9fe::1 and fe80::a9fe:a9fe (the README says which service
+// each one is), the range 0.0.0.0/8 and the address ::, including when one of these IPv4 addresses is embedded in an IPv6
 // address (IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 including
 // every RFC 6052 position in local-use 64:ff9b:1::/48, 6to4, or a Teredo
 // server or client address).

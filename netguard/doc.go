@@ -25,7 +25,8 @@
 //     internal ([Guard.CheckAddr]). The check runs in the dialer's Control
 //     hook on the address actually connected to, so DNS rebinding cannot
 //     slip past it. [Policy.AllowedPrefixes] opts specific ranges back in,
-//     except cloud metadata and platform endpoints, 0.0.0.0/8 and ::,
+//     except cloud metadata, credentials and platform endpoints,
+//     0.0.0.0/8 and ::,
 //     which no policy can allow.
 //   - Redirects are limited in number and may not downgrade from https to
 //     http ([Guard.CheckRedirect]).

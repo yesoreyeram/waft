@@ -52,8 +52,8 @@ type Policy struct {
 	// Prefixes must be in canonical form (no host bits set) and not /0.
 	// At most [MaxAllowedPrefixes].
 	//
-	// Some blocks cannot be lifted by any prefix: the cloud metadata and
-	// platform endpoints listed in [Guard.CheckAddr], 0.0.0.0/8 and ::,
+	// Some blocks cannot be lifted by any prefix: the cloud metadata,
+	// credentials and platform endpoints listed in [Guard.CheckAddr], 0.0.0.0/8 and ::,
 	// also when embedded in an IPv6 address. An IPv4 prefix also covers
 	// the IPv4-mapped form (::ffff:a.b.c.d) of its addresses, but not
 	// other IPv6 forms: a NAT64 or 6to4 address whose embedded IPv4
