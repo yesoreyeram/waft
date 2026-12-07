@@ -722,15 +722,10 @@ func TestDocumentedErrorTypes(t *testing.T) {
 		_, err := g.DialContext(ctx, tt[0], tt[1])
 		directFault(t, err)
 	}
-	// A refusal by the Control hook is wrapped by package net.
+	// A refusal by the Control hook, after resolution, is unwrapped too.
 	_, err := g.DialContext(ctx, "tcp", "localhost:1")
-	var opErr *net.OpError
-	if !errors.As(err, &opErr) || faults.CodeOf(err) != CodeAddressBlocked {
-		t.Fatalf("control refusal: %T %v", err, err)
-	}
-	if _, direct := err.(*faults.Error); direct {
-		t.Fatal("control refusal unexpectedly unwrapped; update the documentation")
-	}
+	directFault(t, err)
+	wantCode(t, err, CodeAddressBlocked)
 	// Other dial failures are net's own errors, not refusals.
 	open := mustNew(t, Policy{Allow: []string{"http://127.0.0.1:1"}, AllowedPrefixes: loopback})
 	_, err = open.DialContext(ctx, "tcp", "127.0.0.1:1")

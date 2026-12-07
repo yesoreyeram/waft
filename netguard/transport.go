@@ -122,9 +122,10 @@ type guardedTransport struct {
 }
 
 // RoundTrip implements [http.RoundTripper]. Like any RoundTripper, it
-// closes the request body, also when the request is refused. A refusal
-// is a [*faults.Error]; any other error comes from the wrapped
-// [*http.Transport] unchanged.
+// closes the request body, also when the request is refused. Every
+// refusal, including one by the dialer after the request was handed to
+// the wrapped [*http.Transport], is returned as a bare [*faults.Error];
+// any other error comes from the wrapped transport unchanged.
 func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, newError(CodeURLInvalid, "nil request")
@@ -135,7 +136,17 @@ func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		return nil, err
 	}
-	return gt.t.RoundTrip(req)
+	resp, err := gt.t.RoundTrip(req)
+	if err != nil {
+		// A dial-time refusal may come back wrapped by net/http, for
+		// example in a *net.OpError for a proxy connection; return the
+		// refusal itself, as documented.
+		if fe, ok := asRefusal(err); ok {
+			return nil, fe
+		}
+		return nil, err
+	}
+	return resp, nil
 }
 
 // CloseIdleConnections closes the wrapped transport's idle connections.

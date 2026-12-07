@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -674,6 +675,40 @@ func TestRoundTripErrorTypes(t *testing.T) {
 
 	_, err = rt.RoundTrip(newRequest(t, mustParse(t, "https://evil.example/")))
 	directFault(t, err)
+
+	// Dial-time refusals by the Control hook, direct and for a proxy
+	// connection, which net/http wraps, are returned unwrapped too.
+	plain := httptest.NewServer(http.HandlerFunc(hello))
+	defer plain.Close()
+	port := strconv.Itoa(plain.Listener.Addr().(*net.TCPAddr).Port)
+	byName := "http://localhost:" + port
+	for _, p := range []Policy{
+		{Allow: []string{byName}},
+		{Allow: []string{byName, "http://target.example"}, Proxy: byName},
+	} {
+		target := byName + "/"
+		if p.Proxy != "" {
+			target = "http://target.example/"
+		}
+		g := mustNew(t, p)
+		rt, err := g.Transport(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &http.Client{Transport: rt}
+		_, err = rt.RoundTrip(newRequest(t, mustParse(t, target)))
+		directFault(t, err)
+		wantCode(t, err, CodeAddressBlocked)
+
+		// http.Client adds its *url.Error around it, and only that.
+		_, err = get(t, c, target)
+		var ue *url.Error
+		if !errors.As(err, &ue) {
+			t.Fatalf("client error %T", err)
+		}
+		directFault(t, ue.Err)
+		c.CloseIdleConnections()
+	}
 	// No roots for the test certificate: a TLS failure, not a refusal.
 	_, err = rt.RoundTrip(newRequest(t, mustParse(t, srv.URL)))
 	if err == nil {

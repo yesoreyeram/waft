@@ -40,15 +40,19 @@
 //
 //   - [New], [Guard.Transport], [Guard.CheckURL], [Guard.CheckAddr] and
 //     [Guard.CheckRedirect] return only such errors, never wrapped.
-//   - [Guard.DialContext] returns them unwrapped when it refuses before
-//     dialing. A refusal by the Control hook, after resolution, reaches
-//     the caller wrapped by package net (in a [*net.OpError]). Other
-//     failures, such as DNS errors, refused connections, timeouts and
-//     context cancellation, are package net's own errors.
-//   - The round tripper from [Guard.Transport] returns refusals
-//     unwrapped and passes on every other error of the wrapped
-//     [*http.Transport] (network, TLS, protocol, context) unchanged.
-//     [http.Client] then wraps all of them in a [*url.Error].
+//   - [Guard.DialContext] returns every refusal unwrapped, also one by
+//     the dialer's Control hook after resolution, which package net
+//     wraps in a [*net.OpError] and DialContext unwraps. Other failures,
+//     such as DNS errors, refused connections, timeouts and context
+//     cancellation, are package net's own errors.
+//   - The round tripper from [Guard.Transport] returns every refusal
+//     unwrapped, also a dial-time one that net/http wraps (for example
+//     in a [*net.OpError] for a proxy connection), and passes on every
+//     other error of the wrapped [*http.Transport] (network, TLS,
+//     protocol, context) unchanged.
+//   - [http.Client] wraps every error of its transport, refusals
+//     included, in a [*url.Error]; that wrapper is outside this package
+//     and remains. faults.As finds the refusal inside it.
 //
 // Read errors with faults.CodeOf and faults.As, which see through
 // wrapping; a code of "internal.unknown" or "context.*" means the error

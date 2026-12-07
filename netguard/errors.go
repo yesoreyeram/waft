@@ -67,6 +67,28 @@ func Codes() []string {
 	}
 }
 
+// isCode reports whether code is one of this package's codes.
+func isCode(code string) bool {
+	switch code {
+	case CodePolicyInvalid, CodeTransportInvalid, CodeURLInvalid, CodeSchemeDenied,
+		CodeHostDenied, CodePortDenied, CodeUserinfoDenied, CodeAddressBlocked,
+		CodeRedirectDenied, CodeTLSPolicy:
+		return true
+	}
+	return false
+}
+
+// asRefusal returns the refusal of this package in err's chain, if any, so
+// that a refusal wrapped by package net or net/http (for example a Control
+// hook error inside a *net.OpError) can be returned unwrapped.
+func asRefusal(err error) (*faults.Error, bool) {
+	fe, ok := faults.As(err)
+	if !ok || !isCode(fe.Code) {
+		return nil, false
+	}
+	return fe, true
+}
+
 // publicMessage returns the client-safe message for code. It says nothing
 // about the destination.
 func publicMessage(code string) string {

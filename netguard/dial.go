@@ -21,10 +21,11 @@ import (
 //
 // network must be "tcp", "tcp4" or "tcp6".
 //
-// Refusals before dialing are returned as a [*faults.Error]. A refusal by
-// the Control hook is wrapped by package net in a [*net.OpError]; read it
-// with faults.CodeOf or faults.As. Other failures are package net's own
-// errors.
+// Every refusal, before dialing or by the Control hook after resolution,
+// is returned as a bare [*faults.Error] (package net wraps a Control hook
+// error in a [*net.OpError]; DialContext unwraps it). Other failures, such
+// as DNS errors, refused connections, timeouts and context cancellation,
+// are package net's own errors.
 func (g *Guard) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
 	case "tcp", "tcp4", "tcp6":
@@ -38,7 +39,16 @@ func (g *Guard) DialContext(ctx context.Context, network, address string) (net.C
 	if err := g.checkDialTarget(parsed, port); err != nil {
 		return nil, err
 	}
-	return g.dialer.DialContext(ctx, network, address)
+	conn, err := g.dialer.DialContext(ctx, network, address)
+	if err != nil {
+		// A Control hook refusal comes back inside a *net.OpError;
+		// return the refusal itself, as documented.
+		if fe, ok := asRefusal(err); ok {
+			return nil, fe
+		}
+		return nil, err
+	}
+	return conn, nil
 }
 
 // parseDialAddress parses a "host:port" dial address, where an IPv6 host

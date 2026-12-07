@@ -62,8 +62,9 @@ Through a proxy, the target URL is still checked against the allow list, but the
 Every refusal by the policy is a `*faults.Error` with one of the codes below. Details name only the scheme, host, port or IP address (without any zone), never user information, paths, queries, fragments, rule text or the proxy URL.
 
 - `New`, `Guard.Transport`, `Guard.CheckURL`, `Guard.CheckAddr` and `Guard.CheckRedirect` return only such errors, unwrapped.
-- `Guard.DialContext` returns them unwrapped when it refuses before dialing. A refusal by the dialer's Control hook reaches you wrapped in a `*net.OpError`. Other failures, such as DNS errors, refused connections, timeouts and context cancellation, are `net`'s own errors.
-- The round tripper returns refusals unwrapped and passes on every other error of the wrapped `*http.Transport` (network, TLS, protocol, context) unchanged. `http.Client` wraps all of them in a `*url.Error`.
+- `Guard.DialContext` returns every refusal unwrapped, also one by the dialer's Control hook after resolution (`net` wraps it in a `*net.OpError`; `DialContext` unwraps it). Other failures, such as DNS errors, refused connections, timeouts and context cancellation, are `net`'s own errors.
+- The round tripper returns every refusal unwrapped, also a dial-time one that `net/http` wraps (for example in a `*net.OpError` for a proxy connection), and passes on every other error of the wrapped `*http.Transport` (network, TLS, protocol, context) unchanged.
+- `http.Client` wraps every error of its transport, refusals included, in a `*url.Error`. That wrapper is outside this package and remains; `faults.As` finds the refusal inside it.
 
 Use `faults.CodeOf` and `faults.As`, which see through wrapping. A code of `internal.unknown` or `context.*` means the error is not a refusal.
 
