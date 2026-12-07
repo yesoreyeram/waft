@@ -73,7 +73,9 @@ func (e *Errors) Addf(path, format string, args ...any) {
 // through As and is not itself one of them, its whole text is recorded
 // under prefix as well, so no problem it holds is lost. An empty, non-nil
 // [*Errors] is recorded as a problem. Each error of a join is its own problem,
-// whether or not it holds field errors. A non-nil err always records at
+// whether or not it holds field errors, and so is each error of a join
+// that single-error wrappers such as fmt.Errorf("ctx: %w", join) wrap,
+// keeping the wrappers' text: "ctx: a" and "ctx: b". A non-nil err always records at
 // least one problem: if nothing else is found, its text under prefix. A
 // nil *Errors or *FieldError passed as a non-nil error is recorded as a
 // problem too, since err != nil reports a failure to other callers. Any
@@ -105,7 +107,9 @@ func (e *Errors) Nest(prefix string, err error) {
 		return
 	}
 	if !hasFieldErrors(err) {
-		e.Add(prefix, err.Error())
+		if !e.nestWrappedJoin(prefix, err) {
+			e.Add(prefix, err.Error())
+		}
 		return
 	}
 	switch x := err.(type) {
@@ -157,6 +161,51 @@ func (e *Errors) Nest(prefix string, err error) {
 		e.Add(prefix, err.Error())
 	}
 }
+
+// nestWrappedJoin records each error of a join that err wraps through
+// single-error wrappers, such as fmt.Errorf("context: %w", errors.Join(a,
+// b)), as its own problem, and reports whether it did. The wrappers' text
+// is kept: each problem reads as the wrapper's text does, with the join's
+// text replaced by that one error's. It records nothing when the wrappers'
+// text does not end with the join's, so no text is lost.
+func (e *Errors) nestWrappedJoin(prefix string, err error) bool {
+	text := err.Error()
+	var j interface{ Unwrap() []error }
+	for inner, depth := err, 0; inner != nil && depth < maxWrapDepth; depth++ {
+		if jj, ok := inner.(interface{ Unwrap() []error }); ok {
+			j = jj
+			break
+		}
+		w, ok := inner.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		inner = w.Unwrap()
+	}
+	if j == nil {
+		return false
+	}
+	joined, ok := j.(error)
+	if !ok {
+		return false
+	}
+	context, found := strings.CutSuffix(text, joined.Error())
+	if !found {
+		return false
+	}
+	var parts Errors
+	parts.Nest(prefix, joined)
+	if len(parts.list) == 0 {
+		return false
+	}
+	for _, fe := range parts.list {
+		e.Add(fe.Path, context+fe.Message)
+	}
+	return true
+}
+
+// maxWrapDepth bounds the wrappers nestWrappedJoin looks through.
+const maxWrapDepth = 64
 
 // nestAs records under prefix the field errors that a's own As method
 // yields. As yields at most one value of each type. It reports whether

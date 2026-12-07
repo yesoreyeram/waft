@@ -136,7 +136,10 @@ func TestDecodeCheckIsLinearInAliases(t *testing.T) {
 	in := "a: &a [" + strings.Repeat("0, ", 1000) + "0]\nb: [" + strings.Repeat("*a, ", 3900) + "*a]\n"
 	start := time.Now()
 	err := Decode([]byte(in), new(map[string][][]int))
-	if err == nil || err.Error() != "line 1: invalid value for []int" {
+	// Each of the 1001 values is reported once, however many aliases
+	// repeat it, and the list stops at maxProblems.
+	var de *DecodeError
+	if !errors.As(err, &de) || len(de.Problems) != maxProblems+1 || de.Problems[0] != "line 1: invalid value for []int" || de.Problems[maxProblems] != errMoreProblems {
 		t.Errorf("Decode = %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {

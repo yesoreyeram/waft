@@ -343,3 +343,65 @@ func TestErrorsNestNeverMasksFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeKeepsSeparateProblemsOnOneLine(t *testing.T) {
+	var dst struct {
+		Ports []int `yaml:"ports"`
+		Other []int `yaml:"other"`
+	}
+	tests := []struct {
+		name string
+		yaml string
+		want int
+	}{
+		{"two bad values on one line", "ports: [bad, worse]\n", 2},
+		{"three bad values on one line", "ports: [a, b, c]\n", 3},
+		{"one alias repeated", "ports: [&a bad, *a, *a]\n", 1},
+		{"one anchor used by two fields", "ports: &a [bad]\nother: *a\n", 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var de *DecodeError
+			if err := Decode([]byte(tt.yaml), &dst); !errors.As(err, &de) {
+				t.Fatalf("got %v, want a *DecodeError", err)
+			}
+			if len(de.Problems) != tt.want {
+				t.Errorf("got %d problems %q, want %d", len(de.Problems), de.Problems, tt.want)
+			}
+		})
+	}
+}
+
+func TestErrorsNestWrappedJoin(t *testing.T) {
+	ab := errors.Join(errors.New("a"), errors.New("b"))
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"wrapped join", fmt.Errorf("context: %w", ab), []string{"http: context: a", "http: context: b"}},
+		{"twice wrapped join", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ab)), []string{"http: outer: inner: a", "http: outer: inner: b"}},
+		{"wrapped nested join", fmt.Errorf("c: %w", errors.Join(errors.New("a"), errors.Join(errors.New("b"), errors.New("d")))), []string{"http: c: a", "http: c: b", "http: c: d"}},
+		{"wrapper text after the join", wrapAfter{ab}, []string{"http: a\nb (after)"}},
+		{"plain wrapper", fmt.Errorf("c: %w", errors.New("a")), []string{"http: c: a"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs Errors
+			errs.Nest("http", tt.err)
+			var got []string
+			for _, fe := range errs.Fields() {
+				got = append(got, fe.Error())
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// wrapAfter puts its own text after the error it wraps.
+type wrapAfter struct{ err error }
+
+func (w wrapAfter) Error() string { return w.err.Error() + " (after)" }
+func (w wrapAfter) Unwrap() error { return w.err }

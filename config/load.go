@@ -426,7 +426,7 @@ func checkKeys(n *yaml.Node) error {
 // values, so 9007199254740993.0 becomes 9007199254740992.
 type checker struct {
 	problems []string
-	reported map[string]bool
+	reported map[report]bool
 	budget   int            // visits left
 	done     map[visit]bool // node and type pairs checked, outside merges
 }
@@ -436,17 +436,37 @@ type visit struct {
 	t reflect.Type
 }
 
-// add records problem p, unless it was already reported.
-func (c *checker) add(p string) {
-	if c.reported[p] {
+// report identifies a problem by the node it is about and its text, so
+// separate values on one line stay separate problems while a node checked
+// again, as merges can, is reported once.
+type report struct {
+	n *yaml.Node
+	p string
+}
+
+// add records problem p about node n, unless it was already reported.
+func (c *checker) add(n *yaml.Node, p string) {
+	r := report{n, p}
+	if c.reported[r] {
 		return
 	}
 	if c.reported == nil {
-		c.reported = map[string]bool{}
+		c.reported = map[report]bool{}
 	}
-	c.reported[p] = true
-	c.problems = append(c.problems, p)
+	c.reported[r] = true
+	switch {
+	case len(c.problems) < maxProblems:
+		c.problems = append(c.problems, p)
+	case len(c.problems) == maxProblems:
+		c.problems = append(c.problems, errMoreProblems)
+	}
 }
+
+// maxProblems bounds the problems a DecodeError lists; past it, the list
+// ends with errMoreProblems.
+const maxProblems = 100
+
+const errMoreProblems = "more problems not shown"
 
 // spend uses a visit, reporting false once there are none left.
 func (c *checker) spend() bool {
@@ -454,7 +474,7 @@ func (c *checker) spend() bool {
 		return false
 	}
 	if c.budget--; c.budget == 0 {
-		c.add(errTooComplex)
+		c.add(nil, errTooComplex)
 		return false
 	}
 	return true
@@ -505,17 +525,17 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 		var te *yaml.TypeError
 		if err := reflect.New(t).Interface().(yaml.Unmarshaler).UnmarshalYAML(n); errors.As(err, &te) {
 			for _, p := range te.Errors {
-				c.add(p)
+				c.add(n, p)
 			}
 		}
 	case hasHook(t), k == reflect.Interface && t.NumMethod() > 0,
 		scalar && reflect.PointerTo(t).Implements(textUnmarshalerType):
 		// Custom code decodes these values, once, after the check.
 	case scalar && isInteger(t) && n.ShortTag() == "!!float":
-		c.add(line + "cannot unmarshal !!float into " + t.String())
+		c.add(n, line+"cannot unmarshal !!float into "+t.String())
 	case n.Kind == yaml.SequenceNode && (k == reflect.Slice || k == reflect.Array || k == reflect.Interface):
 		if k == reflect.Array && t.Len() != len(n.Content) {
-			c.add(fmt.Sprintf("%sinvalid array: want %d elements but got %d", line, t.Len(), len(n.Content)))
+			c.add(n, fmt.Sprintf("%sinvalid array: want %d elements but got %d", line, t.Len(), len(n.Content)))
 		}
 		for _, child := range n.Content {
 			c.check(child, elemType(t), nil)
@@ -533,7 +553,7 @@ func (c *checker) check(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 // wrong kind for t. Only the line and the type are reported.
 func (c *checker) decode(n *yaml.Node, t reflect.Type) {
 	if n.Decode(reflect.New(t).Interface()) != nil {
-		c.add(fmt.Sprintf("line %d: invalid value for %s", n.Line, t))
+		c.add(n, fmt.Sprintf("line %d: invalid value for %s", n.Line, t))
 	}
 }
 
@@ -568,7 +588,7 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 			if !safeKey(name) {
 				name = "(name withheld)"
 			}
-			c.add(fmt.Sprintf("line %d: field %s not found in type %s", k.Line, name, t))
+			c.add(k, fmt.Sprintf("line %d: field %s not found in type %s", k.Line, name, t))
 		}
 	}
 	if merge == nil {
@@ -587,7 +607,7 @@ func (c *checker) mapping(n *yaml.Node, t reflect.Type, seen map[string]bool) {
 	}
 	for _, m := range items {
 		if resolve(m).Kind != yaml.MappingNode {
-			c.add(fmt.Sprintf("line %d: merge needs a mapping or a sequence of mappings", m.Line))
+			c.add(m, fmt.Sprintf("line %d: merge needs a mapping or a sequence of mappings", m.Line))
 			continue
 		}
 		c.check(m, t, seen)
