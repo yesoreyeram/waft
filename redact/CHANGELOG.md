@@ -150,7 +150,13 @@ All notable changes to this module are documented here. The format follows
   reaches into a part masks that part, whatever else matched: rules
   `bob:open` and `open` no longer leave `bob` in `bob:open@`, and a rule
   `TKT-(\d+)=` masks `?TKT-123=alice%40example.com` whole, not only the
-  email address in its value.
+  email address in its value. Which part a match covers is found from the
+  byte ranges the rules mask in the original `name:password` or
+  `key=value` text (a part is covered if a range reaches into it or the
+  separator), never by comparing the rendered result with the input,
+  which can look alike when a part holds mask text: a user name
+  `[redacted]hunter2` whose pair is masked from its start renders as
+  `[redacted]hunter2:` and used to be kept.
 - An error or other `slog.KindAny` value of which the formatter could not
   write some part (a cycle, a channel or function, a part past the budget or
   the text limit, or a method that panicked) is now logged, and returned by

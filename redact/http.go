@@ -82,13 +82,13 @@ func (r *Redactor) URL(u *url.URL) string {
 	if c.User != nil {
 		orig := c.User.Username()
 		name := orig
-		nameHit := r.String(orig) != orig
+		nameHit := r.matched(orig)
 		if pw, ok := c.User.Password(); ok {
 			// Every candidate is checked, and the union of what they
 			// cover is masked: the user name, the password, and the two
 			// as a whole, "name:password", which a rule may match alone
 			// or overlapping a match of one part (see [touched]).
-			pwHit := r.String(pw) != pw
+			pwHit := r.matched(pw)
 			inName, inPw := r.touched(orig, ":", pw)
 			nameHit, pwHit = nameHit || inName, pwHit || inPw
 			if nameHit {
@@ -146,8 +146,8 @@ func (r *Redactor) params(raw string, unescape func(string) (string, error)) str
 		if verr != nil {
 			v = value
 		}
-		keyHit := r.String(k) != k
-		valHit := verr != nil || value != "" && (r.SensitiveKey(k) || r.String(v) != v)
+		keyHit := r.matched(k)
+		valHit := verr != nil || value != "" && (r.SensitiveKey(k) || r.matched(v))
 		wholeHit := false
 		if eq {
 			inKey, inValue := r.touched(k, "=", v)
@@ -178,15 +178,21 @@ func (r *Redactor) params(raw string, unescape func(string) (string, error)) str
 	return strings.Join(parts, "&")
 }
 
-// touched reports which of a and b the rules change in a+sep+b, the two
-// parts as a whole: a, if the redacted whole no longer starts with a+sep,
-// and b, if it no longer ends with sep+b. A match of the whole that
-// reaches into sep counts for both.
+// touched reports which of a and b the rules mask in a+sep+b, the two
+// parts as a whole, from the byte ranges they mask in that text (see
+// [Redactor.coverage]), never from the rendered result, which may look
+// like the input when the input holds mask text. A part is touched if a
+// masked range intersects it or sep: a match that reaches into sep counts
+// for both. If the whole is masked as one, both are.
 func (r *Redactor) touched(a, sep, b string) (inA, inB bool) {
-	whole := a + sep + b
-	red := r.String(whole)
-	if red == whole {
-		return false, false
+	covered, _, all := r.coverage(a + sep + b)
+	if all {
+		return true, true
 	}
-	return !strings.HasPrefix(red, a+sep), !strings.HasSuffix(red, sep+b)
+	aEnd, bStart := len(a)+len(sep), len(a)
+	for _, c := range covered {
+		inA = inA || c[0] < aEnd
+		inB = inB || c[1] > bStart
+	}
+	return inA, inB
 }

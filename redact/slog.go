@@ -189,7 +189,7 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		if cut {
 			return slog.StringValue(Mask)
 		}
-		if r.String(s) != s {
+		if r.matched(s) {
 			return slog.StringValue(r.mask(s))
 		}
 		return slog.StringValue(s)

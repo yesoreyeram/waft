@@ -237,13 +237,25 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 // searches would cost more than a fixed multiple of the length of s, the
 // whole of s is replaced with one mask.
 func (r *Redactor) String(s string) string {
-	var covered [][2]int // merged ranges of s to mask, sorted and disjoint
-	t := s               // s with covered masked
-	var segs []segment   // the masks in t that replace ranges of s
+	_, t, all := r.coverage(s)
+	if all {
+		return r.mask(s)
+	}
+	return t
+}
+
+// coverage returns the ranges of s that [Redactor.String] masks, as byte
+// ranges of s itself (merged, sorted and disjoint), and s with them
+// masked. It reports all if String masks s as a whole instead. Code that
+// needs to know which part of s a match covered reads these ranges, never
+// the rendered text: a mask in the result can look like the input.
+func (r *Redactor) coverage(s string) (covered [][2]int, t string, all bool) {
+	t = s              // s with covered masked
+	var segs []segment // the masks in t that replace ranges of s
 	for pass := 0; ; pass++ {
 		found, ok := r.matches(t)
 		if !ok {
-			return r.mask(s)
+			return nil, "", true
 		}
 		grew := false
 		for _, m := range found {
@@ -254,14 +266,21 @@ func (r *Redactor) String(s string) string {
 			}
 		}
 		if !grew {
-			return t
+			return covered, t, false
 		}
 		if pass == maxPasses-1 {
-			return r.mask(s)
+			return nil, "", true
 		}
 		covered = merge(covered)
 		t, segs = r.render(s, covered)
 	}
+}
+
+// matched reports whether [Redactor.String] masks any part of s, from the
+// ranges it masks rather than by comparing its result with s.
+func (r *Redactor) matched(s string) bool {
+	covered, _, all := r.coverage(s)
+	return all || len(covered) > 0
 }
 
 // maxPasses bounds the passes of [Redactor.String]. One pass finds the

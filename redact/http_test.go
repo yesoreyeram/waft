@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -210,6 +211,47 @@ func TestURLOverlappingRules(t *testing.T) {
 		}
 		if got := r.URL(u); got != tt.want {
 			t.Errorf("URL(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestURLCoverageFromSpans checks that which part of "name:password" or
+// "key=value" a match covers is found from the ranges it masks in the
+// original text, not from the rendered result: when a part holds mask
+// text, a pair masked from its start can render as text that still starts
+// with that part.
+func TestURLCoverageFromSpans(t *testing.T) {
+	rules := Rules{Patterns: []PatternRule{
+		{Name: "pair", Class: ClassPII, Regexp: regexp.MustCompile(`\[redacted\]hunter2:hunter2:`)},
+		{Name: "param", Class: ClassPII, Regexp: regexp.MustCompile(`\[redacted\]hunter2=hunter2=`)},
+		{Name: "word", Class: ClassPII, Regexp: regexp.MustCompile(`secret`)},
+	}}
+	for _, opts := range [][]Option{{WithClasses(ClassPII)}, {WithClasses(ClassPII), WithHashKey([]byte("k"))}} {
+		r, err := New(rules, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// "[redacted]hunter2:hunter2:hunter2:" redacts to
+		// "[redacted]hunter2:", which starts with the user name.
+		u := &url.URL{Scheme: "https", Host: "h", User: url.UserPassword("[redacted]hunter2", "hunter2:hunter2:")}
+		if got := r.URL(u); strings.Contains(got, "hunter2") {
+			t.Errorf("URL(%q) = %q", u, got)
+		}
+		// "[redacted]hunter2=hunter2=hunter2=x-secret" redacts to
+		// "[redacted]hunter2=x-[redacted]", which starts with the key and
+		// '='; the value matches alone too, so only it was masked.
+		for _, in := range []string{
+			"https://h/?%5Bredacted%5Dhunter2=hunter2%3Dhunter2%3Dx-secret",
+			"https://h/#%5Bredacted%5Dhunter2=hunter2=hunter2=x-secret",
+			"https://h/?%5Bredacted%5Dhunter2=hunter2%3Dhunter2%3D",
+		} {
+			u, err := url.Parse(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := r.URL(u); strings.Contains(got, "hunter2") {
+				t.Errorf("URL(%q) = %q", in, got)
+			}
 		}
 	}
 }

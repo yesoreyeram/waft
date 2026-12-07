@@ -139,6 +139,9 @@ func FuzzString(f *testing.F) {
 	f.Add("Bearer 41111111", " 11111111", uint8(24))
 	f.Add("x secret=a", "}hunter2;b&c)d]e", uint8(25))
 	f.Add(`{"password":`, `hunter2,"id":1}`, uint8(26))
+	// Review round 14: parts that hold mask text, split at a separator.
+	f.Add("[redacted]hunter2", "hunter2:hunter2:", uint8(27))
+	f.Add("[redacted:0123abcd]hunter2", "hunter2=hunter2=", uint8(28))
 
 	samples := fuzzSamples()
 	secrets := isolatedSecrets(f, samples)
@@ -181,6 +184,26 @@ func FuzzString(f *testing.F) {
 			once := rd.String(before + after)
 			if twice := rd.String(once); twice != once {
 				t.Fatalf("custom rules not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
+			}
+			// The ranges String masks are those of the original text:
+			// rendering them gives its result, and a part is reported
+			// touched exactly when a range reaches into it or the
+			// separator.
+			whole := before + ":" + after
+			covered, rendered, all := rd.coverage(whole)
+			if !all {
+				if got, _ := rd.render(whole, covered); got != rendered || rendered != rd.String(whole) {
+					t.Fatalf("coverage of %q renders %q, String gives %q", whole, got, rd.String(whole))
+				}
+			}
+			inA, inB := rd.touched(before, ":", after)
+			for _, c := range covered {
+				if c[0] < len(before)+1 && !inA || c[1] > len(before) && !inB {
+					t.Fatalf("touched(%q, %q) = %v, %v, but %v is masked", before, after, inA, inB, c)
+				}
+			}
+			if rd.matched(whole) != (all || len(covered) > 0) || all && !(inA && inB) {
+				t.Fatalf("matched/touched disagree with coverage for %q", whole)
 			}
 		}
 		// Chunks shift when a mask replaces one, but String runs the rules
