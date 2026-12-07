@@ -3,6 +3,7 @@ go 1.27
 use (
 	./faults
 	./frame
+	./netguard
 	./obs
 	./redact
 	./testkit
