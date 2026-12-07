@@ -85,7 +85,7 @@ func sleep(ctx context.Context, c Clock, d time.Duration) error {
 
 // FakeClock is a [Clock] whose time moves only when the test calls
 // [FakeClock.Advance] or [FakeClock.Set]. Timers fire in deadline order (ties
-// in creation order) during those calls, so tests are deterministic.
+// in creation order, even after [Timer.Reset]) during those calls, so tests are deterministic.
 //
 // A FakeClock is safe for concurrent use. Create one with [NewFakeClock].
 type FakeClock struct {
@@ -114,6 +114,8 @@ func (c *FakeClock) NewTimer(d time.Duration) Timer {
 	t := &fakeTimer{clock: c, ch: make(chan time.Time, 1)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.seq++
+	t.seq = c.seq // fixed at creation, so ties stay in creation order after Reset
 	c.schedule(t, d)
 	return t
 }
@@ -200,8 +202,7 @@ func (c *FakeClock) schedule(t *fakeTimer, d time.Duration) {
 		t.fire(c.now)
 		return
 	}
-	c.seq++
-	t.when, t.seq = c.now.Add(d), c.seq
+	t.when = c.now.Add(d)
 	i := sort.Search(len(c.timers), func(i int) bool {
 		o := c.timers[i]
 		return o.when.After(t.when) || (o.when.Equal(t.when) && o.seq > t.seq)

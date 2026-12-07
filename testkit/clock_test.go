@@ -340,3 +340,22 @@ func TestFakeClockFiresManyTimersInOrder(t *testing.T) {
 		t.Errorf("Timers() = %d after all fired", c.Timers())
 	}
 }
+
+func TestFakeClockResetKeepsCreationOrder(t *testing.T) {
+	// Timers with equal deadlines fire in creation order, even when the
+	// first was reset after the second was created. Both channels are
+	// buffered, so the order is read from the clock's queue.
+	c := NewFakeClock(time.Unix(0, 0))
+	first := c.NewTimer(time.Hour)
+	second := c.NewTimer(time.Second)
+	first.Reset(time.Second)
+	c.mu.Lock()
+	queued := []Timer{c.timers[0], c.timers[1]}
+	c.mu.Unlock()
+	if queued[0] != first || queued[1] != second {
+		t.Error("after Reset, a timer created earlier is queued after one created later with the same deadline")
+	}
+	c.Advance(time.Second)
+	<-first.C()
+	<-second.C()
+}
