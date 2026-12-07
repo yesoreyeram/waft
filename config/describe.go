@@ -210,8 +210,14 @@ func (w *describeWalk) fields(v reflect.Value, depth int, outer bool) bool {
 		case !encoded:
 			continue
 		case !inline:
-			if omitEmpty(f) && yamlZero(v.Field(i)) {
-				continue // yaml.v3 omits it
+			if omitEmpty(f) {
+				zero := w.yamlZero(v.Field(i), depth+1)
+				if w.left < 0 {
+					return false // the emptiness check ran out of budget
+				}
+				if zero {
+					continue // yaml.v3 omits it
+				}
 			}
 			if !w.ok(v.Field(i), depth+1) {
 				return false
@@ -312,19 +318,28 @@ func omitEmpty(f reflect.StructField) bool {
 // yamlZero reports whether yaml.v3 counts v as empty for ,omitempty, as
 // its isZero does, calling IsZero where v has one. A panic counts as not
 // empty: the field is then walked, and the encoder fails on the same
-// panic, which Describe reports.
-func yamlZero(v reflect.Value) (zero bool) {
+// panic, which Describe reports. Each value it looks at counts against
+// the walk's value budget and depth limit, as yaml.v3 repeats the same
+// work when encoding: a struct of empty structs can take exponentially
+// many checks for its size. When the budget runs out, w.left is negative
+// and the result is meaningless.
+func (w *describeWalk) yamlZero(v reflect.Value, depth int) (zero bool) {
 	defer func() {
 		if recover() != nil {
 			zero = false
 		}
 	}()
-	return isZeroYAML(v)
+	return w.isZeroYAML(v, depth)
 }
 
 type isZeroer interface{ IsZero() bool }
 
-func isZeroYAML(v reflect.Value) bool {
+func (w *describeWalk) isZeroYAML(v reflect.Value, depth int) bool {
+	w.left--
+	if w.left < 0 || depth > maxDescribeDepth {
+		w.left = -1
+		return false
+	}
 	kind := v.Kind()
 	if z, ok := v.Interface().(isZeroer); ok {
 		if (kind == reflect.Pointer || kind == reflect.Interface) && v.IsNil() {
@@ -353,7 +368,7 @@ func isZeroYAML(v reflect.Value) bool {
 			if t.Field(i).PkgPath != "" {
 				continue // unexported, as yaml.v3 skips it
 			}
-			if !isZeroYAML(v.Field(i)) {
+			if !w.isZeroYAML(v.Field(i), depth+1) {
 				return false
 			}
 		}

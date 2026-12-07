@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -493,5 +494,59 @@ func TestDescribeInaccessibleFieldReturnsError(t *testing.T) {
 	}()
 	if out != "" || err == nil || !strings.Contains(err.Error(), "embedsNode") {
 		t.Errorf("Describe(unexported embedded node) = %q, %v", out, err)
+	}
+}
+
+// Zero-sized structs built from two copies of the one before: checking
+// whether z20 is empty, as yaml.v3's isZero does, visits 2^21 values,
+// twice the walk's value budget; each level more doubles it.
+type (
+	z0  struct{ A, B struct{} }
+	z1  struct{ A, B z0 }
+	z2  struct{ A, B z1 }
+	z3  struct{ A, B z2 }
+	z4  struct{ A, B z3 }
+	z5  struct{ A, B z4 }
+	z6  struct{ A, B z5 }
+	z7  struct{ A, B z6 }
+	z8  struct{ A, B z7 }
+	z9  struct{ A, B z8 }
+	z10 struct{ A, B z9 }
+	z11 struct{ A, B z10 }
+	z12 struct{ A, B z11 }
+	z13 struct{ A, B z12 }
+	z14 struct{ A, B z13 }
+	z15 struct{ A, B z14 }
+	z16 struct{ A, B z15 }
+	z17 struct{ A, B z16 }
+	z18 struct{ A, B z17 }
+	z19 struct{ A, B z18 }
+	z20 struct{ A, B z19 }
+)
+
+func TestDescribeBoundsEmptinessChecks(t *testing.T) {
+	done := make(chan struct{})
+	var out string
+	var err error
+	go func() {
+		defer close(done)
+		out, err = Describe(struct {
+			Z z20 `yaml:"z,omitempty"`
+		}{})
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Describe did not return: the omitempty check is unbounded")
+	}
+	if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") {
+		t.Errorf("Describe(exponential omitempty) = %q, %v", out, err)
+	}
+	// A small empty struct is still omitted.
+	if out, err := Describe(struct {
+		Name string `yaml:"name"`
+		Z    z3     `yaml:"z,omitempty"`
+	}{Name: "app"}); err != nil || out != "name: app\n" {
+		t.Errorf("Describe(small omitempty) = %q, %v", out, err)
 	}
 }
