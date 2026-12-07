@@ -387,6 +387,9 @@ func TestErrorsNestWrappedJoin(t *testing.T) {
 		{"wrapped nested join", fmt.Errorf("c: %w", errors.Join(errors.New("a"), errors.Join(errors.New("b"), errors.New("d")))), []string{"http: c: a", "http: c: b", "http: c: d"}},
 		{"wrapper text after the join", wrapAfter{ab}, []string{"http: a\nb (after)"}},
 		{"plain wrapper", fmt.Errorf("c: %w", errors.New("a")), []string{"http: c: a"}},
+		{"wrapped mixed join", fmt.Errorf("connect database: %w", errors.Join(FieldError{"port", "invalid"}, errors.New("refused"))), []string{"http.port: invalid", "http: connect database: refused"}},
+		{"twice wrapped mixed join", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", errors.Join(errors.New("a"), FieldError{"port", "bad"}))), []string{"http: outer: inner: a", "http.port: bad"}},
+		{"wrapped mixed join, text after", wrapAfter{errors.Join(FieldError{"port", "bad"}, errors.New("a"))}, []string{"http.port: bad", "http: a"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

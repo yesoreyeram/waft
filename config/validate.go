@@ -219,28 +219,39 @@ func (n *nester) walk(prefix string, err error, depth int) {
 	}
 }
 
-// wrap applies the text of wrapper w to the problems its error inner
-// recorded, n.out[from:], when neither they nor what w's As exposed,
-// n.out[start:from], come from field errors: the text of a wrapper around
-// field errors is dropped. If w's text is inner's with text in front, as
-// with fmt.Errorf("ctx: %w", inner), that text goes in front of each
-// problem, so a wrapped join stays one problem per error; otherwise w's
-// whole text replaces them, so nothing it says is lost.
+// wrap applies the text of wrapper w to the plain problems (those not
+// from field errors) that its error inner recorded, n.out[from:]. If w's
+// text is inner's with text in front, as with fmt.Errorf("ctx: %w",
+// inner), that text goes in front of each plain problem, so a wrapped join
+// stays one problem per error and field errors keep their paths.
+// Otherwise, when no field error was recorded under w, its own As
+// included (n.out[start:]), w's whole text replaces them, so nothing it
+// says is lost; when one was, they are kept as they are.
 func (n *nester) wrap(prefix string, w, inner error, start, from int) {
 	if n.full || len(n.out) == from {
 		return
 	}
-	for _, en := range n.out[start:] {
-		if en.field {
-			return
-		}
+	field, plain := false, false
+	for i, en := range n.out[start:] {
+		field = field || en.field
+		plain = plain || (!en.field && start+i >= from)
+	}
+	if !plain {
+		return // field errors only: the wrapper's text is dropped
 	}
 	text := w.Error()
 	if context, ok := strings.CutSuffix(text, inner.Error()); ok {
-		for i := range n.out[from:] {
-			n.out[from+i].fe.Message = context + n.out[from+i].fe.Message
+		// The context goes in front of each plain problem; field errors
+		// keep their paths and messages.
+		for i := from; i < len(n.out); i++ {
+			if !n.out[i].field {
+				n.out[i].fe.Message = context + n.out[i].fe.Message
+			}
 		}
 		return
+	}
+	if field {
+		return // the text cannot be split without repeating field errors
 	}
 	clear(n.out[from:])
 	n.out = n.out[:from]
