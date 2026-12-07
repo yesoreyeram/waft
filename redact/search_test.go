@@ -15,7 +15,7 @@ import (
 // the text once per match. The allowance runs out early instead, and the
 // text fails closed.
 func TestSearchReadsBounded(t *testing.T) {
-	r, err := New(Rules{Patterns: []PatternRule{{Name: "az", Regexp: regexp.MustCompile(`a.*z|(b)`)}}})
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "az", Pattern: `a.*z|(b)`}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestSearchReadsBounded(t *testing.T) {
 // directly: the searches stop once it is spent, having read no more, and
 // long before every match is found.
 func TestRuleSearchAllowance(t *testing.T) {
-	r, err := New(Rules{Patterns: []PatternRule{{Name: "az", Regexp: regexp.MustCompile(`a.*z|(b)`)}}})
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "az", Pattern: `a.*z|(b)`}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,53 +58,159 @@ func TestRuleSearchAllowance(t *testing.T) {
 	}
 }
 
+// TestPOSIXRuleEveryLine checks that a POSIX rule keeps POSIX semantics in
+// every search, not only the first: in POSIX syntax ^ matches after every
+// line break, so a rule for "^token=" masks the token on each line. The
+// search that resumes after a match once read the pattern again in Perl
+// syntax, where ^ matches only at the start of the text, and missed every
+// later line: the passes that run the rules again on the result found
+// the second, and the tokens from the third line on were left visible.
+func TestPOSIXRuleEveryLine(t *testing.T) {
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "token", Pattern: `^token=(.*)`, Syntax: SyntaxPOSIX}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := "token=first\ntoken=hunter2"
+	if got, want := r.String(in), "token=[redacted]\ntoken=[redacted]"; got != want {
+		t.Errorf("String(%q) = %q, want %q", in, got, want)
+	}
+	lines := strings.Repeat("token=abc\n", 12)
+	if got, want := r.String(lines), strings.Repeat("token=[redacted]\n", 12); got != want {
+		t.Errorf("12 lines = %q, want every token masked", got)
+	}
+	// Past the length up to which searches run on the string directly.
+	long := strings.Repeat("x", 300) + "\n" + in + "\n" + strings.Repeat("y", 300)
+	if got := r.String(long); strings.Contains(got, "hunter2") || strings.Contains(got, "first") {
+		t.Errorf("long text: token kept in %q", got)
+	}
+}
+
+// modes are the ways a rule's pattern can be compiled.
+var modes = []struct {
+	syntax  Syntax
+	longest bool
+}{
+	{SyntaxPerl, false},
+	{SyntaxPerl, true},
+	{SyntaxPOSIX, false},
+	{SyntaxPOSIX, true},
+}
+
+// reference compiles src as the regexp package does for the mode, without
+// compileRule: the regexp whose FindAll the matches found in turn must
+// equal. It returns nil if src is not valid in that syntax.
+func reference(src string, syntax Syntax, longest bool) *regexp.Regexp {
+	compile := regexp.Compile
+	if syntax == SyntaxPOSIX {
+		compile = regexp.CompilePOSIX
+	}
+	re, err := compile(src)
+	if err != nil {
+		return nil
+	}
+	if longest {
+		re.Longest()
+	}
+	return re
+}
+
+// checkInTurn checks that the matches of src in in, found in turn, are
+// those that FindAllStringSubmatchIndex finds, in the given mode. It
+// reports false if src is not valid in that syntax.
+func checkInTurn(t *testing.T, src, in string, syntax Syntax, longest bool) bool {
+	t.Helper()
+	re := reference(src, syntax, longest)
+	if re == nil || src == "" { // New rejects an empty pattern
+		return false
+	}
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "p", Pattern: src, Syntax: syntax, Longest: longest}}})
+	if err != nil {
+		t.Fatalf("%q compiles alone, but New fails: %v", src, err)
+	}
+	want := re.FindAllStringSubmatchIndex(in, -1)
+	var got [][]int
+	rs := ruleSearch{r: r, k: 0, t: in, limit: 1 << 40}
+	if !rs.each(func(m []int) bool { got = append(got, m); return true }) {
+		t.Fatalf("%q: allowance ran out", src)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%q (syntax %d, longest %v) on %q:\n got %v\nwant %v", src, syntax, longest, in, got, want)
+	}
+	return true
+}
+
 // TestSearchInTurnAsFindAll checks that the matches found in turn, one
 // search after another, are those that FindAllStringSubmatchIndex finds,
-// for patterns that look at the text before a match (^, \b, \B), empty
-// matches, both matching modes, invalid UTF-8, and text on both sides of
-// the length up to which a search is charged whole.
+// in both syntaxes and both matching modes, for patterns that look at the
+// text before or after a match (^, $, \A, \z, \b, \B, with and without
+// (?m)), that match line breaks or not ((?s), POSIX's .), empty matches,
+// multi-line text, invalid UTF-8, and text on both sides of the length up
+// to which a search is charged whole.
 func TestSearchInTurnAsFindAll(t *testing.T) {
 	patterns := []string{
-		`key`, `\bkey\b`, `\Bkey`, `\b-x`, `\B-x`, `^a`, `(?m)^a`, `\Aa`, `a$`, `(?m)a$`,
+		`key`, `\bkey\b`, `\Bkey`, `\b-x`, `\B-x`, `^a`, `(?m)^a`, `\Aa`, `a$`, `(?m)a$`, `a\z`,
+		`^`, `$`, `^$`, `(?m)^$`, `^a.*$`, `(?s)^a.*$`, `(?m)^(a.*)$`, `^token=(.*)`, `.*`, `(?s).*`,
 		`a*`, `x*|b`, `(a)|b`, `(a)(z)?|(b)`, `a.*z|(b)`, `(?i)K`, `(?U)a+`, `é+`, `.`,
-		`\Qa.`, `(?s).{3}`, `[^a]`, `\b`, `\B`, `(?:)`,
+		`\Qa.`, `(?s).{3}`, `[^a]`, `\b`, `\B`, `(?:)`, `a|ab`, `(a|ab)(c|bcd)`, `[[:alpha:]]+$`,
 	}
-	unit := "a-x key akey kEy\nab a\xffa\xe2\x82a éé -xa a\n"
-	inputs := []string{"", "a", unit, strings.Repeat(unit, 3), strings.Repeat(unit, 20)}
+	unit := "a-x key akey kEy\nab a\xffa\xe2\x82a éé -xa a\n\ntoken=1\nabcd\n"
+	inputs := []string{"", "a", "\n", "a\n", unit, strings.Repeat(unit, 3), strings.Repeat(unit, 12)}
 	for _, src := range patterns {
-		for _, longest := range []bool{false, true} {
-			re := regexp.MustCompile(src)
-			if longest {
-				re.Longest()
-			}
-			r, err := New(Rules{Patterns: []PatternRule{{Name: src, Regexp: re}}})
-			if err != nil {
-				t.Fatalf("%q: %v", src, err)
-			}
+		valid := false
+		for _, m := range modes {
 			for _, in := range inputs {
-				want := re.FindAllStringSubmatchIndex(in, -1)
-				var got [][]int
-				rs := ruleSearch{r: r, k: 0, t: in, limit: 1 << 40}
-				if !rs.each(func(m []int) bool { got = append(got, m); return true }) {
-					t.Fatalf("%q: allowance ran out", src)
-				}
-				if !reflect.DeepEqual(got, want) {
-					t.Errorf("%q (longest %v) on %d bytes:\n got %v\nwant %v", src, longest, len(in), got, want)
+				if checkInTurn(t, src, in, m.syntax, m.longest) {
+					valid = true
 				}
 			}
+		}
+		if !valid {
+			t.Errorf("%q is valid in no syntax", src)
 		}
 	}
 }
 
-// TestResumeRegexpMode checks that isLongest, which reads a field the
-// regexp package does not export, still finds the matching mode.
-func TestResumeRegexpMode(t *testing.T) {
-	re := regexp.MustCompile(`a+?`)
-	if isLongest(re) {
-		t.Fatal("leftmost-first regexp reported as longest")
+// FuzzSearchInTurn checks the matches found in turn against FindAll for
+// patterns built from a small grammar, in both syntaxes and both matching
+// modes, on fuzzed text.
+func FuzzSearchInTurn(f *testing.F) {
+	f.Add([]byte{0, 1, 2, 3}, "a\nab\n", uint8(2))
+	f.Add([]byte{3, 0, 18, 23, 2, 15}, "token=first\ntoken=x", uint8(2))
+	f.Add([]byte{5, 6, 11, 3, 14}, "a-b ab\xff\n", uint8(1))
+	f.Add([]byte{9, 3, 0, 4, 18, 1}, "a\n\nb a\n", uint8(0))
+	f.Fuzz(func(t *testing.T, prog []byte, in string, mode uint8) {
+		if len(prog) > 24 || len(in) > 600 {
+			return
+		}
+		m := modes[int(mode)%len(modes)]
+		checkInTurn(t, grammar(prog), in, m.syntax, m.longest)
+	})
+}
+
+// grammar returns the pattern that prog spells, one piece per byte: atoms
+// (literals, classes, anchors and assertions), flags, repetitions,
+// alternation and groups, kept balanced. Many are not valid POSIX, or not
+// valid at all, and are skipped.
+func grammar(prog []byte) string {
+	pieces := []string{
+		"a", "b", ".", "^", "$", `\b`, `\B`, `\A`, `\z`, "(?m)", "(?s)", "(?i)", "[ab]", "[^a]",
+		"\n", "*", "+", "?", "|", "{1,2}", "*?", "(", ")", "-", "=", "(?:",
 	}
-	re.Longest()
-	if !isLongest(re) {
-		t.Fatal("leftmost-longest regexp not found")
+	var b strings.Builder
+	open := 0
+	for _, c := range prog {
+		p := pieces[int(c)%len(pieces)]
+		switch p {
+		case "(", "(?:":
+			open++
+		case ")":
+			if open == 0 {
+				continue
+			}
+			open--
+		}
+		b.WriteString(p)
 	}
+	b.WriteString(strings.Repeat(")", open))
+	return b.String()
 }

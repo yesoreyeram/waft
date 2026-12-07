@@ -140,12 +140,20 @@ Add your own rules:
 rules := redact.DefaultRules()
 rules.Keys = append(rules.Keys, redact.KeyRule{Name: "ssn", Class: redact.ClassPII})
 rules.Patterns = append(rules.Patterns, redact.PatternRule{
-	Name:   "internal-ticket",
-	Class:  redact.ClassSecret,
-	Regexp: regexp.MustCompile(`TKT-(\d+)`), // only the first group is replaced
+	Name:    "internal-ticket",
+	Class:   redact.ClassSecret,
+	Pattern: `TKT-(\d+)`, // only the first group is replaced
 })
 r, err := redact.New(rules)
 ```
+
+A pattern rule is the text of a regular expression, not a compiled
+`*regexp.Regexp`: `New` compiles it itself, from `Pattern` and the options
+beside it, `Syntax` (`SyntaxPerl`, as `regexp.Compile`, the default, or
+`SyntaxPOSIX`, as `regexp.CompilePOSIX`) and `Longest`. A compiled regexp
+does not record whether it was compiled as Perl or POSIX syntax, which differ
+in what `^`, `$` and `.` match, and the redactor needs to compile a second
+regexp from the same expression to search on after a match.
 
 ## Cost
 

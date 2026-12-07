@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -90,7 +89,16 @@ type KeyRule struct {
 
 // PatternRule finds sensitive values inside free text.
 //
-// If Regexp has capturing groups, only the text of the first group that
+// A rule is given as the text of a regular expression and the options to
+// compile it with, not as a compiled [regexp.Regexp]: [New] compiles it
+// itself, into the regexp that finds matches and into a second one, made
+// from the same parsed expression and options, that resumes a search
+// after the start of the text with the text before it as context (see
+// [Redactor.String]). A compiled Regexp does not record the syntax it was
+// compiled with (Perl or POSIX, which differ in what ^, $ and . match), so
+// the second regexp could not be made from it faithfully.
+//
+// If Pattern has capturing groups, only the text of the first group that
 // took part in the match is replaced, which keeps context such as "Bearer "
 // or "password=". Otherwise the whole match is replaced.
 //
@@ -109,19 +117,42 @@ type PatternRule struct {
 	Name string
 	// Class classifies the rule.
 	Class Class
-	// Regexp finds candidate values. It must not be nil.
-	Regexp *regexp.Regexp
+	// Pattern is the regular expression that finds candidate values, in
+	// the syntax that Syntax selects. It must not be empty.
+	Pattern string
+	// Syntax selects the syntax of Pattern: [SyntaxPerl], the default, as
+	// [regexp.Compile] reads it, or [SyntaxPOSIX], as
+	// [regexp.CompilePOSIX] does (POSIX ERE, in which ^ and $ match at
+	// line breaks too and . does not match a line break, with
+	// leftmost-longest matching).
+	Syntax Syntax
+	// Longest selects leftmost-longest matching, as
+	// [regexp.Regexp.Longest] does, instead of leftmost-first. Matching
+	// with SyntaxPOSIX is always leftmost-longest.
+	Longest bool
 	// Check, if set, receives the text that would be replaced and reports
 	// whether it really is sensitive. Use it to cut false positives, for
 	// example with a checksum.
 	Check func(text string) bool
-	// Prefilter, if set, is called with the whole input before Regexp runs.
-	// If it returns false the rule is skipped. It must return true for every
-	// input Regexp could match; its purpose is to make the common case,
+	// Prefilter, if set, is called with the whole input before Pattern
+	// runs. If it returns false the rule is skipped. It must return true for
+	// every input Pattern could match; its purpose is to make the common case,
 	// text with nothing to redact, cheap. A typical prefilter looks for a
 	// literal the regexp requires.
 	Prefilter func(s string) bool
 }
+
+// Syntax selects the syntax of a [PatternRule]'s Pattern.
+type Syntax int
+
+const (
+	// SyntaxPerl is the syntax of [regexp.Compile], with leftmost-first
+	// matching unless the rule sets Longest.
+	SyntaxPerl Syntax = iota
+	// SyntaxPOSIX is the syntax of [regexp.CompilePOSIX], with
+	// leftmost-longest matching.
+	SyntaxPOSIX
+)
 
 // Rules is the set of rules a [Redactor] applies. Start from [DefaultRules]
 // and append your own, or build a set from scratch.
@@ -169,21 +200,21 @@ func WithClasses(classes ...Class) Option {
 type Redactor struct {
 	keys     []string // normalised key names
 	patterns []PatternRule
-	// resume holds, for each pattern, the regexp that continues its
-	// search after the start of the text (see [resumeRegexp]).
-	resume  []*regexp.Regexp
-	hashKey []byte
+	// compiled and resume hold, for each pattern, the regexp that finds
+	// its matches and the one that continues a search after the start of
+	// the text (see [compileRule]).
+	compiled []*regexp.Regexp
+	resume   []*regexp.Regexp
+	hashKey  []byte
 	// maskPasswords is set if ClassSecret is enabled: URL then masks
 	// every userinfo password.
 	maskPasswords bool
 }
 
 // New builds a Redactor from rules. It returns an error if a key rule has an
-// empty name, a pattern rule has no Regexp, the hash key is empty or no
-// class is given to [WithClasses]. The rules are copied, so later changes to
-// them do not affect the Redactor. That includes each Regexp: the Redactor
-// keeps its own copy, made with the matching mode (see
-// [regexp.Regexp.Longest]) the original has when New is called.
+// empty name, a pattern rule has an empty or invalid Pattern or an unknown
+// Syntax, the hash key is empty or no class is given to [WithClasses]. The
+// rules are copied, so later changes to them do not affect the Redactor.
 func New(rules Rules, opts ...Option) (*Redactor, error) {
 	var o options
 	for _, opt := range opts {
@@ -208,20 +239,15 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 		}
 	}
 	for i, p := range rules.Patterns {
-		if p.Regexp == nil {
-			return nil, fmt.Errorf("redact: pattern rule %d (%q) has no regexp", i, p.Name)
+		// Every rule is compiled, kept or not, so an invalid one is
+		// found whatever the classes.
+		re, resume, err := compileRule(p)
+		if err != nil {
+			return nil, fmt.Errorf("redact: pattern rule %d (%q): %w", i, p.Name, err)
 		}
 		if keep(p.Class) {
-			// A shallow copy, as the deprecated Regexp.Copy made: it
-			// keeps the matching mode, and a later Longest call on the
-			// caller's Regexp does not reach it.
-			re := *p.Regexp
-			p.Regexp = &re
-			resume, err := resumeRegexp(&re)
-			if err != nil {
-				return nil, fmt.Errorf("redact: pattern rule %d (%q): %w", i, p.Name, err)
-			}
 			r.patterns = append(r.patterns, p)
+			r.compiled = append(r.compiled, re)
 			r.resume = append(r.resume, resume)
 		}
 	}
@@ -467,7 +493,7 @@ type ruleSearch struct {
 // FindAll after a match ending at from (see [Redactor.findFrom]);
 // otherwise from counts as the start of the text.
 func (rs *ruleSearch) search(from int, resume bool) ([]int, bool) {
-	re := rs.r.patterns[rs.k].Regexp
+	re := rs.r.compiled[rs.k]
 	if n := len(rs.t) - from; n <= shortSearch {
 		// Short enough to charge whole before it runs, and search
 		// faster than through a reader.
@@ -544,7 +570,7 @@ func shift(m []int, off int) []int {
 // pattern shifted by one.
 func (r *Redactor) findFrom(k int, in *meteredReader, pos int) []int {
 	if pos == 0 {
-		return r.patterns[k].Regexp.FindReaderSubmatchIndex(in)
+		return r.compiled[k].FindReaderSubmatchIndex(in)
 	}
 	_, w := utf8.DecodeLastRuneInString(in.s[:pos])
 	in.i -= w
@@ -562,7 +588,7 @@ const shortSearch = 256
 // findFromString is findFrom for a string, without a reader.
 func (r *Redactor) findFromString(k int, t string, pos int) []int {
 	if pos == 0 {
-		return r.patterns[k].Regexp.FindStringSubmatchIndex(t)
+		return r.compiled[k].FindStringSubmatchIndex(t)
 	}
 	_, w := utf8.DecodeLastRuneInString(t[:pos])
 	m := r.resume[k].FindStringSubmatchIndex(t[pos-w:])
@@ -602,38 +628,57 @@ func (r *meteredReader) ReadRune() (rune, int, error) {
 	return c, w, nil
 }
 
-// resumeRegexp returns the regexp that resumes the search of re after the
-// start of the text: "(?s:.)(re)", in the matching mode of re. Run on the
-// text from the rune before a position, its group 1 is the leftmost match
-// of re that starts at or after that position, with the rune before it as
-// context, as re would see it in the whole text. Go's regexp package
-// cannot start a search at an offset with the text before it as context,
-// and FindAll, which can, reads on to the end of the text for each match
-// without a bound on the number of matches. The pattern is parsed and
-// printed again, so text such as an unterminated \Q cannot swallow the
-// closing parenthesis.
-func resumeRegexp(re *regexp.Regexp) (*regexp.Regexp, error) {
-	tree, err := syntax.Parse(re.String(), syntax.Perl)
-	if err != nil {
-		return nil, err
+// compileRule compiles the Pattern of p, with the options p gives, into
+// the regexp that finds its matches and the regexp that resumes a search
+// after the start of the text: "(?s:.)(pattern)", in the same matching
+// mode. Run on the text from the rune before a position, the group 1 of
+// the second is the leftmost match of the first that starts at or after
+// that position, with the rune before it as context, as the first would
+// see it in the whole text. Go's regexp package cannot start a search at
+// an offset with the text before it as context, and FindAll, which can,
+// reads on to the end of the text for each match without a bound on the
+// number of matches.
+//
+// Both come from the same source: the pattern, parsed with the flags that
+// regexp.Compile or regexp.CompilePOSIX use, and the rule's matching mode.
+// The second is made from the parsed expression, printed again (in Perl
+// syntax, every flag explicit, so ^ in POSIX syntax prints as (?m:^)): a
+// POSIX pattern cannot be wrapped as text, and text such as an
+// unterminated \Q would swallow the closing parenthesis.
+func compileRule(p PatternRule) (re, resume *regexp.Regexp, err error) {
+	if p.Pattern == "" {
+		return nil, nil, errors.New("empty pattern")
 	}
-	resume, err := regexp.Compile("(?s:.)(" + tree.String() + ")")
-	if err != nil {
-		return nil, err
+	var flags syntax.Flags
+	switch p.Syntax {
+	case SyntaxPerl:
+		flags = syntax.Perl
+		re, err = regexp.Compile(p.Pattern)
+	case SyntaxPOSIX:
+		flags = syntax.POSIX
+		re, err = regexp.CompilePOSIX(p.Pattern)
+	default:
+		return nil, nil, fmt.Errorf("unknown syntax %d", p.Syntax)
 	}
-	if isLongest(re) {
+	if err != nil {
+		return nil, nil, err
+	}
+	tree, err := syntax.Parse(p.Pattern, flags)
+	if err != nil {
+		return nil, nil, err
+	}
+	resume, err = regexp.Compile("(?s:.)(" + tree.String() + ")")
+	if err != nil {
+		return nil, nil, err
+	}
+	if resume.NumSubexp() != re.NumSubexp()+1 {
+		return nil, nil, errors.New("pattern does not print back to the same groups")
+	}
+	if p.Longest || p.Syntax == SyntaxPOSIX {
+		re.Longest() // CompilePOSIX has set it already
 		resume.Longest()
 	}
-	return resume, nil
-}
-
-// isLongest reports whether re uses leftmost-longest matching (see
-// [regexp.Regexp.Longest]). The regexp package has no accessor for it, so
-// it reads the unexported field; TestResumeRegexpMode checks that the
-// field is still there and means what it did.
-func isLongest(re *regexp.Regexp) bool {
-	f := reflect.ValueOf(re).Elem().FieldByName("longest")
-	return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
+	return re, resume, nil
 }
 
 // target returns the range a match replaces: the first capturing group

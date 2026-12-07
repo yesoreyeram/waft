@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,7 +32,7 @@ func growRedactor(t testing.TB, opts ...Option) *Redactor {
 	t.Helper()
 	r, err := New(Rules{
 		Keys:     []KeyRule{{Name: "password", Class: ClassSecret}},
-		Patterns: []PatternRule{{Name: "x", Class: ClassSecret, Regexp: regexp.MustCompile(`x`)}},
+		Patterns: []PatternRule{{Name: "x", Class: ClassSecret, Pattern: `x`}},
 	}, opts...)
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +169,7 @@ func TestHeaderIdempotent(t *testing.T) {
 		t.Errorf("growing values: not idempotent")
 	}
 
-	shrink, err := New(Rules{Patterns: []PatternRule{{Name: "y", Regexp: regexp.MustCompile(`y+`)}}})
+	shrink, err := New(Rules{Patterns: []PatternRule{{Name: "y", Pattern: `y+`}}})
 	if err != nil {
 		t.Fatal(err)
 	}

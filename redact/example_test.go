@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 
 	"github.com/yesoreyeram/waft/redact"
 )
@@ -85,9 +84,9 @@ func ExampleRules() {
 	rules := redact.DefaultRules()
 	rules.Keys = append(rules.Keys, redact.KeyRule{Name: "ssn", Class: redact.ClassPII})
 	rules.Patterns = append(rules.Patterns, redact.PatternRule{
-		Name:   "internal-ticket",
-		Class:  redact.ClassSecret,
-		Regexp: regexp.MustCompile(`TKT-(\d+)`),
+		Name:    "internal-ticket",
+		Class:   redact.ClassSecret,
+		Pattern: `TKT-(\d+)`,
 	})
 	r, err := redact.New(rules)
 	if err != nil {

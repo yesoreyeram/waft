@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -137,8 +136,8 @@ func TestURLClasses(t *testing.T) {
 // name and password are checked as a whole.
 func TestURLWholeParameterEmptyValue(t *testing.T) {
 	rules := Rules{Patterns: []PatternRule{
-		{Name: "ticket", Class: ClassSecret, Regexp: regexp.MustCompile(`TKT-(\d+)=`)},
-		{Name: "pair", Class: ClassSecret, Regexp: regexp.MustCompile(`bob:open`)},
+		{Name: "ticket", Class: ClassSecret, Pattern: `TKT-(\d+)=`},
+		{Name: "pair", Class: ClassSecret, Pattern: `bob:open`},
 	}}
 	r, err := New(rules, WithClasses(ClassSecret))
 	if err != nil {
@@ -177,12 +176,12 @@ func TestURLWholeParameterEmptyValue(t *testing.T) {
 // value, and the parameter as a whole.
 func TestURLOverlappingRules(t *testing.T) {
 	rules := Rules{Patterns: []PatternRule{
-		{Name: "pair", Class: ClassPII, Regexp: regexp.MustCompile(`bob:open`)},
-		{Name: "word", Class: ClassPII, Regexp: regexp.MustCompile(`open`)},
-		{Name: "user", Class: ClassPII, Regexp: regexp.MustCompile(`^carl$`)},
-		{Name: "carl pair", Class: ClassPII, Regexp: regexp.MustCompile(`carl:shut`)},
-		{Name: "ticket", Class: ClassPII, Regexp: regexp.MustCompile(`TKT-(\d+)=`)},
-		{Name: "email", Class: ClassPII, Regexp: regexp.MustCompile(`[a-z]+@[a-z.]+`)},
+		{Name: "pair", Class: ClassPII, Pattern: `bob:open`},
+		{Name: "word", Class: ClassPII, Pattern: `open`},
+		{Name: "user", Class: ClassPII, Pattern: `^carl$`},
+		{Name: "carl pair", Class: ClassPII, Pattern: `carl:shut`},
+		{Name: "ticket", Class: ClassPII, Pattern: `TKT-(\d+)=`},
+		{Name: "email", Class: ClassPII, Pattern: `[a-z]+@[a-z.]+`},
 	}}
 	// Without secret rules, passwords are masked only on a match.
 	r, err := New(rules, WithClasses(ClassPII))
@@ -222,9 +221,9 @@ func TestURLOverlappingRules(t *testing.T) {
 // with that part.
 func TestURLCoverageFromSpans(t *testing.T) {
 	rules := Rules{Patterns: []PatternRule{
-		{Name: "pair", Class: ClassPII, Regexp: regexp.MustCompile(`\[redacted\]hunter2:hunter2:`)},
-		{Name: "param", Class: ClassPII, Regexp: regexp.MustCompile(`\[redacted\]hunter2=hunter2=`)},
-		{Name: "word", Class: ClassPII, Regexp: regexp.MustCompile(`secret`)},
+		{Name: "pair", Class: ClassPII, Pattern: `\[redacted\]hunter2:hunter2:`},
+		{Name: "param", Class: ClassPII, Pattern: `\[redacted\]hunter2=hunter2=`},
+		{Name: "word", Class: ClassPII, Pattern: `secret`},
 	}}
 	for _, opts := range [][]Option{{WithClasses(ClassPII)}, {WithClasses(ClassPII), WithHashKey([]byte("k"))}} {
 		r, err := New(rules, opts...)
@@ -261,9 +260,9 @@ func TestURLCoverageFromSpans(t *testing.T) {
 // place of a part can then make a new match with its neighbour.
 func maskRules(t testing.TB, extra []string, opts ...Option) *Redactor {
 	t.Helper()
-	rules := Rules{Patterns: []PatternRule{{Name: "open", Class: ClassPII, Regexp: regexp.MustCompile(`open`)}}}
+	rules := Rules{Patterns: []PatternRule{{Name: "open", Class: ClassPII, Pattern: `open`}}}
 	for i, e := range extra {
-		rules.Patterns = append(rules.Patterns, PatternRule{Name: "extra" + string(rune('a'+i)), Class: ClassPII, Regexp: regexp.MustCompile(e)})
+		rules.Patterns = append(rules.Patterns, PatternRule{Name: "extra" + string(rune('a'+i)), Class: ClassPII, Pattern: e})
 	}
 	// PII only: a password is masked only if a rule covers it.
 	r, err := New(rules, append([]Option{WithClasses(ClassPII)}, opts...)...)
@@ -350,7 +349,7 @@ func FuzzURLIdempotent(f *testing.F) {
 		rs = append(rs, maskRules(f, set), maskRules(f, set, WithHashKey([]byte("k"))))
 		rules := DefaultRules()
 		for _, e := range append(set, `open`) {
-			rules.Patterns = append(rules.Patterns, PatternRule{Name: e, Class: ClassPII, Regexp: regexp.MustCompile(e)})
+			rules.Patterns = append(rules.Patterns, PatternRule{Name: e, Class: ClassPII, Pattern: e})
 		}
 		d, err := New(rules)
 		if err != nil {

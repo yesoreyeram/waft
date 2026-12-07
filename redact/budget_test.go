@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -199,7 +198,7 @@ func TestSharedTextCharged(t *testing.T) {
 	rules := DefaultRules()
 	rules.Patterns = append(rules.Patterns, PatternRule{
 		Name:      "count",
-		Regexp:    regexp.MustCompile(`never`),
+		Pattern:   `never`,
 		Prefilter: func(s string) bool { scanned.Add(int64(len(s))); return false },
 	})
 	r, err := New(rules)
@@ -255,7 +254,7 @@ func TestHeaderBounded(t *testing.T) {
 	rules := DefaultRules()
 	rules.Patterns = append(rules.Patterns, PatternRule{
 		Name:      "count",
-		Regexp:    regexp.MustCompile(`never`),
+		Pattern:   `never`,
 		Prefilter: func(s string) bool { scanned.Add(int64(len(s))); return false },
 	})
 	plain, err := New(rules)
@@ -646,8 +645,8 @@ func TestHeaderSortCharged(t *testing.T) {
 // each search was passed only when q's search came last, so one order
 // masked the whole text and the other did not.
 func TestRuleOrderIndependent(t *testing.T) {
-	k := PatternRule{Name: "k", Regexp: regexp.MustCompile(`k=(\S+)`)}
-	q := PatternRule{Name: "q", Regexp: regexp.MustCompile(`q=(\S+)`)}
+	k := PatternRule{Name: "k", Pattern: `k=(\S+)`}
+	q := PatternRule{Name: "q", Pattern: `q=(\S+)`}
 	kq, err := New(Rules{Patterns: []PatternRule{k, q}})
 	if err != nil {
 		t.Fatal(err)

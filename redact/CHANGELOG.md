@@ -9,7 +9,10 @@ All notable changes to this module are documented here. The format follows
 ### Added
 
 - `Redactor` built with `New` from explicit `Rules`: key rules, pattern rules
-  with optional `Check` and `Prefilter`, and classification tags.
+  with optional `Check` and `Prefilter`, and classification tags. A pattern
+  rule gives its regular expression as text, `Pattern`, with the options to
+  compile it with, `Syntax` (`SyntaxPerl`, the default, or `SyntaxPOSIX`) and
+  `Longest`, and `New` compiles it (see below).
 - `DefaultRules` for common secrets (bearer tokens, JWTs, API keys, PEM private
   keys, URL passwords, assignments) and personal data (email addresses, card
   numbers with a Luhn check).
@@ -285,3 +288,23 @@ All notable changes to this module are documented here. The format follows
   out on the old code; `TestSearchInTurnAsFindAll` checks the matches
   against `FindAll` for patterns with `^`, `\b`, `\B`, empty matches, both
   matching modes and invalid UTF-8.
+- **API change:** `PatternRule.Regexp *regexp.Regexp` is replaced by
+  `Pattern string`, `Syntax` (`SyntaxPerl` or `SyntaxPOSIX`) and
+  `Longest bool`, and `New` compiles the rule itself. To search on after a
+  match with the text before it as context, the redactor compiles a second
+  regexp from the same expression, and a compiled `*regexp.Regexp` does not
+  record the syntax it was compiled with. The second regexp was made by
+  reading the first one's text again as Perl syntax, so a rule compiled with
+  `regexp.MustCompilePOSIX`, in which `^` and `$` match at every line break,
+  lost that after its first match: `^token=(.*)` on twelve lines of
+  `token=abc` left the tokens from the third line on visible. Its
+  leftmost-longest mode was likewise read from an unexported field by
+  reflection, which is gone. Now both regexps come from one source: the
+  pattern, parsed with the flags `regexp.Compile` or `regexp.CompilePOSIX`
+  uses, and the rule's matching mode. An empty or invalid pattern, or an
+  unknown `Syntax`, is an error from `New`, whatever the classes kept.
+  `TestPOSIXRuleEveryLine` covers the POSIX case.
+  `TestSearchInTurnAsFindAll` compares the matches found in turn with
+  `FindAll` in both syntaxes and both matching modes, with `^`, `$`, `(?m)`,
+  `(?s)`, `\A`, `\z`, `\b`, `\B`, multi-line text, empty matches and invalid
+  UTF-8, and `FuzzSearchInTurn` does on patterns from a small grammar.

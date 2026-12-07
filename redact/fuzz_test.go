@@ -3,7 +3,6 @@ package redact
 import (
 	"log/slog"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -152,8 +151,8 @@ func FuzzString(f *testing.F) {
 	// Custom patterns that match the text of masks.
 	customRules := DefaultRules()
 	customRules.Patterns = append(customRules.Patterns,
-		PatternRule{Name: "letters", Regexp: regexp.MustCompile(`[a-z]+`)},
-		PatternRule{Name: "digits", Regexp: regexp.MustCompile(`\d+`)},
+		PatternRule{Name: "letters", Pattern: `[a-z]+`},
+		PatternRule{Name: "digits", Pattern: `\d+`},
 	)
 	custom, err := New(customRules)
 	if err != nil {
@@ -165,7 +164,7 @@ func FuzzString(f *testing.F) {
 	}
 	// A rule that matches any text in fixed-width chunks, so its matches
 	// run into the masks it wrote.
-	chunkRules := Rules{Patterns: []PatternRule{{Name: "three", Regexp: regexp.MustCompile(`.{3}`)}}}
+	chunkRules := Rules{Patterns: []PatternRule{{Name: "three", Pattern: `.{3}`}}}
 	chunks, err := New(chunkRules)
 	if err != nil {
 		f.Fatal(err)

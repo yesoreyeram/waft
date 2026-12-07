@@ -156,8 +156,8 @@ func TestStringIdempotent(t *testing.T) {
 // of a mask do not redact it again, while text glued to a mask is still
 // redacted.
 func TestCustomRulesIdempotent(t *testing.T) {
-	letters := PatternRule{Name: "letters", Regexp: regexp.MustCompile(`[a-z]+`)}
-	digits := PatternRule{Name: "digits", Regexp: regexp.MustCompile(`\d+`)}
+	letters := PatternRule{Name: "letters", Pattern: `[a-z]+`}
+	digits := PatternRule{Name: "digits", Pattern: `\d+`}
 	for _, opts := range [][]Option{nil, {WithHashKey([]byte("k"))}} {
 		for _, p := range []PatternRule{letters, digits} {
 			r, err := New(Rules{Patterns: []PatternRule{p}}, opts...)
@@ -179,7 +179,7 @@ func TestCustomRulesIdempotent(t *testing.T) {
 	// A fixed-width rule: the chunks shift when one is masked, but String
 	// runs the rules until the result is stable.
 	for _, opts := range [][]Option{nil, {WithHashKey([]byte("k"))}} {
-		r, err := New(Rules{Patterns: []PatternRule{{Name: "three", Regexp: regexp.MustCompile(`.{3}`)}}}, opts...)
+		r, err := New(Rules{Patterns: []PatternRule{{Name: "three", Pattern: `.{3}`}}}, opts...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,7 +191,7 @@ func TestCustomRulesIdempotent(t *testing.T) {
 		}
 	}
 	// A match that extends beyond a mask is still redacted.
-	r, err := New(Rules{Patterns: []PatternRule{{Name: "x", Regexp: regexp.MustCompile(`\[redacted\]\w+`)}}})
+	r, err := New(Rules{Patterns: []PatternRule{{Name: "x", Pattern: `\[redacted\]\w+`}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,18 +221,26 @@ func TestHashIdempotent(t *testing.T) {
 	}
 }
 
-func TestRegexpCopied(t *testing.T) {
-	re := regexp.MustCompile(`q|qr`)
-	longest := regexp.MustCompile(`z|zw`)
-	longest.Longest()
-	r, err := New(Rules{Patterns: []PatternRule{{Name: "x", Regexp: re}, {Name: "y", Regexp: longest}}})
+// TestMatchingModes checks that each rule is compiled with its own
+// syntax and matching mode: leftmost-first by default, leftmost-longest
+// with Longest or SyntaxPOSIX, and an unknown syntax or an empty or
+// invalid pattern is an error.
+func TestMatchingModes(t *testing.T) {
+	r, err := New(Rules{Patterns: []PatternRule{
+		{Name: "x", Pattern: `q|qr`},
+		{Name: "y", Pattern: `z|zw`, Longest: true},
+		{Name: "z", Pattern: `k|kl`, Syntax: SyntaxPOSIX},
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	re.Longest()
-	// "x" keeps leftmost-first matching; "y" keeps the Longest set before New.
-	if got, want := r.String("qr zw"), "[redacted]r [redacted]"; got != want {
+	if got, want := r.String("qr zw kl"), "[redacted]r [redacted] [redacted]"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+	for _, p := range []PatternRule{{Name: "empty"}, {Name: "bad", Pattern: `(`}, {Name: "syntax", Pattern: `a`, Syntax: 7}, {Name: "posix", Pattern: `(?i)a`, Syntax: SyntaxPOSIX}} {
+		if _, err := New(Rules{Patterns: []PatternRule{p}}); err == nil {
+			t.Errorf("%s: New accepted %+v", p.Name, p)
+		}
 	}
 }
 
@@ -275,7 +283,7 @@ func TestNewErrors(t *testing.T) {
 		want  string
 	}{
 		{"empty key", Rules{Keys: []KeyRule{{Name: "_-"}}}, nil, "key rule 0 has an empty name"},
-		{"nil regexp", Rules{Patterns: []PatternRule{{Name: "x"}}}, nil, `pattern rule 0 ("x") has no regexp`},
+		{"empty pattern", Rules{Patterns: []PatternRule{{Name: "x"}}}, nil, `pattern rule 0 ("x"): empty pattern`},
 		{"empty hash key", Rules{}, []Option{WithHashKey(nil)}, "hash key is empty"},
 		{"no classes", Rules{}, []Option{WithClasses()}, "at least one class"},
 	}
@@ -308,10 +316,10 @@ func TestCustomRules(t *testing.T) {
 	rules := DefaultRules()
 	rules.Keys = append(rules.Keys, KeyRule{Name: "ssn", Class: ClassPII})
 	rules.Patterns = append(rules.Patterns, PatternRule{
-		Name:   "ticket",
-		Class:  ClassSecret,
-		Regexp: regexp.MustCompile(`TKT-(\d+)`),
-		Check:  func(s string) bool { return s != "0" },
+		Name:    "ticket",
+		Class:   ClassSecret,
+		Pattern: `TKT-(\d+)`,
+		Check:   func(s string) bool { return s != "0" },
 	})
 	r, err := New(rules)
 	if err != nil {
@@ -324,7 +332,7 @@ func TestCustomRules(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	// Changing the rules after New must not affect the redactor.
-	rules.Patterns[len(rules.Patterns)-1].Regexp = regexp.MustCompile(`never`)
+	rules.Patterns[len(rules.Patterns)-1].Pattern = `never`
 	if got := r.String("TKT-42"); got != "TKT-[redacted]" {
 		t.Errorf("redactor changed after rules were modified: %q", got)
 	}

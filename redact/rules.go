@@ -1,7 +1,6 @@
 package redact
 
 import (
-	"regexp"
 	"strings"
 )
 
@@ -68,7 +67,7 @@ func DefaultRules() Rules {
 			{
 				Name:      "private-key",
 				Class:     ClassSecret,
-				Regexp:    regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`),
+				Pattern:   `-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`,
 				Prefilter: containsAny("PRIVATE KEY-----"),
 			},
 			{
@@ -77,32 +76,32 @@ func DefaultRules() Rules {
 				// The user name may hold complete masks, whose ':' is not the
 				// password separator, but no other '[', so an IPv6 host such
 				// as [::1] is not taken for a user name.
-				Regexp:    regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s:/?#[]|\[redacted(?::[0-9a-f]{8})?\])*:([^\s/?#]+)@`),
+				Pattern:   `[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s:/?#[]|\[redacted(?::[0-9a-f]{8})?\])*:([^\s/?#]+)@`,
 				Prefilter: containsAny("://"),
 			},
 			{
 				Name:  "assignment",
 				Class: ClassSecret,
-				Regexp: regexp.MustCompile(`(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)` +
-					`["']?[ \t]*[=:][ \t]*(?:"((?:[^"\\\n]|\\.)*\\?)"?|'((?:[^'\\\n]|\\.)*\\?)'?|((?:bearer[ \t]+)?\S+))`),
+				Pattern: `(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)` +
+					`["']?[ \t]*[=:][ \t]*(?:"((?:[^"\\\n]|\\.)*\\?)"?|'((?:[^'\\\n]|\\.)*\\?)'?|((?:bearer[ \t]+)?\S+))`,
 				Prefilter: containsAnyFold("pass", "secret", "token", "key"),
 			},
 			{
 				Name:      "bearer",
 				Class:     ClassSecret,
-				Regexp:    regexp.MustCompile(`(?i)\bbearer[ \t]+([A-Za-z0-9\-._~+/]{8,}=*)`),
+				Pattern:   `(?i)\bbearer[ \t]+([A-Za-z0-9\-._~+/]{8,}=*)`,
 				Prefilter: containsAnyFold("bearer"),
 			},
 			{
 				Name:      "jwt",
 				Class:     ClassSecret,
-				Regexp:    regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`),
+				Pattern:   `\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`,
 				Prefilter: containsAny("eyJ"),
 			},
 			{
 				Name:  "api-key",
 				Class: ClassSecret,
-				Regexp: regexp.MustCompile(`\b(?:` +
+				Pattern: `\b(?:` +
 					`(?:AKIA|ASIA)[0-9A-Z]{16}\b` + // AWS access key ID
 					`|gh[pousr]_[A-Za-z0-9]{36,}` + // GitHub token
 					`|github_pat_[A-Za-z0-9_]{22,}` + // GitHub fine-grained token
@@ -111,19 +110,19 @@ func DefaultRules() Rules {
 					`|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}` + // Stripe key
 					`|AIza[0-9A-Za-z_-]{35}` + // Google API key
 					`|sk-[A-Za-z0-9_-]{20,}` + // "sk-" style API key
-					`)`),
+					`)`,
 				Prefilter: containsAny("AKIA", "ASIA", "gh", "github_pat_", "glpat-", "xox", "k_live_", "k_test_", "AIza", "sk-"),
 			},
 			{
 				Name:      "email",
 				Class:     ClassPII,
-				Regexp:    regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`),
+				Pattern:   `[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
 				Prefilter: containsAny("@"),
 			},
 			{
 				Name:      "card",
 				Class:     ClassPII,
-				Regexp:    regexp.MustCompile(`\b\d(?:[ -]?\d){12,}\b`),
+				Pattern:   `\b\d(?:[ -]?\d){12,}\b`,
 				Check:     isCardNumber,
 				Prefilter: hasDigits(13),
 			},
