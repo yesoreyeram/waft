@@ -243,15 +243,26 @@ func (b *CircuitBreaker) State() State {
 // code [CodeCircuitOpen] without calling fn, and calls [Hooks.OnReject].
 // While the breaker is open the error carries a retry-after hint (see
 // [RetryAfterOf]) equal to the time left before probes are let through.
-// If ctx is already done, or a hook called before fn (OnStateChange for the
-// move to half-open) ends it, or ctx's deadline has passed by the breaker's
-// Clock, Execute returns ctx.Err() (or [context.DeadlineExceeded]) without
-// calling fn and without counting the call; if fn is nil it returns an
-// [ErrInvalidConfig] error. Otherwise it returns fn's error unchanged.
+// Execute checks the context first (its deadline by the breaker's Clock,
+// then ctx.Err()) and only then asks for admission, so a stopped call takes
+// no probe slot, changes no state and fires no hook. If ctx is already
+// done or past its deadline, or a hook called before fn (OnStateChange for
+// the move to half-open) ends it, Execute returns ctx.Err() (or
+// [context.DeadlineExceeded]) without calling fn and without counting the
+// call. If the breaker rejects the call but ctx ended during admission,
+// Execute returns the rejection joined with the context error and fires
+// no OnReject. If fn is nil it returns an [ErrInvalidConfig] error.
+// Otherwise it returns fn's error unchanged.
 //
-// The result of fn is classified as follows: nil is a success. An error
-// that matches [context.Canceled], or any error once ctx was canceled, is
-// ignored: the caller gave up, which says nothing about the dependency. A
+// The result of fn is classified as follows. Once ctx was canceled, or if
+// the error matches [context.Canceled], the result is ignored, even nil:
+// the caller gave up, which says nothing about the dependency, so a
+// canceled call can neither trip the breaker nor close a half-open one,
+// and its probe slot is freed. Otherwise nil is a success. A deadline
+// that passes during fn is not a cancellation: the error fn returns for it
+// is classified like any other, so a dependency too slow for its callers'
+// deadlines counts as failing ([DefaultIsFailure] counts
+// [context.DeadlineExceeded], which [faults] classifies as retryable). A
 // rejection by a component of this package ([ErrCircuitOpen],
 // [ErrBulkheadFull], [ErrRateLimited] in the chain) is ignored too: the
 // call never reached the dependency. Other errors are failures if
@@ -264,12 +275,21 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 	if fn == nil {
 		return invalidConfig("circuit breaker: fn must not be nil")
 	}
-	if err := ctx.Err(); err != nil {
+	// Clock deadline, then ctx.Err(), then admission: a stopped call takes
+	// no probe slot and moves no state (an open breaker whose OpenDuration
+	// has passed stays open, with no OnStateChange).
+	if err := contextStopNow(ctx, b.clock, 0); err != nil {
 		return err
 	}
 	gen, events, err := b.admit()
 	if err != nil {
+		// State changes made by admit happened: report them. But if ctx
+		// ended during admission, the caller stopped: return its error,
+		// with the rejection, and fire no OnReject.
 		b.emit(events)
+		if cause := contextStopNow(ctx, b.clock, 0); cause != nil {
+			return withContextErr(err, cause)
+		}
 		b.hooks.reject(Rejection{Name: b.name, Err: err})
 		return err
 	}
@@ -310,10 +330,13 @@ func isRejection(err error) bool {
 
 func (b *CircuitBreaker) classify(ctx context.Context, err error) outcome {
 	switch {
+	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled):
+		// Checked first: a call whose caller gave up proves nothing, even
+		// if fn returned nil, so it can neither trip the breaker nor
+		// close a half-open one.
+		return outcomeIgnore
 	case err == nil:
 		return outcomeSuccess
-	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
-		return outcomeIgnore
 	case isRejection(err):
 		return outcomeIgnore
 	case b.isFailure(err):

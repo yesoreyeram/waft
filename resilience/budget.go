@@ -1,11 +1,9 @@
 package resilience
 
 import (
-	"context"
 	"math"
 	"sync"
-
-	"golang.org/x/time/rate"
+	"time"
 )
 
 // Default retry budget settings, used when both Ratio and MinPerSecond of a
@@ -65,9 +63,50 @@ type RetryBudget struct {
 	balance  int64 // in budgetScale units, 0 <= balance <= capacity
 	deposit  int64
 	capacity int64
-	reserve  *rate.Limiter // nil when MinPerSecond is 0
+	reserve  *allowance // nil when MinPerSecond is 0
 	clock    Clock
 }
+
+// allowance is the MinPerSecond token bucket. Unlike the token bucket of
+// golang.org/x/time/rate it can take a token back at any time, and it never moves its refill time
+// backwards, so a clock read out of order cannot credit time twice.
+type allowance struct {
+	rate   float64 // tokens per second
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func (a *allowance) advance(now time.Time) {
+	if a.last.IsZero() {
+		a.last = now
+	}
+	if now.After(a.last) {
+		a.tokens = min(a.burst, a.tokens+now.Sub(a.last).Seconds()*a.rate)
+		a.last = now
+	}
+}
+
+func (a *allowance) take(now time.Time) bool {
+	a.advance(now)
+	if a.tokens < 1 {
+		return false
+	}
+	a.tokens--
+	return true
+}
+
+func (a *allowance) giveBack() { a.tokens = min(a.burst, a.tokens+1) }
+
+// retryToken records where [RetryBudget.allowRetry] took a retry from, so
+// that it can be given back.
+type retryToken int8
+
+const (
+	tokenNone    retryToken = iota // denied: nothing taken
+	tokenBanked                    // from the banked balance
+	tokenReserve                   // from the MinPerSecond allowance
+)
 
 // NewRetryBudget validates cfg and returns a budget. The error has code
 // [CodeInvalidConfig].
@@ -95,8 +134,8 @@ func NewRetryBudget(cfg RetryBudgetConfig) (*RetryBudget, error) {
 		clock:    clockOrSystem(cfg.Clock),
 	}
 	if cfg.MinPerSecond > 0 {
-		burst := max(1, int(math.Ceil(cfg.MinPerSecond)))
-		b.reserve = rate.NewLimiter(rate.Limit(cfg.MinPerSecond), burst)
+		burst := max(1, math.Ceil(cfg.MinPerSecond))
+		b.reserve = &allowance{rate: cfg.MinPerSecond, burst: burst, tokens: burst}
 	}
 	return b, nil
 }
@@ -109,33 +148,63 @@ func (b *RetryBudget) RecordRequest() {
 	b.mu.Unlock()
 }
 
-// recordRequest is RecordRequest for [Retry]: it deposits only if ctx is
-// still live once the lock is held, so a call abandoned while waiting for
-// the lock earns nothing.
-func (b *RetryBudget) recordRequest(ctx context.Context) {
+// recordRequest is RecordRequest for [Retry]: it deposits only if live
+// reports true once the lock is held, so a call abandoned while waiting
+// for the lock earns nothing. It returns the units deposited, for
+// unrecordRequest.
+func (b *RetryBudget) recordRequest(live func() bool) int64 {
 	b.mu.Lock()
-	if ctx.Err() == nil {
-		b.balance = min(b.balance+b.deposit, b.capacity)
+	defer b.mu.Unlock()
+	if !live() {
+		return 0
 	}
+	added := min(b.deposit, b.capacity-b.balance)
+	b.balance += added
+	return added
+}
+
+// unrecordRequest takes back a deposit of recordRequest whose call stopped
+// before its first attempt. Tokens already spent are not taken back, so
+// the budget can only become stricter.
+func (b *RetryBudget) unrecordRequest(units int64) {
+	b.mu.Lock()
+	b.balance -= min(units, b.balance)
 	b.mu.Unlock()
 }
 
 // AllowRetry takes one token and reports whether a retry is allowed.
 // [Retry] calls it before each retry.
 func (b *RetryBudget) AllowRetry() bool {
+	return b.allowRetry() != tokenNone
+}
+
+// allowRetry is AllowRetry, reporting where the token came from.
+func (b *RetryBudget) allowRetry() retryToken {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.balance >= budgetScale {
 		b.balance -= budgetScale
-		return true
+		return tokenBanked
 	}
-	if b.reserve == nil {
-		return false
+	// Read the clock and decide in one critical section, so the
+	// allowance sees time in order.
+	if b.reserve != nil && b.reserve.take(b.clock.Now()) {
+		return tokenReserve
 	}
-	// Read the clock and decide in one critical section: rate.Limiter
-	// rewinds its refill time when called with an older timestamp, so
-	// out-of-order calls would credit elapsed time twice.
-	return b.reserve.AllowN(b.clock.Now(), 1)
+	return tokenNone
+}
+
+// giveBack returns a token taken by allowRetry for a retry that did not
+// happen (the context stopped it first).
+func (b *RetryBudget) giveBack(t retryToken) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch t {
+	case tokenBanked:
+		b.balance = min(b.balance+budgetScale, b.capacity)
+	case tokenReserve:
+		b.reserve.giveBack()
+	}
 }
 
 // Available returns the number of whole retries banked from earlier

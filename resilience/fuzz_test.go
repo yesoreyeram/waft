@@ -190,7 +190,7 @@ func FuzzRetryBudget(f *testing.F) {
 		// The clock never moves, so the allowance gives at most its burst.
 		allowance := int64(0)
 		if b.reserve != nil {
-			allowance = int64(b.reserve.Burst())
+			allowance = int64(b.reserve.burst)
 		}
 		if allowed > earned/budgetScale+allowance {
 			t.Fatalf("allowed %d > earned %d + allowance %d", allowed, earned/budgetScale, allowance)
