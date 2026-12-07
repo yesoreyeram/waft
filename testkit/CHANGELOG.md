@@ -22,3 +22,5 @@ All notable changes to this module are documented here. The format follows [Keep
 - `cassette`: a replayed response always has a non-nil `Header`, as a real transport's does, so a caller can add headers to a response recorded without any.
 - `cassette`: a replay cancelled while it waited for another replay reports the cancellation, not a mismatch, even if that other replay used its interaction.
 - `cassette`: a recorded or replayed response body fails with the request context's error once the context is done, as a real transport's body does. `golden`: a name must be a clean, slash-separated relative path (no `.` or `..` elements, empty elements, trailing slash or backslash), so each golden file has exactly one name and `Path` always names the file the assertion reads.
+- `cassette`: record mode forwards a rewindable body (`GetBody`) only when the caller's request had one, so net/http retries the same requests on a broken reused connection as it would without the recorder.
+- `cassette`: `Parse` rejects cassettes that encoding/json would silently change: bytes that are not valid UTF-8 and `\u` escapes of unpaired UTF-16 surrogates, which it would decode as U+FFFD.

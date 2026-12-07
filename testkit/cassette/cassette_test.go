@@ -1239,3 +1239,78 @@ func TestParseRejectsInjectableStatusAndCodings(t *testing.T) {
 		t.Errorf("Parse(tab in status, chunked) = %v", err)
 	}
 }
+
+func TestRecordKeepsRewindability(t *testing.T) {
+	// net/http retries a request on a broken reused connection only if it
+	// can rewind the body, so recording must offer GetBody exactly when
+	// the caller did.
+	var hadGetBody bool
+	next := funcTransport(func(r *http.Request) (*http.Response, error) {
+		hadGetBody = r.GetBody != nil
+		if r.GetBody != nil {
+			b, err := r.GetBody()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := io.ReadAll(b)
+			if string(got) != "payload" {
+				t.Errorf("GetBody = %q", got)
+			}
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rewindable := range []bool{false, true} {
+		req, err := http.NewRequest("PUT", "http://x", io.NopCloser(strings.NewReader("payload")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rewindable {
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("payload")), nil }
+		}
+		resp, err := rec.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if hadGetBody != rewindable {
+			t.Errorf("caller GetBody %v: forwarded GetBody %v", rewindable, hadGetBody)
+		}
+	}
+}
+
+func TestParseRejectsTextJSONWouldChange(t *testing.T) {
+	interaction := func(body string) string {
+		return `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"` + hash(nil) + `"},"response":{"status_code":200,"body":"` + body + `"}}]}`
+	}
+	for name, data := range map[string]string{
+		"invalid UTF-8":       interaction("a\xffb"),
+		"lone high surrogate": interaction(`a\ud800b`),
+		"lone low surrogate":  interaction(`a\udc00b`),
+		"high then non-low":   interaction(`\ud800A`),
+		"high at end":         interaction(`\ud800`),
+		"invalid in header":   `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","header":{"X":["\ud800"]},"body_sha256":"` + hash(nil) + `"},"response":{"status_code":200}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(data)); err == nil {
+				t.Error("Parse accepted text that encoding/json would replace with U+FFFD")
+			}
+		})
+	}
+	for name, body := range map[string]string{
+		"surrogate pair":    `😀`,
+		"escaped backslash": `\\ud800`,
+		"escaped quote":     `\"😀`,
+		"replacement char":  `�`,
+		"non-ASCII":         "café",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(interaction(body))); err != nil {
+				t.Errorf("Parse = %v", err)
+			}
+		})
+	}
+}

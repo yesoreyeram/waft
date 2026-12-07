@@ -271,7 +271,12 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	out := req.Clone(req.Context())
 	if req.Body != nil && req.Body != http.NoBody {
 		out.Body = io.NopCloser(bytes.NewReader(body))
-		out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		// Offer a rewind only where the caller did: net/http retries a
+		// request on a broken reused connection only if it can rewind the
+		// body, so adding GetBody would change which requests are retried.
+		if req.GetBody != nil {
+			out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		}
 	}
 	resp, err := t.next.RoundTrip(out)
 	if err != nil {
@@ -485,6 +490,9 @@ type Response struct {
 // that disagree with their body are errors. An empty request digest is
 // filled in from the request body (see [Request.BodySHA256]).
 func Parse(data []byte) (*Cassette, error) {
+	if err := checkJSONText(data); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var c Cassette
@@ -559,6 +567,53 @@ func checkText(in Interaction) error {
 		}
 	}
 	return nil
+}
+
+// checkJSONText rejects text that encoding/json would silently change:
+// bytes that are not valid UTF-8, and \u escapes of unpaired UTF-16
+// surrogates, both of which it decodes as U+FFFD. A cassette holding
+// either would replay different bytes from those written in it.
+func checkJSONText(data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("cassette is not valid UTF-8")
+	}
+	inString := false
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '"':
+			inString = !inString
+		case c == '\\' && inString:
+			if i+1 < len(data) && data[i+1] == 'u' {
+				r, ok := hexRune(data, i+2)
+				switch {
+				case !ok:
+					// malformed: left to the JSON decoder
+				case r >= 0xd800 && r < 0xdc00:
+					lo, ok := rune(0), false
+					if i+7 < len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
+						lo, ok = hexRune(data, i+8)
+					}
+					if !ok || lo < 0xdc00 || lo > 0xdfff {
+						return errors.New("cassette holds an unpaired UTF-16 surrogate escape")
+					}
+					i += 6 // the low surrogate's escape
+				case r >= 0xdc00 && r <= 0xdfff:
+					return errors.New("cassette holds an unpaired UTF-16 surrogate escape")
+				}
+			}
+			i++ // skip the escaped character
+		}
+	}
+	return nil
+}
+
+// hexRune decodes the four hex digits at data[i:].
+func hexRune(data []byte, i int) (rune, bool) {
+	if i+4 > len(data) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(data[i:i+4]), 16, 32)
+	return rune(n), err == nil
 }
 
 // requestDigest returns the digest replay matches a request body against.
