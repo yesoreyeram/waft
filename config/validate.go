@@ -65,71 +65,112 @@ func (e *Errors) Addf(path, format string, args ...any) {
 // becoming prefix.path, or prefix[i] when the path starts with "[". Nest
 // looks for them through wrapped errors and every error of a join (such as
 // [errors.Join] or fmt.Errorf with several %w), so each problem is
-// recorded; the text of a wrapper around field errors is dropped. An
-// error that exposes field errors only through its own As method keeps
-// their paths too, but As can expose only one value of each type, so
-// multi-error types should implement Unwrap() []error. Any
+// recorded; the text of a wrapper around field errors is dropped. Field
+// errors an error exposes through its own As method are recorded with
+// their paths too, alongside those its Unwrap reaches (each once), but As
+// can expose only one value of each type, so multi-error types should
+// implement Unwrap() []error. A non-nil err always records at least one
+// problem: if nothing else is found, its text under prefix. Any
 // other error is recorded with path prefix. A nil err records nothing, so
 // the result of a part's Validate can be passed directly:
 //
 //	errs.Nest("http", c.HTTP.Validate())
 func (e *Errors) Nest(prefix string, err error) {
+	if err == nil || isNilFieldError(err) {
+		return
+	}
 	if !hasFieldErrors(err) {
-		if err != nil {
-			e.Add(prefix, err.Error())
-		}
+		e.Add(prefix, err.Error())
 		return
 	}
 	switch x := err.(type) {
 	case *Errors:
-		if x != nil {
-			for _, fe := range x.list {
-				e.Add(joinPath(prefix, fe.Path), fe.Message)
-			}
+		for _, fe := range x.list {
+			e.Add(joinPath(prefix, fe.Path), fe.Message)
 		}
+		return
 	case *FieldError:
-		if x != nil {
-			e.Add(joinPath(prefix, x.Path), x.Message)
-		}
+		e.Add(joinPath(prefix, x.Path), x.Message)
+		return
 	case FieldError:
 		e.Add(joinPath(prefix, x.Path), x.Message)
+		return
+	}
+	before := len(e.list)
+	// Field errors the error's own As method exposes, which wrapping
+	// alone would not reveal, such as those of a multi-error type.
+	if a, ok := err.(interface{ As(any) bool }); ok {
+		e.nestAs(prefix, a)
+	}
+	fromAs := len(e.list)
+	switch x := err.(type) {
 	case interface{ Unwrap() []error }:
 		for _, inner := range x.Unwrap() {
 			e.Nest(prefix, inner)
 		}
 	case interface{ Unwrap() error }:
 		e.Nest(prefix, x.Unwrap())
-	default:
-		// An error whose As method finds field errors, such as a
-		// multi-error type without Unwrap() []error. As yields at most
-		// one value of each type, so the field errors it exposes are
-		// recorded with their paths; implement Unwrap() []error to
-		// expose several of one type.
-		e.nestFound(prefix, err)
+	}
+	e.dropRepeats(before, fromAs)
+	if len(e.list) == before {
+		// Never let a non-nil error record nothing, which would let an
+		// invalid configuration pass.
+		e.Add(prefix, err.Error())
 	}
 }
 
-// nestFound records under prefix the field errors that errors.As finds in
-// err, or err's text if As finds only nil pointers.
-func (e *Errors) nestFound(prefix string, err error) {
-	before := len(e.list)
+// nestAs records under prefix the field errors that a's own As method
+// yields. As yields at most one value of each type.
+func (e *Errors) nestAs(prefix string, a interface{ As(any) bool }) {
 	var many *Errors
-	if errors.As(err, &many) && many != nil {
+	if a.As(&many) && many != nil {
 		for _, fe := range many.list {
 			e.Add(joinPath(prefix, fe.Path), fe.Message)
 		}
 	}
 	var onePtr *FieldError
-	if errors.As(err, &onePtr) && onePtr != nil {
+	if a.As(&onePtr) && onePtr != nil {
 		e.Add(joinPath(prefix, onePtr.Path), onePtr.Message)
 	}
 	var one FieldError
-	if errors.As(err, &one) && (onePtr == nil || one != *onePtr) {
+	if a.As(&one) && (onePtr == nil || one != *onePtr) {
 		e.Add(joinPath(prefix, one.Path), one.Message)
 	}
-	if len(e.list) == before {
-		e.Add(prefix, err.Error())
+}
+
+// dropRepeats removes from e.list[mid:] each entry that repeats one in
+// e.list[from:mid], once per repeat, so field errors that an As method
+// exposes and that wrapping also reaches are recorded once.
+func (e *Errors) dropRepeats(from, mid int) {
+	if mid == from || mid == len(e.list) {
+		return
 	}
+	seen := map[FieldError]int{}
+	for _, fe := range e.list[from:mid] {
+		seen[fe]++
+	}
+	kept := e.list[:mid]
+	for _, fe := range e.list[mid:] {
+		if seen[fe] > 0 {
+			seen[fe]--
+			continue
+		}
+		kept = append(kept, fe)
+	}
+	clear(e.list[len(kept):])
+	e.list = kept
+}
+
+// isNilFieldError reports whether err is a nil *Errors or *FieldError,
+// which hold no problems.
+func isNilFieldError(err error) bool {
+	switch x := err.(type) {
+	case *Errors:
+		return x == nil
+	case *FieldError:
+		return x == nil
+	}
+	return false
 }
 
 // hasFieldErrors reports whether err is or wraps a field error.

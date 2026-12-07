@@ -187,3 +187,81 @@ func TestErrorsNestFoundThroughAs(t *testing.T) {
 		})
 	}
 }
+
+// asAndUnwrap exposes field errors through As and also wraps a cause.
+type asAndUnwrap struct {
+	inner *Errors
+	cause error
+}
+
+func (a asAndUnwrap) Error() string { return "invalid" }
+func (a asAndUnwrap) Unwrap() error { return a.cause }
+
+func (a asAndUnwrap) As(target any) bool {
+	if p, ok := target.(**Errors); ok {
+		*p = a.inner
+		return true
+	}
+	return false
+}
+
+// asSelfAndUnwrap's As yields the same *Errors its Unwrap returns.
+type asSelfAndUnwrap struct{ inner *Errors }
+
+func (a asSelfAndUnwrap) Error() string { return a.inner.Error() }
+func (a asSelfAndUnwrap) Unwrap() error { return a.inner }
+
+func (a asSelfAndUnwrap) As(target any) bool {
+	if p, ok := target.(**Errors); ok {
+		*p = a.inner
+		return true
+	}
+	return false
+}
+
+// unwrapsToNil exposes field errors only through As, and unwraps to nil.
+type unwrapsToNil struct{ fe FieldError }
+
+func (u unwrapsToNil) Error() string { return "bad config" }
+func (u unwrapsToNil) Unwrap() error { return nil }
+
+func (u unwrapsToNil) As(target any) bool {
+	if p, ok := target.(*FieldError); ok {
+		*p = u.fe
+		return true
+	}
+	return false
+}
+
+func TestErrorsNestAsAndUnwrap(t *testing.T) {
+	var inner Errors
+	inner.Add("addr", "must not be empty")
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"nil cause", asAndUnwrap{&inner, nil}, []string{"http.addr: must not be empty"}},
+		{"plain cause", asAndUnwrap{&inner, errors.New("boom")}, []string{"http.addr: must not be empty", "http: boom"}},
+		{"field cause", asAndUnwrap{&inner, FieldError{"port", "out of range"}}, []string{"http.addr: must not be empty", "http.port: out of range"}},
+		{"same through both", asSelfAndUnwrap{&inner}, []string{"http.addr: must not be empty"}},
+		{"As exposes nil only", asAndUnwrap{nil, FieldError{"port", "bad"}}, []string{"http.port: bad"}},
+		{"value only, nil cause", unwrapsToNil{FieldError{"tls", "bad"}}, []string{"http.tls: bad"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs Errors
+			errs.Nest("http", tt.err)
+			var got []string
+			for _, fe := range errs.Fields() {
+				got = append(got, fe.Error())
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+			if errs.Err() == nil {
+				t.Error("a non-nil validation error left Err() nil")
+			}
+		})
+	}
+}
