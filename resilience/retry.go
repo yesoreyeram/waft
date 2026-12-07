@@ -204,9 +204,13 @@ func NewRetryPolicy(cfg RetryConfig) (*RetryPolicy, error) {
 // the budget's lock is held, and taken back if the context stops the call
 // before its first attempt; a retry token is given back if the context
 // stops the retry after the token was taken (during the budget decision,
-// the [Hooks.OnRetry] hook, the wait, or the check before the attempt).
+// the [Hooks.OnRetry] hook, the wait, or the check before the attempt), and
+// if a hook or the Clock panics before the retry's attempt starts.
 // OnRetry announces a wait; if the context ends during it, no attempt
-// follows. The wait's timer is stopped when the context ends.
+// follows. Hooks are user code that can take time: after OnRetry the
+// context is checked again, including whether the wait still ends before
+// the deadline, before the wait starts. The wait's timer is stopped when
+// the context ends.
 //
 // A panic in fn is not recovered; it propagates to the caller. Retry
 // returns an [ErrInvalidConfig] error if p or fn is nil.
@@ -214,13 +218,17 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 	if p == nil || fn == nil {
 		return invalidConfig("retry: policy and fn must not be nil")
 	}
+	// The budget token of the coming retry is held in a reservation from
+	// the budget decision until its attempt starts. Every other exit,
+	// including a panic in a hook or the Clock, gives it back.
+	var hold budgetReservation
+	defer hold.release()
 	var last error
-	held := tokenNone // budget token taken for the coming attempt
 	for attempt := 1; ; attempt++ {
-		if err := p.beforeAttempt(ctx, attempt, last, held); err != nil {
+		if err := p.beforeAttempt(ctx, attempt, last); err != nil {
 			return err
 		}
-		held = tokenNone // spent: the attempt happens
+		hold.commit() // the attempt starts: the retry spent its token
 		// Nothing between beforeAttempt's final ctx check and fn can block
 		// or call out: p.call only derives the attempt context.
 		err := p.call(ctx, fn)
@@ -251,24 +259,26 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 			return giveUp(ErrRetriesExhausted, err,
 				fmt.Sprintf("%d attempts", attempt), nil)
 		}
+		stopped := func(cause error) error {
+			return giveUp(ErrRetriesExhausted, err,
+				fmt.Sprintf("stopped by the context after %d attempts; next delay %v", attempt, delay), cause)
+		}
 		// 2. The next wait must end before the deadline. Checked before
 		// the budget, so no retry is spent on a wait that cannot finish.
 		if cause := contextStopNow(ctx, p.clock, delay); cause != nil {
-			return giveUp(ErrRetriesExhausted, err,
-				fmt.Sprintf("stopped by the context after %d attempts; next delay %v", attempt, delay), cause)
+			return stopped(cause)
 		}
 		allowed := true
 		if p.budget != nil {
-			held = p.budget.allowRetry()
-			allowed = held != tokenNone
+			hold = p.budget.reserveRetry()
+			allowed = hold.held()
 		}
 		// 3. The allowance may block on the shared budget and reads its
 		// clock: check again before acting on it or firing a hook. A
-		// retry stopped here does not happen, so its token goes back.
+		// retry stopped here does not happen; the deferred release gives
+		// its token back.
 		if cause := contextStopNow(ctx, p.clock, delay); cause != nil {
-			p.giveBack(held)
-			return giveUp(ErrRetriesExhausted, err,
-				fmt.Sprintf("stopped by the context after %d attempts; next delay %v", attempt, delay), cause)
+			return stopped(cause)
 		}
 		if !allowed {
 			rejected := giveUp(ErrRetryBudgetExhausted, err,
@@ -277,10 +287,14 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 			return rejected
 		}
 		p.hooks.retry(RetryEvent{Name: p.name, Attempt: attempt, Delay: delay, Err: err})
+		// 4. OnRetry is user code: it may have taken time or ended ctx.
+		// Check again that the wait still fits before starting it.
+		if cause := contextStopNow(ctx, p.clock, delay); cause != nil {
+			return stopped(cause)
+		}
 		if serr := p.clock.Sleep(ctx, delay); serr != nil {
 			// The wait was cut short (its timer is stopped by the Clock):
-			// the retry does not happen, so its token goes back.
-			p.giveBack(held)
+			// the retry does not happen; its token goes back.
 			return giveUp(ErrRetriesExhausted, err,
 				fmt.Sprintf("context done after %d attempts", attempt), serr)
 		}
@@ -291,11 +305,11 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 // the context check, so that check is the last thing before fn. Steps that
 // can block or call out (the shared budget's lock, the Clock) come first;
 // a context that ends during them is always seen. last is the previous
-// attempt's error, nil before the first attempt; held is the budget token
-// taken for this attempt. If the context stops the call here, the budget
-// gets back what was taken for the attempt (held, and the first attempt's
-// deposit), so a stopped call neither earns nor spends budget.
-func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error, held retryToken) error {
+// attempt's error, nil before the first attempt. Before the first attempt
+// it deposits the call's request in the budget, in a reservation that is
+// taken back on every exit but the attempt starting (a stop by the
+// context, or a panic in the Clock), so a stopped call earns nothing.
+func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error) error {
 	stop := func(reason string, cause error) error {
 		if last == nil {
 			return cause
@@ -303,30 +317,21 @@ func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error
 		return giveUp(ErrRetriesExhausted, last,
 			fmt.Sprintf("%s after %d attempts", reason, attempt-1), cause)
 	}
-	var deposited int64
+	var deposit depositReservation
+	defer deposit.release()
 	if attempt == 1 && p.budget != nil {
 		// May block on the shared budget. Deposits only if, once its lock
 		// is held, the deadline (by the policy's clock) has not passed and
 		// ctx is not done.
-		deposited = p.budget.recordRequest(func() bool { return contextStopNow(ctx, p.clock, 0) == nil })
+		deposit = p.budget.reserveRequest(func() bool { return contextStopNow(ctx, p.clock, 0) == nil })
 	}
 	// Never start an attempt after the deadline, read with the policy's
 	// clock, even if ctx is not done yet; contextStop checks ctx last.
 	if cause := contextStopNow(ctx, p.clock, 0); cause != nil {
-		if p.budget != nil {
-			p.budget.unrecordRequest(deposited)
-		}
-		p.giveBack(held)
 		return stop("stopped by the context", cause)
 	}
+	deposit.commit()
 	return nil
-}
-
-// giveBack returns a budget token taken for a retry that did not happen.
-func (p *RetryPolicy) giveBack(t retryToken) {
-	if p.budget != nil && t != tokenNone {
-		p.budget.giveBack(t)
-	}
 }
 
 // withContextErr returns err with the context error cerr in its chain: err

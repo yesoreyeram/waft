@@ -217,12 +217,17 @@ func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	}
 	// The wait fits: reserve, in the same critical section as the check,
 	// so no other caller can change the bucket in between.
-	r := lim.ReserveN(now, 1)
-	d = r.DelayFrom(now)
-	due := now.Add(d)
+	res := &waitReservation{l: l, key: key, e: e, r: lim.ReserveN(now, 1)}
+	d = res.r.DelayFrom(now)
+	res.due = now.Add(d)
+	// The reservation is held until it is granted or cancelled. If the
+	// Clock panics (in Sleep or Now), the deferred release cancels it, so
+	// the token is never lost.
+	defer res.release()
 	l.mu.Unlock()
 	err := l.clock.Sleep(ctx, d)
 	l.mu.Lock()
+	res.locked = true
 	now = l.clock.Now()
 	if err == nil {
 		// The wait finished, but ctx may have ended at the same moment, or
@@ -230,31 +235,68 @@ func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 		err = contextStop(ctx, now, 0)
 	}
 	if err == nil {
+		res.commit()
 		l.mu.Unlock()
 		return nil
 	}
-	// Give the token back. CancelAt gives nothing back once its time is
-	// past the token's due time, so cancel as of the due time when that is
-	// safe: the key is still tracked by this entry and no one used it after
-	// the due time, so its bucket has not seen a later time.
+	d = res.cancel(now)
+	l.mu.Unlock()
+	return l.reject(key, d, err)
+}
+
+// waitReservation is a token reserved by [KeyedLimiter.Wait] while it
+// waits. It is granted (commit) or given back (cancel or release) exactly
+// once.
+type waitReservation struct {
+	l      *KeyedLimiter
+	key    string
+	e      *limiterEntry
+	r      *rate.Reservation
+	due    time.Time
+	locked bool // l.mu is held by Wait
+	done   bool
+}
+
+func (w *waitReservation) commit() { w.done = true }
+
+// cancel gives the token back at now and returns the wait a new caller
+// sees for the key. The caller holds l.mu.
+func (w *waitReservation) cancel(now time.Time) time.Duration {
+	w.done = true
+	l := w.l
+	// CancelAt gives nothing back once its time is past the token's due
+	// time, so cancel as of the due time when that is safe: the key is
+	// still tracked by this entry and no one used it after the due time,
+	// so its bucket has not seen a later time.
 	at := now
-	cur, tracked := l.keys[key]
-	if tracked && cur.Value.(*limiterEntry) == e && !due.After(now) && !e.lastUsed.After(due) {
-		at = due
+	cur, tracked := l.keys[w.key]
+	if tracked && cur.Value.(*limiterEntry) == w.e && !w.due.After(now) && !w.e.lastUsed.After(w.due) {
+		at = w.due
 	}
-	r.CancelAt(at)
-	if at.After(e.lastUsed) {
-		e.lastUsed = at
+	w.r.CancelAt(at)
+	if at.After(w.e.lastUsed) {
+		w.e.lastUsed = at
 	}
 	// The hint is the wait a new caller would see now: that of the key's
 	// current bucket (the reservation's own slot is stale once cancelled),
 	// or none if the key was forgotten meanwhile.
-	d = 0
-	if tracked {
-		d = l.delay(cur.Value.(*limiterEntry).limiter, now)
+	if !tracked {
+		return 0
 	}
-	l.mu.Unlock()
-	return l.reject(key, d, err)
+	return l.delay(cur.Value.(*limiterEntry).limiter, now)
+}
+
+// release cancels the reservation if it was neither granted nor cancelled:
+// Wait is unwinding from a panic in the Clock.
+func (w *waitReservation) release() {
+	if w.done {
+		return
+	}
+	if !w.locked {
+		w.l.mu.Lock()
+	}
+	defer w.l.mu.Unlock()
+	w.cancel(w.l.clock.Now())
 }
 
 // delay returns how long until lim has a whole token at now, without

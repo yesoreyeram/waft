@@ -85,12 +85,12 @@ func FuzzBreaker(f *testing.F) {
 				b.mu.Lock()
 				wasOpen := b.state == StateOpen && fc.Now().Before(b.openUntil)
 				b.mu.Unlock()
-				gen, _, err := b.admit()
+				p, _, err := b.admit(context.Background())
 				if err == nil {
 					if wasOpen {
 						t.Fatalf("op %d: open breaker admitted a call", i)
 					}
-					inflight = append(inflight, call{gen})
+					inflight = append(inflight, call{p.gen})
 				} else if !errors.Is(err, ErrCircuitOpen) {
 					t.Fatalf("op %d: admit error %v", i, err)
 				}

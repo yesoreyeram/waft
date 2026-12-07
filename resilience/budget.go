@@ -148,28 +148,39 @@ func (b *RetryBudget) RecordRequest() {
 	b.mu.Unlock()
 }
 
-// recordRequest is RecordRequest for [Retry]: it deposits only if live
+// depositReservation is a request deposited by [Retry] before its first
+// attempt. Unless committed (the attempt starts), release takes the
+// deposit back, so a call that stops first earns nothing. Tokens spent
+// meanwhile are not taken back, so the budget can only become stricter.
+type depositReservation struct {
+	b     *RetryBudget
+	units int64
+}
+
+// reserveRequest is RecordRequest for [Retry]: it deposits only if live
 // reports true once the lock is held, so a call abandoned while waiting
-// for the lock earns nothing. It returns the units deposited, for
-// unrecordRequest.
-func (b *RetryBudget) recordRequest(live func() bool) int64 {
+// for the lock earns nothing.
+func (b *RetryBudget) reserveRequest(live func() bool) depositReservation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !live() {
-		return 0
+		return depositReservation{}
 	}
 	added := min(b.deposit, b.capacity-b.balance)
 	b.balance += added
-	return added
+	return depositReservation{b: b, units: added}
 }
 
-// unrecordRequest takes back a deposit of recordRequest whose call stopped
-// before its first attempt. Tokens already spent are not taken back, so
-// the budget can only become stricter.
-func (b *RetryBudget) unrecordRequest(units int64) {
-	b.mu.Lock()
-	b.balance -= min(units, b.balance)
-	b.mu.Unlock()
+func (r *depositReservation) commit() { r.units = 0 }
+
+func (r *depositReservation) release() {
+	if r.b == nil || r.units == 0 {
+		return
+	}
+	r.b.mu.Lock()
+	r.b.balance -= min(r.units, r.b.balance)
+	r.b.mu.Unlock()
+	r.units = 0
 }
 
 // AllowRetry takes one token and reports whether a retry is allowed.
@@ -194,17 +205,38 @@ func (b *RetryBudget) allowRetry() retryToken {
 	return tokenNone
 }
 
-// giveBack returns a token taken by allowRetry for a retry that did not
-// happen (the context stopped it first).
-func (b *RetryBudget) giveBack(t retryToken) {
+// budgetReservation is a retry token taken for a retry by [Retry]. Unless
+// committed (the retry's attempt starts), release gives it back, so a
+// retry that does not happen spends nothing.
+type budgetReservation struct {
+	b *RetryBudget
+	t retryToken
+}
+
+// reserveRetry is AllowRetry, holding the token in a reservation; held
+// reports false if the retry is denied.
+func (b *RetryBudget) reserveRetry() budgetReservation {
+	return budgetReservation{b: b, t: b.allowRetry()}
+}
+
+func (r *budgetReservation) held() bool { return r.t != tokenNone }
+
+func (r *budgetReservation) commit() { r.t = tokenNone }
+
+func (r *budgetReservation) release() {
+	if r.b == nil || r.t == tokenNone {
+		return
+	}
+	b := r.b
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	switch t {
+	switch r.t {
 	case tokenBanked:
 		b.balance = min(b.balance+budgetScale, b.capacity)
 	case tokenReserve:
 		b.reserve.giveBack()
 	}
+	b.mu.Unlock()
+	r.t = tokenNone
 }
 
 // Available returns the number of whole retries banked from earlier

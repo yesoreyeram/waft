@@ -114,6 +114,24 @@ func TestKeyedLimiterWaitGrantAfterSleepPastDeadline(t *testing.T) {
 	}
 }
 
+// A Clock that panics while Wait holds a reservation must not leak the
+// token: the panic propagates and the reservation is cancelled.
+func TestKeyedLimiterWaitClockPanicReleasesToken(t *testing.T) {
+	l, fc := newTestLimiter(t, KeyedLimiterConfig{Rate: 1})
+	if err := l.Allow("k"); err != nil {
+		t.Fatal(err)
+	}
+	fc.onSleep = func(time.Duration) { panic(hookPanic) }
+	if pv := catch(func() { _ = l.Wait(context.Background(), "k") }); pv != hookPanic {
+		t.Fatalf("panic %v, want %v", pv, hookPanic)
+	}
+	fc.onSleep = nil
+	fc.Advance(time.Second)
+	if err := l.Allow("k"); err != nil {
+		t.Fatalf("the panicking Wait kept its token: %v", err)
+	}
+}
+
 // The breaker must not call fn once its Clock is past ctx's deadline.
 func TestBreakerExecutePastClockDeadline(t *testing.T) {
 	fc := testkit.NewFakeClock(time.Now())

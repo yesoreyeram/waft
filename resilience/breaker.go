@@ -243,16 +243,18 @@ func (b *CircuitBreaker) State() State {
 // code [CodeCircuitOpen] without calling fn, and calls [Hooks.OnReject].
 // While the breaker is open the error carries a retry-after hint (see
 // [RetryAfterOf]) equal to the time left before probes are let through.
-// Execute checks the context first (its deadline by the breaker's Clock,
-// then ctx.Err()) and only then asks for admission, so a stopped call takes
-// no probe slot, changes no state and fires no hook. If ctx is already
-// done or past its deadline, or a hook called before fn (OnStateChange for
-// the move to half-open) ends it, Execute returns ctx.Err() (or
+// Admission checks the context (its deadline by the breaker's Clock, then
+// ctx.Err()) under the breaker's lock, after reading the clock and before
+// any state change or probe reservation, so a stopped call takes no probe
+// slot, changes no state and fires no hook, even if ctx ended while it
+// waited for the lock. If ctx is done or past its deadline at admission,
+// or after a hook called before fn (OnStateChange for the move to
+// half-open, which may also take time), Execute returns ctx.Err() (or
 // [context.DeadlineExceeded]) without calling fn and without counting the
-// call. If the breaker rejects the call but ctx ended during admission,
-// Execute returns the rejection joined with the context error and fires
-// no OnReject. If fn is nil it returns an [ErrInvalidConfig] error.
-// Otherwise it returns fn's error unchanged.
+// call. An admitted call holds its probe slot until its outcome is
+// recorded; every other exit, including a panic in a hook, frees it. If fn
+// is nil it returns an [ErrInvalidConfig] error. Otherwise it returns fn's
+// error unchanged.
 //
 // The result of fn is classified as follows. Once ctx was canceled, or if
 // the error matches [context.Canceled], the result is ignored, even nil:
@@ -275,51 +277,62 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 	if fn == nil {
 		return invalidConfig("circuit breaker: fn must not be nil")
 	}
-	// Clock deadline, then ctx.Err(), then admission: a stopped call takes
-	// no probe slot and moves no state (an open breaker whose OpenDuration
-	// has passed stays open, with no OnStateChange).
-	if err := contextStopNow(ctx, b.clock, 0); err != nil {
-		return err
-	}
-	gen, events, err := b.admit()
+	p, events, err := b.admit(ctx)
 	if err != nil {
-		// State changes made by admit happened: report them. But if ctx
-		// ended during admission, the caller stopped: return its error,
-		// with the rejection, and fire no OnReject.
+		// A rejection (or a stop by ctx, which moved no state and leaves
+		// events empty). Report the state changes admission made first.
 		b.emit(events)
-		if cause := contextStopNow(ctx, b.clock, 0); cause != nil {
-			return withContextErr(err, cause)
+		if !errors.Is(err, ErrCircuitOpen) {
+			return err
 		}
 		b.hooks.reject(Rejection{Name: b.name, Err: err})
 		return err
 	}
-	ran, done := false, false
-	defer func() {
-		if done {
-			return
-		}
-		// fn, IsFailure or a hook panicked. Release the call: a panic
-		// in fn is a failure; one before fn ran frees the probe slot.
-		o := outcomeIgnore
-		if ran {
-			o = outcomeFailure
-		}
-		b.emit(b.record(gen, o))
-	}()
+	// The call holds an admission (and, half-open, a probe slot) until its
+	// outcome is recorded. The deferred release frees it on every other
+	// exit, including a panic in a hook, IsFailure or the Clock; a panic
+	// in fn counts as a failure.
+	defer p.release()
 	b.emit(events)
+	// Hooks are user code: they may have taken time or ended ctx. Check
+	// again (clock deadline, then ctx.Err()) before calling fn.
 	if cerr := contextStopNow(ctx, b.clock, 0); cerr != nil {
-		// A hook cancelled ctx, or ctx's deadline passed (by ctx or by the
-		// breaker's Clock) during admission or a hook. Do not call fn; the
-		// deferred release frees the probe.
 		return cerr
 	}
-	ran = true
+	p.started()
 	err = fn(ctx)
-	o := b.classify(ctx, err)
-	events = b.record(gen, o)
-	done = true
-	b.emit(events)
+	b.emit(p.finish(b.classify(ctx, err)))
 	return err
+}
+
+// admission is a call let through by the breaker, holding its half-open
+// probe slot if any, until its outcome is recorded.
+type admission struct {
+	b       *CircuitBreaker
+	gen     uint64
+	ran     bool // fn was called
+	settled bool // the outcome was recorded
+}
+
+func (p *admission) started() { p.ran = true }
+
+// finish records outcome o and returns the state changes to report.
+func (p *admission) finish(o outcome) []StateChange {
+	p.settled = true
+	return p.b.record(p.gen, o)
+}
+
+// release records the call if it was not recorded: as a failure if fn ran
+// (it panicked), otherwise as ignored, which frees the probe slot.
+func (p *admission) release() {
+	if p.settled {
+		return
+	}
+	o := outcomeIgnore
+	if p.ran {
+		o = outcomeFailure
+	}
+	p.b.emit(p.finish(o))
 }
 
 // isRejection reports whether err is a rejection by a component of this
@@ -346,28 +359,35 @@ func (b *CircuitBreaker) classify(ctx context.Context, err error) outcome {
 	}
 }
 
-// admit decides whether a call may go through. It returns the generation
-// the call belongs to and the state changes to report.
-func (b *CircuitBreaker) admit() (uint64, []StateChange, error) {
+// admit decides whether a call may go through. It checks ctx (deadline by
+// the breaker's clock, read under the lock, then ctx.Err()) under the same
+// lock as the decision, before any state change or probe reservation, so
+// a call whose context ended while it waited for the lock or read the
+// clock changes nothing and returns the context error. Otherwise it
+// returns the admission, or a rejection, and the state changes to report.
+func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.clock.Now()
+	if cerr := contextStop(ctx, now, 0); cerr != nil {
+		return nil, nil, cerr
+	}
 	var events []StateChange
 	if b.state == StateOpen {
 		if left := b.openUntil.Sub(now); left > 0 {
-			return 0, nil, WithRetryAfter(ErrCircuitOpen.WithDetail(
+			return nil, nil, WithRetryAfter(ErrCircuitOpen.WithDetail(
 				fmt.Sprintf("circuit %q open for another %v", b.name, left)), left)
 		}
 		events = append(events, b.setState(StateHalfOpen, now))
 	}
 	if b.state == StateHalfOpen {
 		if b.admitted >= b.probes {
-			return 0, events, ErrCircuitOpen.WithDetail(
+			return nil, events, ErrCircuitOpen.WithDetail(
 				fmt.Sprintf("circuit %q half-open, all %d probes in flight", b.name, b.probes))
 		}
 		b.admitted++
 	}
-	return b.gen, events, nil
+	return &admission{b: b, gen: b.gen}, events, nil
 }
 
 // record applies the outcome of a call admitted in generation gen and
