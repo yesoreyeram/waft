@@ -6,9 +6,12 @@ import (
 	"github.com/yesoreyeram/waft/faults"
 )
 
-// Error codes returned by this package. Every error the package returns is
-// a [*faults.Error] with one of these codes; read it with [faults.CodeOf].
-// Codes are part of the public contract and never change meaning.
+// Error codes of this package. Every refusal by the policy is a
+// [*faults.Error] with one of these codes; read it with [faults.CodeOf].
+// Errors that are not refusals, such as network or TLS failures, come
+// unchanged from net, crypto/tls or net/http (see the package
+// documentation). Codes are part of the public contract and never change
+// meaning.
 const (
 	// CodePolicyInvalid: [New] was given an invalid [Policy]. Category
 	// invalid.

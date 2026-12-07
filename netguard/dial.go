@@ -20,6 +20,11 @@ import (
 // and the others are tried in turn.
 //
 // network must be "tcp", "tcp4" or "tcp6".
+//
+// Refusals before dialing are returned as a [*faults.Error]. A refusal by
+// the Control hook is wrapped by package net in a [*net.OpError]; read it
+// with faults.CodeOf or faults.As. Other failures are package net's own
+// errors.
 func (g *Guard) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
 	case "tcp", "tcp4", "tcp6":

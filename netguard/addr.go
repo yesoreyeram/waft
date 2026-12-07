@@ -86,11 +86,21 @@ var (
 // metadata endpoints, and IPv6 outside 2000::/3. IPv4-mapped IPv6
 // addresses are checked as the IPv4 address they map to; NAT64
 // (64:ff9b::/96) and 6to4 (2002::/16) addresses are blocked when the IPv4
-// address they embed is blocked. [Policy.AllowedPrefixes] lifts the block
-// for addresses it covers, except for cloud metadata endpoints, 0.0.0.0/8
-// and ::, which stay blocked, also when they are embedded in an IPv6
+// address they embed is blocked.
+//
+// [Policy.AllowedPrefixes] lifts the block for addresses a prefix
+// contains; for an IPv4-mapped address, an IPv4 prefix that contains the
+// mapped IPv4 address also counts. For NAT64 and 6to4 addresses only a
+// prefix containing the IPv6 address counts. Fixed blocks are never
+// lifted: the cloud metadata and platform endpoints 169.254.169.254,
+// 169.254.170.2, 169.254.169.253, 100.100.100.200, 168.63.129.16,
+// fd00:ec2::254 and fd00:ec2::23, the range 0.0.0.0/8 and the address ::,
+// including when one of these IPv4 addresses is embedded in an IPv6
 // address (IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 including
-// local-use 64:ff9b:1::/48, 6to4, or a Teredo server or client address).
+// every RFC 6052 position in local-use 64:ff9b:1::/48, 6to4, or a Teredo
+// server or client address).
+//
+// CheckAddr returns only nil or a [*faults.Error], never a wrapped error.
 //
 // The error detail names the address without its zone, which is
 // caller-supplied text.

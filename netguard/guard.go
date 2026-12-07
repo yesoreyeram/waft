@@ -47,11 +47,18 @@ type Policy struct {
 	// each connection goes to is still checked (see [Guard.CheckAddr]).
 	Allow []string
 
-	// AllowedPrefixes lifts the address block for these ranges, for
-	// example "10.20.0.0/16" for an on-premises service. Prefixes must be
-	// in canonical form (no host bits set) and not /0. Cloud metadata
-	// endpoints, 0.0.0.0/8 and :: stay blocked. At most
-	// [MaxAllowedPrefixes].
+	// AllowedPrefixes lifts the address block for addresses these ranges
+	// contain, for example "10.20.0.0/16" for an on-premises service.
+	// Prefixes must be in canonical form (no host bits set) and not /0.
+	// At most [MaxAllowedPrefixes].
+	//
+	// Some blocks cannot be lifted by any prefix: the cloud metadata and
+	// platform endpoints listed in [Guard.CheckAddr], 0.0.0.0/8 and ::,
+	// also when embedded in an IPv6 address. An IPv4 prefix also covers
+	// the IPv4-mapped form (::ffff:a.b.c.d) of its addresses, but not
+	// other IPv6 forms: a NAT64 or 6to4 address whose embedded IPv4
+	// address is blocked is allowed only by a prefix that contains the
+	// IPv6 address itself.
 	AllowedPrefixes []netip.Prefix
 
 	// MaxRedirects is the maximum number of redirects
@@ -163,6 +170,10 @@ func New(p Policy, opts ...Option) (*Guard, error) {
 		}
 		if r.host.addr.IsValid() {
 			if reason := g.classify(r.host.addr); reason != "" {
+				if fixedReason(r.host.addr) != "" {
+					return nil, errorf(CodePolicyInvalid,
+						"allow rule %d: address is always blocked (%s); no policy can allow it", i, reason)
+				}
 				return nil, errorf(CodePolicyInvalid,
 					"allow rule %d: address is blocked (%s); add it to AllowedPrefixes if it must be reachable", i, reason)
 			}

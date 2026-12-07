@@ -37,9 +37,11 @@ The round tripper checks the URL of every request, including each redirect hop a
 
 Every connection is checked in the dialer's `ControlContext` hook, after DNS resolution and immediately before `connect(2)`, on the address actually connected to. A name that resolves, or rebinds, to an internal address is refused. When a name has several addresses, blocked ones fail and the others are tried.
 
-Blocked: loopback, RFC 1918 and unique local private ranges, carrier-grade NAT `100.64.0.0/10`, link-local, unspecified `0.0.0.0/8` and `::`, multicast, broadcast and reserved, documentation and benchmarking ranges, IETF protocol assignments, Teredo, IPv4-compatible and IPv4-translated IPv6, local-use NAT64, IPv6 outside `2000::/3`, and cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `169.254.169.253`, `100.100.100.200`, `168.63.129.16`, `fd00:ec2::254`, `fd00:ec2::23`). IPv4-mapped IPv6 addresses are checked as their IPv4 address; NAT64 `64:ff9b::/96` and 6to4 `2002::/16` addresses are blocked when the IPv4 address they embed is.
+Blocked: loopback, RFC 1918 and unique local private ranges, carrier-grade NAT `100.64.0.0/10`, link-local, unspecified `0.0.0.0/8` and `::`, multicast, broadcast and reserved, documentation and benchmarking ranges, IETF protocol assignments, Teredo, IPv4-compatible and IPv4-translated IPv6, local-use NAT64, IPv6 outside `2000::/3`, and cloud metadata and platform endpoints (`169.254.169.254`, `169.254.170.2`, `169.254.169.253`, `100.100.100.200`, `168.63.129.16`, `fd00:ec2::254`, `fd00:ec2::23`). IPv4-mapped IPv6 addresses are checked as their IPv4 address; NAT64 `64:ff9b::/96` and 6to4 `2002::/16` addresses are blocked when the IPv4 address they embed is.
 
-`AllowedPrefixes` opts specific ranges back in, for example `10.20.0.0/16` for an on-premises service or `127.0.0.0/8` in tests. Cloud metadata endpoints, `0.0.0.0/8` and `::` stay blocked whatever `AllowedPrefixes` says, also when embedded in an IPv6 address: IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 (`64:ff9b::/96`, and every RFC 6052 position in local-use `64:ff9b:1::/48`), 6to4, and Teredo server or (de-obfuscated) client addresses.
+`AllowedPrefixes` opts specific ranges back in, for example `10.20.0.0/16` for an on-premises service or `127.0.0.0/8` in tests. A prefix lifts the block for the addresses it contains; an IPv4 prefix also covers the IPv4-mapped form (`::ffff:a.b.c.d`) of its addresses, but a NAT64 or 6to4 address that embeds a blocked IPv4 address is allowed only by a prefix containing the IPv6 address itself.
+
+Fixed blocks cannot be lifted by any setting: the cloud metadata and platform endpoints listed above, `0.0.0.0/8` and `::`, also when one of these IPv4 addresses is embedded in an IPv6 address (IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 `64:ff9b::/96`, every RFC 6052 position in local-use `64:ff9b:1::/48`, 6to4, and Teredo server or de-obfuscated client addresses). An allow rule naming such an address makes `New` fail.
 
 ### Base transport
 
@@ -57,7 +59,13 @@ Through a proxy, the target URL is still checked against the allow list, but the
 
 ## Errors
 
-Every error is a `*faults.Error`. Details name only the scheme, host, port or IP address (without any zone), never user information, paths, queries, fragments, rule text or the proxy URL.
+Every refusal by the policy is a `*faults.Error` with one of the codes below. Details name only the scheme, host, port or IP address (without any zone), never user information, paths, queries, fragments, rule text or the proxy URL.
+
+- `New`, `Guard.Transport`, `Guard.CheckURL`, `Guard.CheckAddr` and `Guard.CheckRedirect` return only such errors, unwrapped.
+- `Guard.DialContext` returns them unwrapped when it refuses before dialing. A refusal by the dialer's Control hook reaches you wrapped in a `*net.OpError`. Other failures, such as DNS errors, refused connections, timeouts and context cancellation, are `net`'s own errors.
+- The round tripper returns refusals unwrapped and passes on every other error of the wrapped `*http.Transport` (network, TLS, protocol, context) unchanged. `http.Client` wraps all of them in a `*url.Error`.
+
+Use `faults.CodeOf` and `faults.As`, which see through wrapping. A code of `internal.unknown` or `context.*` means the error is not a refusal.
 
 | Code | Category | Meaning |
 | --- | --- | --- |

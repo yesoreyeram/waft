@@ -1,13 +1,16 @@
 package netguard
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -246,7 +249,10 @@ func TestCheckAddr(t *testing.T) {
 		{"64:ff9b:1::1", true, true},
 		{"2002:808:808::1", false, false},
 		{"2002:7f00:1::1", true, true},
-		{"2002:a14:101::1", true, false}, // 6to4 of 10.20.1.1, the IPv6 range is allowed
+		{"2002:a14:101::1", true, false},  // 6to4 of 10.20.1.1, the IPv6 range is allowed
+		{"::ffff:10.20.1.1", true, false}, // IPv4-mapped: the IPv4 prefix counts
+		{"64:ff9b::a14:101", true, true},  // NAT64 of 10.20.1.1: the IPv4 prefix does not count
+		{"2002:a15:101::1", true, true},   // 6to4 of 10.21.1.1, outside both prefixes
 		{"2002:a9fe:a9fe::1", true, true},
 		{"2001:0:4136:e378:8000:63bf:3fff:fdd2", true, true},
 		{"2001:db8::1", true, true},
@@ -624,5 +630,120 @@ func TestOversizedAuthorityRejectedFirst(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if perCall := (after.TotalAlloc - before.TotalAlloc) / (2 * runs); perCall > 4<<10 {
 		t.Fatalf("%d bytes allocated per refusal", perCall)
+	}
+}
+
+// TestNewAdviceForBlockedRules checks that New suggests AllowedPrefixes
+// only for blocks that a prefix can lift.
+func TestNewAdviceForBlockedRules(t *testing.T) {
+	everything := []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("168.63.0.0/16"), netip.MustParsePrefix("fd00::/8"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+	}
+	for _, rule := range []string{
+		"http://169.254.169.254", "http://0.0.0.1", "http://168.63.129.16",
+		"http://[fd00:ec2::254]", "http://[64:ff9b::a9fe:a9fe]",
+	} {
+		for _, prefixes := range [][]netip.Prefix{nil, everything} {
+			_, err := New(Policy{Allow: []string{rule}, AllowedPrefixes: prefixes})
+			wantCode(t, err, CodePolicyInvalid)
+			if fe, _ := faults.As(err); strings.Contains(fe.Detail, "AllowedPrefixes") || !strings.Contains(fe.Detail, "no policy can allow it") {
+				t.Errorf("%s: misleading advice: %s", rule, fe.Detail)
+			}
+		}
+	}
+	_, err := New(Policy{Allow: []string{"http://10.0.0.1"}})
+	if fe, _ := faults.As(err); fe == nil || !strings.Contains(fe.Detail, "add it to AllowedPrefixes") {
+		t.Fatalf("liftable block: %v", err)
+	}
+	// Following that advice works.
+	if _, err := New(Policy{Allow: []string{"http://10.0.0.1"}, AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// directFault checks that err is a *faults.Error itself, not wrapped, with
+// a code of this package and the category the README lists.
+func directFault(t testing.TB, err error) {
+	t.Helper()
+	fe, ok := err.(*faults.Error)
+	if !ok {
+		t.Fatalf("%T is not a *faults.Error: %v", err, err)
+	}
+	want := faults.Policy
+	if fe.Code == CodePolicyInvalid || fe.Code == CodeTransportInvalid {
+		want = faults.Invalid
+	}
+	if !slices.Contains(Codes(), fe.Code) || fe.Category != want {
+		t.Fatalf("unexpected code or category: %v (%s)", fe, fe.Category)
+	}
+}
+
+// TestDocumentedErrorTypes checks the error guarantees in the package
+// documentation on every path a test can reach.
+func TestDocumentedErrorTypes(t *testing.T) {
+	g := mustNew(t, Policy{Allow: []string{"https://api.example.com", "http://localhost:1"}})
+	ctx := t.Context()
+
+	// New, Transport, CheckURL, CheckAddr and CheckRedirect: unwrapped.
+	for _, p := range []Policy{
+		{Allow: []string{"ftp://x"}}, {Allow: []string{"http://10.0.0.1"}}, {MaxRedirects: -5},
+		{Proxy: "http://%zz"}, {Proxy: "http://proxy.example"}, {DialTimeout: -1},
+		{AllowedPrefixes: []netip.Prefix{{}}}, {TLS: TLSPolicy{MinVersion: 1}},
+	} {
+		_, err := New(p)
+		directFault(t, err)
+	}
+	for _, base := range []*http.Transport{
+		{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		{DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, nil }},
+		{TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{"x": nil}},
+	} {
+		_, err := g.Transport(base)
+		directFault(t, err)
+	}
+	for _, raw := range []string{
+		"ftp://api.example.com/", "https://evil.example/", "http://api.example.com/", "https://api.example.com:1/",
+		"https://u@api.example.com/", "https://127.0.0.1/", "https://127.1/", "https:opaque",
+	} {
+		directFault(t, g.CheckURL(mustParse(t, raw)))
+	}
+	directFault(t, g.CheckURL(nil))
+	directFault(t, g.CheckAddr(netip.MustParseAddr("169.254.169.254")))
+	directFault(t, g.CheckAddr(netip.Addr{}))
+	prev := newRequest(t, mustParse(t, "https://api.example.com/"))
+	directFault(t, g.CheckRedirect(newRequest(t, mustParse(t, "https://evil.example/")), []*http.Request{prev}))
+	directFault(t, g.CheckRedirect(nil, []*http.Request{prev}))
+	directFault(t, g.CheckRedirect(prev, make([]*http.Request, DefaultMaxRedirects+1)))
+
+	// DialContext: refusals before dialing are unwrapped.
+	for _, tt := range [][2]string{{"udp", "x:1"}, {"tcp", "nope"}, {"tcp", "evil.example:443"}, {"tcp", "10.0.0.1:443"}} {
+		_, err := g.DialContext(ctx, tt[0], tt[1])
+		directFault(t, err)
+	}
+	// A refusal by the Control hook is wrapped by package net.
+	_, err := g.DialContext(ctx, "tcp", "localhost:1")
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || faults.CodeOf(err) != CodeAddressBlocked {
+		t.Fatalf("control refusal: %T %v", err, err)
+	}
+	if _, direct := err.(*faults.Error); direct {
+		t.Fatal("control refusal unexpectedly unwrapped; update the documentation")
+	}
+	// Other dial failures are net's own errors, not refusals.
+	open := mustNew(t, Policy{Allow: []string{"http://127.0.0.1:1"}, AllowedPrefixes: loopback})
+	_, err = open.DialContext(ctx, "tcp", "127.0.0.1:1")
+	if err == nil {
+		t.Skip("something listens on 127.0.0.1:1")
+	}
+	if _, ok := faults.As(err); ok || faults.CodeOf(err) != faults.CodeUnknown {
+		t.Fatalf("connection failure classified as a refusal: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = open.DialContext(canceled, "tcp", "127.0.0.1:1")
+	if _, ok := faults.As(err); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled dial: %v", err)
 	}
 }

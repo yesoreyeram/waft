@@ -122,7 +122,9 @@ type guardedTransport struct {
 }
 
 // RoundTrip implements [http.RoundTripper]. Like any RoundTripper, it
-// closes the request body, also when the request is refused.
+// closes the request body, also when the request is refused. A refusal
+// is a [*faults.Error]; any other error comes from the wrapped
+// [*http.Transport] unchanged.
 func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, newError(CodeURLInvalid, "nil request")

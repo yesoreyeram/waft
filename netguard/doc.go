@@ -24,7 +24,9 @@
 //     not loopback, private, link-local, cloud metadata or otherwise
 //     internal ([Guard.CheckAddr]). The check runs in the dialer's Control
 //     hook on the address actually connected to, so DNS rebinding cannot
-//     slip past it. [Policy.AllowedPrefixes] opts specific ranges back in.
+//     slip past it. [Policy.AllowedPrefixes] opts specific ranges back in,
+//     except cloud metadata and platform endpoints, 0.0.0.0/8 and ::,
+//     which no policy can allow.
 //   - Redirects are limited in number and may not downgrade from https to
 //     http ([Guard.CheckRedirect]).
 //   - TLS has a minimum version (TLS 1.2 by default), optional custom
@@ -33,11 +35,26 @@
 //
 // # Errors
 //
-// Every error is a [github.com/yesoreyeram/waft/faults.Error] with one of
-// the codes listed by [Codes]. Error details name only the scheme, host,
-// port or IP address, never user information, paths, queries or
-// fragments. Note that [http.Client] wraps transport errors in a
-// [*url.Error] whose text includes the request URL (without its password);
-// log the error code, or the error found with faults.As, when URLs may
-// carry secrets.
+// Every refusal by the policy is a [*faults.Error] with one of the codes
+// listed by [Codes]. Which errors a function can return:
+//
+//   - [New], [Guard.Transport], [Guard.CheckURL], [Guard.CheckAddr] and
+//     [Guard.CheckRedirect] return only such errors, never wrapped.
+//   - [Guard.DialContext] returns them unwrapped when it refuses before
+//     dialing. A refusal by the Control hook, after resolution, reaches
+//     the caller wrapped by package net (in a [*net.OpError]). Other
+//     failures, such as DNS errors, refused connections, timeouts and
+//     context cancellation, are package net's own errors.
+//   - The round tripper from [Guard.Transport] returns refusals
+//     unwrapped and passes on every other error of the wrapped
+//     [*http.Transport] (network, TLS, protocol, context) unchanged.
+//     [http.Client] then wraps all of them in a [*url.Error].
+//
+// Read errors with faults.CodeOf and faults.As, which see through
+// wrapping; a code of "internal.unknown" or "context.*" means the error
+// is not a refusal. Error details name only the scheme, host, port or IP
+// address, never user information, paths, queries or fragments. The text
+// of a [*url.Error] includes the request URL (without its password); log
+// the error code, or the error found with faults.As, when URLs may carry
+// secrets.
 package netguard

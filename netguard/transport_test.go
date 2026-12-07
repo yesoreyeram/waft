@@ -656,3 +656,30 @@ func TestRoundTripRequestTargetLimit(t *testing.T) {
 		t.Fatal("oversized request reached the server")
 	}
 }
+
+// TestRoundTripErrorTypes checks the round tripper's documented errors:
+// refusals are unwrapped *faults.Error values, other failures come from
+// the wrapped transport unchanged.
+func TestRoundTripErrorTypes(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(hello))
+	quiet(srv)
+	srv.StartTLS()
+	defer srv.Close()
+	g := mustNew(t, Policy{Allow: []string{srv.URL}, AllowedPrefixes: loopback})
+	rt, err := g.Transport(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.(*guardedTransport).CloseIdleConnections()
+
+	_, err = rt.RoundTrip(newRequest(t, mustParse(t, "https://evil.example/")))
+	directFault(t, err)
+	// No roots for the test certificate: a TLS failure, not a refusal.
+	_, err = rt.RoundTrip(newRequest(t, mustParse(t, srv.URL)))
+	if err == nil {
+		t.Fatal("want a certificate error")
+	}
+	if _, ok := faults.As(err); ok {
+		t.Fatalf("TLS failure classified as a refusal: %v", err)
+	}
+}
