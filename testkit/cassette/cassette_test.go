@@ -1314,3 +1314,59 @@ func TestParseRejectsTextJSONWouldChange(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordRewindFailsAsTheCallersDoes(t *testing.T) {
+	// A caller's GetBody that fails must fail the forwarded rewind too, so
+	// net/http gives up on a retry as it would without the recorder; a
+	// successful one is closed, and the recorded bytes are sent.
+	errRewind := errors.New("cannot rewind")
+	var rewindErr error
+	var rewound string
+	next := funcTransport(func(r *http.Request) (*http.Response, error) {
+		b, err := r.GetBody()
+		rewindErr = err
+		if err == nil {
+			got, _ := io.ReadAll(b)
+			rewound = string(got)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+	rec, err := New(Options{Path: filepath.Join(t.TempDir(), "c.json"), Mode: Record, Transport: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fails := range []bool{true, false} {
+		closed := false
+		req, err := http.NewRequest("PUT", "http://x", io.NopCloser(strings.NewReader("payload")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.GetBody = func() (io.ReadCloser, error) {
+			if fails {
+				return nil, errRewind
+			}
+			return closeRecorder{strings.NewReader("other"), &closed}, nil
+		}
+		resp, err := rec.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		switch {
+		case fails && !errors.Is(rewindErr, errRewind):
+			t.Errorf("forwarded GetBody error = %v, want the caller's", rewindErr)
+		case !fails && (rewindErr != nil || rewound != "payload" || !closed):
+			t.Errorf("forwarded GetBody = %q, %v (caller's body closed: %v), want the recorded body", rewound, rewindErr, closed)
+		}
+	}
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed *bool
+}
+
+func (c closeRecorder) Close() error {
+	*c.closed = true
+	return nil
+}

@@ -271,11 +271,23 @@ func (t *Transport) record(req *http.Request, body []byte) (*http.Response, erro
 	out := req.Clone(req.Context())
 	if req.Body != nil && req.Body != http.NoBody {
 		out.Body = io.NopCloser(bytes.NewReader(body))
-		// Offer a rewind only where the caller did: net/http retries a
-		// request on a broken reused connection only if it can rewind the
-		// body, so adding GetBody would change which requests are retried.
-		if req.GetBody != nil {
-			out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		// Offer a rewind only where the caller did, and only when the
+		// caller's own rewind succeeds: net/http retries a request on a
+		// broken reused connection only if it can rewind the body, so the
+		// recorder must not change which requests are retried. The bytes
+		// sent are those read and recorded; the caller's fresh body is
+		// closed unread.
+		if getBody := req.GetBody; getBody != nil {
+			out.GetBody = func() (io.ReadCloser, error) {
+				rc, err := getBody()
+				if err != nil {
+					return nil, err
+				}
+				if rc != nil {
+					rc.Close()
+				}
+				return io.NopCloser(bytes.NewReader(body)), nil
+			}
 		}
 	}
 	resp, err := t.next.RoundTrip(out)
