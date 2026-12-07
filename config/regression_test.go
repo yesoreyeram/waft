@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -424,5 +425,60 @@ func TestDecodeCheckStopsAtProblemCap(t *testing.T) {
 	}
 	if used := maxVisits - c.budget; used > 2*maxProblems {
 		t.Errorf("the check went on after the cap: %d visits", used)
+	}
+}
+
+func TestErrorsNestBounded(t *testing.T) {
+	fields := func(err error) []FieldError {
+		var errs Errors
+		errs.Nest("http", err)
+		return errs.Fields()
+	}
+	truncated := FieldError{"http", errNestTruncated}
+
+	// Shared joins: 17 distinct errors that reach one field error 2^16
+	// ways.
+	var shared error = FieldError{"port", "bad"}
+	for range 16 {
+		shared = errors.Join(shared, shared)
+	}
+	got := fields(shared)
+	if len(got) != maxNestProblems+1 || got[maxNestProblems] != truncated {
+		t.Errorf("shared joins: got %d problems, want %d ending with the truncation", len(got), maxNestProblems+1)
+	}
+
+	// Far more sharing finishes quickly too.
+	for range 48 {
+		shared = errors.Join(shared, shared)
+	}
+	start := time.Now()
+	if got := fields(shared); got[len(got)-1] != truncated {
+		t.Errorf("64 levels of shared joins: last problem %v", got[len(got)-1])
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("64 levels of shared joins took %v", d)
+	}
+
+	// A chain built by err = errors.Join(err, e) records every error
+	// while it fits the limits, and is truncated past them.
+	chain := func(n int) error {
+		var err error
+		for i := range n {
+			err = errors.Join(err, FieldError{fmt.Sprint(i), "bad"})
+		}
+		return err
+	}
+	if got := fields(chain(500)); len(got) != 500 || got[499] != (FieldError{"http.499", "bad"}) {
+		t.Errorf("chain of 500: got %d problems, last %v", len(got), got[len(got)-1])
+	}
+	if got := fields(chain(5000)); len(got) > maxNestProblems+1 || got[len(got)-1] != truncated {
+		t.Errorf("chain of 5000: got %d problems, last %v", len(got), got[len(got)-1])
+	}
+
+	// A truncated tree still fails validation.
+	var errs Errors
+	errs.Nest("http", shared)
+	if errs.Err() == nil {
+		t.Error("a truncated tree left Err() nil")
 	}
 }

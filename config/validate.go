@@ -1,8 +1,8 @@
 package config
 
 import (
-	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -79,7 +79,11 @@ func (e *Errors) Addf(path, format string, args ...any) {
 // least one problem: if nothing else is found, its text under prefix. A
 // nil *Errors or *FieldError passed as a non-nil error is recorded as a
 // problem too, since err != nil reports a failure to other callers. Any
-// other error is recorded with path prefix. A nil err records nothing, so
+// other error is recorded with path prefix. Nest walks err's tree once,
+// visiting at most 10,000 errors at most 1,000 deep and recording at most
+// 1,000 problems; past those limits, which a tree of shared joins can
+// reach with few distinct errors, it records "error tree too large: more
+// problems not shown" under prefix. A nil err records nothing, so
 // the result of a part's Validate can be passed directly:
 //
 //	errs.Nest("http", c.HTTP.Validate())
@@ -87,190 +91,206 @@ func (e *Errors) Nest(prefix string, err error) {
 	if err == nil {
 		return
 	}
-	if isNilFieldError(err) {
-		// A nil *Errors or *FieldError in a non-nil error is almost
-		// always a bug in a Validate method, and err != nil reports a
-		// failure to its other callers, so it is a problem here too.
-		e.Add(prefix, fmt.Sprintf("validation returned a nil %T as its error", err))
+	var n nester
+	n.walk(prefix, err, 0)
+	for _, en := range n.out {
+		e.list = append(e.list, en.fe)
+	}
+	if n.full {
+		e.Add(prefix, errNestTruncated)
+	}
+}
+
+// Nest visits each error of err's tree once for each way it is reached,
+// so it stops, recording errNestTruncated, past these limits: a tree of
+// shared joins can otherwise reach exponentially many errors.
+const (
+	maxNestVisits   = 10000 // errors visited
+	maxNestDepth    = 1000  // wrappers and joins from the root
+	maxNestProblems = 1000  // problems recorded
+)
+
+const errNestTruncated = "error tree too large: more problems not shown"
+
+// nester walks an error tree once, in post-order.
+type nester struct {
+	out    []entry
+	visits int
+	full   bool // a limit was reached: record nothing more
+}
+
+// entry is a recorded problem. field reports that it came from a field
+// error, which drops the text of the wrappers around it.
+type entry struct {
+	fe    FieldError
+	field bool
+}
+
+func (n *nester) add(path, message string, field bool) {
+	if n.full {
 		return
 	}
-	if j, ok := err.(interface{ Unwrap() []error }); ok && !hasFieldErrors(err) {
-		// Each error of a join is its own problem, even without field
-		// errors.
-		before := len(e.list)
-		for _, inner := range j.Unwrap() {
-			e.Nest(prefix, inner)
-		}
-		if len(e.list) == before {
-			e.Add(prefix, err.Error())
-		}
+	if len(n.out) >= maxNestProblems {
+		n.full = true
 		return
 	}
-	if !hasFieldErrors(err) {
-		if !e.nestWrappedJoin(prefix, err) {
-			e.Add(prefix, err.Error())
-		}
+	n.out = append(n.out, entry{FieldError{path, message}, field})
+}
+
+// walk records the problems in err under prefix.
+func (n *nester) walk(prefix string, err error, depth int) {
+	if n.full {
+		return
+	}
+	if n.visits++; n.visits > maxNestVisits || depth > maxNestDepth {
+		n.full = true
 		return
 	}
 	switch x := err.(type) {
 	case *Errors:
-		if len(x.list) == 0 {
-			// An empty *Errors is a failure to its other callers, so it
-			// must not pass here.
-			e.Add(prefix, "validation returned an empty *config.Errors as its error")
+		switch {
+		case x == nil:
+			// A nil *Errors or *FieldError in a non-nil error is almost
+			// always a bug in a Validate method, and err != nil reports
+			// a failure to its other callers, so it is a problem here
+			// too.
+			n.add(prefix, fmt.Sprintf("validation returned a nil %T as its error", err), true)
 			return
+		case len(x.list) == 0:
+			// So is an empty *Errors.
+			n.add(prefix, "validation returned an empty *config.Errors as its error", true)
 		}
 		for _, fe := range x.list {
-			e.Add(joinPath(prefix, fe.Path), fe.Message)
+			n.add(joinPath(prefix, fe.Path), fe.Message, true)
 		}
 		return
 	case *FieldError:
-		e.Add(joinPath(prefix, x.Path), x.Message)
+		if x == nil {
+			n.add(prefix, fmt.Sprintf("validation returned a nil %T as its error", err), true)
+			return
+		}
+		n.add(joinPath(prefix, x.Path), x.Message, true)
 		return
 	case FieldError:
-		e.Add(joinPath(prefix, x.Path), x.Message)
+		n.add(joinPath(prefix, x.Path), x.Message, true)
 		return
 	}
-	before := len(e.list)
+	start := len(n.out)
 	// Field errors the error's own As method exposes, which wrapping
 	// alone would not reveal, such as those of a multi-error type.
 	var whole bool
 	if a, ok := err.(interface{ As(any) bool }); ok {
-		whole = e.nestAs(prefix, a, err.Error())
+		whole = n.nestAs(prefix, a, err)
 	}
-	fromAs := len(e.list)
+	fromAs := len(n.out)
 	switch x := err.(type) {
 	case interface{ Unwrap() []error }:
+		// Each error of a join is its own problem.
 		for _, inner := range x.Unwrap() {
-			e.Nest(prefix, inner)
+			if inner != nil {
+				n.walk(prefix, inner, depth+1)
+			}
 		}
 	case interface{ Unwrap() error }:
-		e.Nest(prefix, x.Unwrap())
+		if inner := x.Unwrap(); inner != nil {
+			n.walk(prefix, inner, depth+1)
+			n.wrap(prefix, err, inner, start, fromAs)
+		}
 	default:
-		if fromAs > before && !whole {
+		if fromAs > start && !whole {
 			// As yields at most one error of each type, so an error
 			// that exposes its parts only through As may hold more
 			// problems than were recorded: keep its whole text too.
-			e.Add(prefix, err.Error())
+			n.add(prefix, err.Error(), false)
 		}
 	}
-	e.dropRepeats(before, fromAs)
-	if len(e.list) == before {
+	n.dropRepeats(start, fromAs)
+	if len(n.out) == start && !n.full {
 		// Never let a non-nil error record nothing, which would let an
 		// invalid configuration pass.
-		e.Add(prefix, err.Error())
+		n.add(prefix, err.Error(), false)
 	}
 }
 
-// nestWrappedJoin records each error of a join that err wraps through
-// single-error wrappers, such as fmt.Errorf("context: %w", errors.Join(a,
-// b)), as its own problem, and reports whether it did. The wrappers' text
-// is kept: each problem reads as the wrapper's text does, with the join's
-// text replaced by that one error's. It records nothing when the wrappers'
-// text does not end with the join's, so no text is lost.
-func (e *Errors) nestWrappedJoin(prefix string, err error) bool {
-	text := err.Error()
-	var j interface{ Unwrap() []error }
-	for inner, depth := err, 0; inner != nil && depth < maxWrapDepth; depth++ {
-		if jj, ok := inner.(interface{ Unwrap() []error }); ok {
-			j = jj
-			break
+// wrap applies the text of wrapper w to the problems its error inner
+// recorded, n.out[from:], when neither they nor what w's As exposed,
+// n.out[start:from], come from field errors: the text of a wrapper around
+// field errors is dropped. If w's text is inner's with text in front, as
+// with fmt.Errorf("ctx: %w", inner), that text goes in front of each
+// problem, so a wrapped join stays one problem per error; otherwise w's
+// whole text replaces them, so nothing it says is lost.
+func (n *nester) wrap(prefix string, w, inner error, start, from int) {
+	if n.full || len(n.out) == from {
+		return
+	}
+	for _, en := range n.out[start:] {
+		if en.field {
+			return
 		}
-		w, ok := inner.(interface{ Unwrap() error })
-		if !ok {
-			return false
+	}
+	text := w.Error()
+	if context, ok := strings.CutSuffix(text, inner.Error()); ok {
+		for i := range n.out[from:] {
+			n.out[from+i].fe.Message = context + n.out[from+i].fe.Message
 		}
-		inner = w.Unwrap()
+		return
 	}
-	if j == nil {
-		return false
-	}
-	joined, ok := j.(error)
-	if !ok {
-		return false
-	}
-	context, found := strings.CutSuffix(text, joined.Error())
-	if !found {
-		return false
-	}
-	var parts Errors
-	parts.Nest(prefix, joined)
-	if len(parts.list) == 0 {
-		return false
-	}
-	for _, fe := range parts.list {
-		e.Add(fe.Path, context+fe.Message)
-	}
-	return true
+	clear(n.out[from:])
+	n.out = n.out[:from]
+	n.add(prefix, text, false)
 }
-
-// maxWrapDepth bounds the wrappers nestWrappedJoin looks through.
-const maxWrapDepth = 64
 
 // nestAs records under prefix the field errors that a's own As method
 // yields. As yields at most one value of each type. It reports whether
-// one of them is the whole error, whose text is text.
-func (e *Errors) nestAs(prefix string, a interface{ As(any) bool }, text string) (whole bool) {
+// one of them is the whole error err.
+func (n *nester) nestAs(prefix string, a interface{ As(any) bool }, err error) (whole bool) {
+	var texts []string
 	var many *Errors
 	if a.As(&many) && many != nil {
 		for _, fe := range many.list {
-			e.Add(joinPath(prefix, fe.Path), fe.Message)
+			n.add(joinPath(prefix, fe.Path), fe.Message, true)
 		}
-		whole = len(many.list) > 0 && many.Error() == text
+		if len(many.list) > 0 {
+			texts = append(texts, many.Error())
+		}
 	}
 	var onePtr *FieldError
 	if a.As(&onePtr) && onePtr != nil {
-		e.Add(joinPath(prefix, onePtr.Path), onePtr.Message)
-		whole = whole || onePtr.Error() == text
+		n.add(joinPath(prefix, onePtr.Path), onePtr.Message, true)
+		texts = append(texts, onePtr.Error())
 	}
 	var one FieldError
 	if a.As(&one) && (onePtr == nil || one != *onePtr) {
-		e.Add(joinPath(prefix, one.Path), one.Message)
-		whole = whole || one.Error() == text
+		n.add(joinPath(prefix, one.Path), one.Message, true)
+		texts = append(texts, one.Error())
 	}
-	return whole
+	if len(texts) == 0 {
+		return false
+	}
+	return slices.Contains(texts, err.Error())
 }
 
-// dropRepeats removes from e.list[mid:] each entry that repeats one in
-// e.list[from:mid], once per repeat, so field errors that an As method
+// dropRepeats removes from n.out[mid:] each entry that repeats one in
+// n.out[from:mid], once per repeat, so field errors that an As method
 // exposes and that wrapping also reaches are recorded once.
-func (e *Errors) dropRepeats(from, mid int) {
-	if mid == from || mid == len(e.list) {
+func (n *nester) dropRepeats(from, mid int) {
+	if mid == from || mid == len(n.out) {
 		return
 	}
 	seen := map[FieldError]int{}
-	for _, fe := range e.list[from:mid] {
-		seen[fe]++
+	for _, en := range n.out[from:mid] {
+		seen[en.fe]++
 	}
-	kept := e.list[:mid]
-	for _, fe := range e.list[mid:] {
-		if seen[fe] > 0 {
-			seen[fe]--
+	kept := n.out[:mid]
+	for _, en := range n.out[mid:] {
+		if seen[en.fe] > 0 {
+			seen[en.fe]--
 			continue
 		}
-		kept = append(kept, fe)
+		kept = append(kept, en)
 	}
-	clear(e.list[len(kept):])
-	e.list = kept
-}
-
-// isNilFieldError reports whether err is a nil *Errors or *FieldError.
-func isNilFieldError(err error) bool {
-	switch x := err.(type) {
-	case *Errors:
-		return x == nil
-	case *FieldError:
-		return x == nil
-	}
-	return false
-}
-
-// hasFieldErrors reports whether err is or wraps a field error.
-func hasFieldErrors(err error) bool {
-	var many *Errors
-	var one FieldError
-	var onePtr *FieldError
-	return errors.As(err, &many) || errors.As(err, &one) || errors.As(err, &onePtr)
+	clear(n.out[len(kept):])
+	n.out = kept
 }
 
 // Len returns the number of problems recorded.
