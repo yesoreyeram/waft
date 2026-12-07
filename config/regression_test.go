@@ -482,3 +482,47 @@ func TestErrorsNestBounded(t *testing.T) {
 		t.Error("a truncated tree left Err() nil")
 	}
 }
+
+// countingErrors exposes a large collector through As and counts how
+// often its text is formatted.
+type countingErrors struct {
+	inner     *Errors
+	formatted *int
+}
+
+func (c countingErrors) Error() string { *c.formatted++; return "many problems" }
+
+func (c countingErrors) As(target any) bool {
+	if p, ok := target.(**Errors); ok {
+		*p = c.inner
+		return true
+	}
+	return false
+}
+
+func TestErrorsNestStopsAtCapInCollectors(t *testing.T) {
+	var big Errors
+	for i := range 50 * maxNestProblems {
+		big.Add(fmt.Sprint(i), "bad")
+	}
+	truncated := FieldError{"http", errNestTruncated}
+
+	// Directly.
+	var errs Errors
+	errs.Nest("http", &big)
+	if got := errs.Fields(); len(got) != maxNestProblems+1 || got[maxNestProblems] != truncated {
+		t.Errorf("direct: got %d problems", len(got))
+	}
+
+	// Through As: the collector and the error are not formatted once
+	// the cap is reached.
+	formatted := 0
+	var through Errors
+	through.Nest("http", countingErrors{&big, &formatted})
+	if got := through.Fields(); len(got) != maxNestProblems+1 || got[maxNestProblems] != truncated {
+		t.Errorf("through As: got %d problems", len(got))
+	}
+	if formatted != 0 {
+		t.Errorf("the error was formatted %d times after the cap", formatted)
+	}
+}

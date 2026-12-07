@@ -137,6 +137,15 @@ func (n *nester) add(path, message string, field bool) {
 	n.out = append(n.out, entry{FieldError{path, message}, field})
 }
 
+// addAll records list under prefix, stopping at the limit.
+func (n *nester) addAll(prefix string, list []FieldError) {
+	for _, fe := range list {
+		if n.add(joinPath(prefix, fe.Path), fe.Message, true); n.full {
+			return
+		}
+	}
+}
+
 // walk records the problems in err under prefix.
 func (n *nester) walk(prefix string, err error, depth int) {
 	if n.full {
@@ -160,9 +169,7 @@ func (n *nester) walk(prefix string, err error, depth int) {
 			// So is an empty *Errors.
 			n.add(prefix, "validation returned an empty *config.Errors as its error", true)
 		}
-		for _, fe := range x.list {
-			n.add(joinPath(prefix, fe.Path), fe.Message, true)
-		}
+		n.addAll(prefix, x.list)
 		return
 	case *FieldError:
 		if x == nil {
@@ -197,7 +204,7 @@ func (n *nester) walk(prefix string, err error, depth int) {
 			n.wrap(prefix, err, inner, start, fromAs)
 		}
 	default:
-		if fromAs > start && !whole {
+		if fromAs > start && !whole && !n.full {
 			// As yields at most one error of each type, so an error
 			// that exposes its parts only through As may hold more
 			// problems than were recorded: keep its whole text too.
@@ -247,8 +254,9 @@ func (n *nester) nestAs(prefix string, a interface{ As(any) bool }, err error) (
 	var texts []string
 	var many *Errors
 	if a.As(&many) && many != nil {
-		for _, fe := range many.list {
-			n.add(joinPath(prefix, fe.Path), fe.Message, true)
+		n.addAll(prefix, many.list)
+		if n.full {
+			return false // too large to compare: nothing more is recorded
 		}
 		if len(many.list) > 0 {
 			texts = append(texts, many.Error())
