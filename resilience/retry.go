@@ -185,6 +185,15 @@ func NewRetryPolicy(cfg RetryConfig) (*RetryPolicy, error) {
 // immediately before every call of fn, after every step that can block or
 // take a lock (the budget, hooks and the wait between attempts).
 //
+// Whenever Retry stops because of the context, the result matches the
+// context's error with [errors.Is]: [context.DeadlineExceeded] when the
+// deadline passed before an attempt, during an attempt, during the wait,
+// or when the next wait would reach it (Retry gives up early), and
+// [context.Canceled] on cancellation. The last attempt's error stays in
+// the chain too. This holds even for an error Retry would not retry: if
+// the context ended during that attempt, the context error is joined to
+// it unless it already matches.
+//
 // With a Budget, Retry records one request per call, before the first
 // attempt. A call whose context ends before that (for example while
 // waiting for the budget's lock) records nothing; once recorded, a request
@@ -209,21 +218,28 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 		}
 		last = err
 		delay, ok := p.nextDelay(err, attempt)
-		if !ok {
-			return err
-		}
 		if cerr := ctx.Err(); cerr != nil {
+			// The caller's context ended during the attempt. Whatever fn
+			// returned, the result says so: errors.Is(err, cerr) holds.
 			// Do not spend budget or report a retry that cannot happen.
+			if !ok {
+				return withContextErr(err, cerr)
+			}
 			return giveUp(ErrRetriesExhausted, err,
 				fmt.Sprintf("context done after %d attempts", attempt), cerr)
+		}
+		if !ok {
+			return err
 		}
 		if attempt >= p.maxAttempts {
 			return giveUp(ErrRetriesExhausted, err,
 				fmt.Sprintf("%d attempts", attempt), nil)
 		}
 		if dl, has := ctx.Deadline(); has && dl.Sub(p.clock.Now()) <= delay {
+			// Stopping early because of the deadline: report it as one,
+			// though ctx is not done yet.
 			return giveUp(ErrRetriesExhausted, err,
-				fmt.Sprintf("%d attempts; next delay %v reaches the context deadline", attempt, delay), nil)
+				fmt.Sprintf("%d attempts; next delay %v reaches the context deadline", attempt, delay), context.DeadlineExceeded)
 		}
 		if p.budget != nil && !p.budget.AllowRetry() {
 			rejected := giveUp(ErrRetryBudgetExhausted, err,
@@ -268,6 +284,16 @@ func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error
 		return stop("context done", err)
 	}
 	return nil
+}
+
+// withContextErr returns err with the context error cerr in its chain: err
+// itself if it already matches cerr, otherwise both joined. err stays first,
+// so the faults functions still classify it by its own [*faults.Error].
+func withContextErr(err, cerr error) error {
+	if errors.Is(err, cerr) {
+		return err
+	}
+	return errors.Join(err, cerr)
 }
 
 // call runs fn with the per-attempt timeout, if any.

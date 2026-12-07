@@ -32,7 +32,7 @@ Every rejection is a `*faults.Error` with a stable code. Templates (`ErrCircuitO
 | `resilience.retries_exhausted` | that of the last error | that of the last error | `Retry` gives up on a retryable error: attempts used up, context done, or deadline too close |
 | `resilience.invalid_config` | `invalid` | none | a constructor rejects its configuration |
 
-The two give-up errors wrap the last attempt's error and copy its category and public message, so `faults.CategoryOf`, `faults.HTTPStatus`, `errors.Is` and `errors.As` still see the underlying failure, while `faults.CodeOf` says why the loop stopped. When the context stopped the loop, the context error is joined to the cause, so `errors.Is(err, context.Canceled)` holds. Errors that `Retry` does not retry are returned unchanged.
+The two give-up errors wrap the last attempt's error and copy its category and public message, so `faults.CategoryOf`, `faults.HTTPStatus`, `errors.Is` and `errors.As` still see the underlying failure, while `faults.CodeOf` says why the loop stopped. Whenever the context stops the loop, whether its deadline passes before, during or between attempts, the next wait would reach it, or it is cancelled, the context error is in the chain together with the last attempt's error, so `errors.Is(err, context.DeadlineExceeded)` or `errors.Is(err, context.Canceled)` holds. Errors that `Retry` does not retry are returned unchanged, except that if the context ended during that attempt its error is joined.
 
 Errors carry a retry-after hint through the `RetryAfterer` interface (`RetryAfter() time.Duration`). Use `WithRetryAfter(err, d)` to attach one, for example from an HTTP `Retry-After` header, and `RetryAfterOf(err)` to read it.
 
