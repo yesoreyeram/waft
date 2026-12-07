@@ -51,7 +51,7 @@ Blocked: loopback, RFC 1918 and unique local private ranges, carrier-grade NAT `
 
 ### Proxy
 
-`Policy.Proxy` is an `http` or `https` proxy URL, optionally with credentials, of at most `MaxProxyLen` (2048) bytes. Allow rules are bounded too (`MaxRules`, `MaxRuleLen`), as are `AllowedPrefixes` (`MaxAllowedPrefixes`). The proxy must match an allow rule itself, and its address is checked when connecting. Environment variables such as `HTTPS_PROXY` are never read.
+`Policy.Proxy` is an `http` or `https` proxy URL, optionally with credentials, of at most `MaxProxyLen` (2048) bytes. Allow rules are bounded too (`MaxRules`, `MaxRuleLen`), as are `AllowedPrefixes` (`MaxAllowedPrefixes`). Every input is length-checked before it is scanned or parsed: URL authorities, `Host` overrides and dial addresses longer than a maximal host (253 bytes, plus brackets or a trailing dot) and port are refused with `netguard.url_invalid` at once. The proxy must match an allow rule itself, and its address is checked when connecting. Environment variables such as `HTTPS_PROXY` are never read.
 
 Through a proxy, the target URL is still checked against the allow list, but the proxy resolves and connects to the target: the dial-time address checks apply to the proxy's address, not the target's. IP-literal targets are still address-checked. The proxy must enforce its own egress rules.
 

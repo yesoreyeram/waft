@@ -565,3 +565,64 @@ func TestRequestTargetLimitAllocations(t *testing.T) {
 		}
 	}
 }
+
+// wantDetail checks the internal detail of a netguard error: it tells
+// which check refused the input.
+func wantDetail(t testing.TB, err error, code, detail string) {
+	t.Helper()
+	wantCode(t, err, code)
+	if fe, _ := faults.As(err); fe == nil || fe.Detail != detail {
+		t.Fatalf("detail = %v, want %q", err, detail)
+	}
+}
+
+// TestOversizedAuthorityRejectedFirst checks that an over-long authority
+// or dial address is refused by a length comparison before it is split,
+// scanned or parsed, so the work does not depend on its size.
+func TestOversizedAuthorityRejectedFirst(t *testing.T) {
+	g := mustNew(t, Policy{Allow: []string{"https://api.example.com"}})
+	huge := strings.Repeat("a", 1<<20)
+	hosts := []string{
+		huge,
+		huge + ":443",
+		"[" + huge + "]:443",
+		"api.example.com:" + huge,
+		strings.Repeat("a.", 1<<19) + "com",
+		strings.Repeat(":", 1<<20),
+	}
+	for _, h := range hosts {
+		u := &url.URL{Scheme: "https", Host: h, Path: "/"}
+		wantDetail(t, g.CheckURL(u), CodeURLInvalid, "authority too long")
+		req := newRequest(t, mustParse(t, "https://api.example.com/"))
+		req.Host = h
+		prev := newRequest(t, mustParse(t, "https://api.example.com/"))
+		err := g.CheckRedirect(req, []*http.Request{prev})
+		wantCode(t, err, CodeRedirectDenied)
+		wantDetail(t, errorsUnwrapFaults(err), CodeURLInvalid, "authority too long")
+		_, err = g.DialContext(t.Context(), "tcp", h)
+		wantDetail(t, err, CodeURLInvalid, "dial address too long")
+		wantDetail(t, g.control(t.Context(), "tcp4", h, nil), CodeAddressBlocked, "resolved address too long")
+	}
+
+	// Exactly at the bound is still parsed normally.
+	name := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61) + "."
+	at := name + ":00443"
+	if len(at) != maxAuthorityLen-2 {
+		t.Fatalf("test authority is %d bytes", len(at))
+	}
+	wantCode(t, g.CheckURL(&url.URL{Scheme: "https", Host: at}), CodeHostDenied)
+
+	// Refusing is cheap whatever the size.
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const runs = 20
+	for range runs {
+		_ = g.CheckURL(&url.URL{Scheme: "https", Host: hosts[1]})
+		_, _ = g.DialContext(t.Context(), "tcp", hosts[1])
+	}
+	runtime.ReadMemStats(&after)
+	if perCall := (after.TotalAlloc - before.TotalAlloc) / (2 * runs); perCall > 4<<10 {
+		t.Fatalf("%d bytes allocated per refusal", perCall)
+	}
+}

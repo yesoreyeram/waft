@@ -279,6 +279,9 @@ func (g *Guard) checkURL(u *url.URL, serialize bool) error {
 	if u.User != nil {
 		return newError(CodeUserinfoDenied, "URL has user information")
 	}
+	if len(u.Host) > maxAuthorityLen {
+		return newError(CodeURLInvalid, "authority too long")
+	}
 	h, p, ok := splitHostPort(u.Host)
 	if !ok {
 		return newError(CodeURLInvalid, "malformed host")

@@ -145,6 +145,10 @@ func (gt *guardedTransport) CloseIdleConnections() { gt.t.CloseIdleConnections()
 // proxy connects to. Both must be allowed, so a Host override can neither
 // steer a proxy nor name a host the policy denies.
 func (g *Guard) checkRequest(req *http.Request, serialize bool) error {
+	// Bound req.Host before comparing it, which is linear in its length.
+	if len(req.Host) > maxAuthorityLen {
+		return newError(CodeURLInvalid, "authority too long")
+	}
 	if req.URL == nil || req.Host == "" || req.Host == req.URL.Host {
 		return g.checkURL(req.URL, serialize)
 	}

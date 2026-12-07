@@ -39,6 +39,9 @@ func (g *Guard) DialContext(ctx context.Context, network, address string) (net.C
 // parseDialAddress parses a "host:port" dial address, where an IPv6 host
 // may appear with or without brackets.
 func parseDialAddress(address string) (host, uint16, error) {
+	if len(address) > maxAuthorityLen {
+		return host{}, 0, newError(CodeURLInvalid, "dial address too long")
+	}
 	h, p, err := net.SplitHostPort(address)
 	if err != nil {
 		return host{}, 0, newError(CodeURLInvalid, "malformed dial address")
@@ -77,6 +80,9 @@ func (g *Guard) control(_ context.Context, network, address string, _ syscall.Ra
 	case "tcp4", "tcp6":
 	default:
 		return newError(CodeSchemeDenied, "only TCP connections are allowed")
+	}
+	if len(address) > maxAuthorityLen {
+		return newError(CodeAddressBlocked, "resolved address too long")
 	}
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {

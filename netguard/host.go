@@ -10,6 +10,11 @@ import (
 const (
 	maxHostLen  = 253 // longest DNS name, without the trailing dot
 	maxLabelLen = 63
+	// maxAuthorityLen bounds a host[:port] authority or dial address: the
+	// longest host parseHost accepts (a name with a trailing dot, or a
+	// bracketed address), a colon and a five-digit port. Every entry
+	// point compares against it before scanning its input.
+	maxAuthorityLen = maxHostLen + 3 + 1 + 5
 	// MaxRuleLen is the maximum length of an allow rule in bytes.
 	MaxRuleLen = 300
 	// MaxRules is the maximum number of allow rules in a [Policy].
