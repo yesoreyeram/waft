@@ -1,9 +1,16 @@
 package redact
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -312,5 +319,160 @@ func TestHeaderBounded(t *testing.T) {
 	h := http.Header{"Authorization": {"Basic dXNlcjpwYXNz"}, "Accept": {"application/json"}}
 	if got := plain.Header(h); got["Accept"][0] != "application/json" || got["Authorization"][0] != Mask {
 		t.Errorf("Header = %v", got)
+	}
+}
+
+// userWrapper is an error type the formatter does not know that wraps
+// another error and writes its message.
+type userWrapper struct{ err error }
+
+func (w userWrapper) Error() string { return "user: " + w.err.Error() }
+func (w userWrapper) Unwrap() error { return w.err }
+
+// selfWrapper is an error that wraps itself: its Error method never
+// returns.
+type selfWrapper struct{}
+
+func (s selfWrapper) Error() string { return "self: " + s.Unwrap().Error() }
+func (selfWrapper) Unwrap() error   { return selfWrapper{} }
+
+// TestErrorWrappersBounded checks that an error that wraps others is not
+// asked for its message when that message would hold an unbounded number
+// of wrapped messages: an errors.Join tree whose Error method writes 2^60
+// messages, wrapped by a standard library error that writes its message
+// after fields of its own, or by an unknown wrapper. (An error made by
+// fmt.Errorf with %w makes its message when it is made, so one wrapping
+// that tree cannot be made at all.)
+func TestErrorWrappersBounded(t *testing.T) {
+	join := sharedJoin(60)
+	r := newDefault(t)
+	h := slog.New(NewHandler(slog.NewJSONHandler(io.Discard, nil), r))
+	for name, err := range map[string]error{
+		"path":         &fs.PathError{Op: "open", Path: "/x", Err: join},
+		"link":         &os.LinkError{Op: "link", Old: "a", New: "b", Err: join},
+		"syscall":      os.NewSyscallError("read", join),
+		"url":          &url.Error{Op: "Get", URL: "http://h/", Err: join},
+		"op":           &net.OpError{Op: "dial", Net: "tcp", Err: join},
+		"user":         userWrapper{join},
+		"user of path": userWrapper{&fs.PathError{Op: "open", Path: "/x", Err: join}},
+		"path of user": &fs.PathError{Op: "open", Path: "/x", Err: userWrapper{join}},
+		"fmt of path":  fmt.Errorf("ctx: %w", &fs.PathError{Op: "open", Path: "/x", Err: userWrapper{errors.New("leaf")}}),
+		"self":         selfWrapper{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got string
+			var bytes uint64
+			runBounded(t, func() {
+				bytes = allocBytes(func() {
+					got = r.Error(err)
+					r.Attr(slog.Any("err", err))
+					h.Info("m", "err", err)
+				})
+			})
+			if name == "fmt of path" {
+				if got != err.Error() {
+					t.Errorf("Error = %q, want %q", got, err.Error())
+				}
+				return
+			}
+			if !strings.Contains(got, Mask) || len(got) > 2*maxFormatLen {
+				t.Errorf("Error = %.200q (%d bytes)", got, len(got))
+			}
+			if bytes > 64<<20 {
+				t.Errorf("allocated %d bytes", bytes)
+			}
+		})
+	}
+}
+
+// TestErrorWrappersText checks that the standard library wrappers the
+// formatter writes itself, and unknown wrappers whose wrapped errors fit
+// in the budget, are written as their Error methods write them.
+func TestErrorWrappersText(t *testing.T) {
+	leaf := errors.New("boom")
+	small := errors.Join(leaf, errors.New("bang"))
+	addr := &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 80}
+	for _, err := range []error{
+		&fs.PathError{Op: "open", Path: "/etc/x", Err: small},
+		&os.LinkError{Op: "rename", Old: "a", New: "b", Err: leaf},
+		os.NewSyscallError("read", leaf),
+		&url.Error{Op: "Get", URL: "http://h/\"q\"\x01", Err: leaf},
+		&net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: leaf},
+		&net.OpError{Op: "read", Net: "tcp", Source: addr, Addr: addr, Err: leaf},
+		&net.OpError{Op: "read", Err: leaf},
+		(*net.OpError)(nil),
+		userWrapper{&fs.PathError{Op: "open", Path: "/x", Err: small}},
+		fmt.Errorf("a: %w", &fs.PathError{Op: "open", Path: "/x", Err: leaf}),
+		fmt.Errorf("a: %w, %w", leaf, small),
+		userWrapper{sharedJoin(10)}, // 1,024 messages fit
+	} {
+		if got := formatTest(err); got != err.Error() {
+			t.Errorf("format(%T) = %.200q, want %.200q", err, got, err.Error())
+		}
+	}
+	// A nil wrapped error, whose Error method panics, is masked.
+	for _, err := range []error{&fs.PathError{Op: "open"}, &url.Error{Op: "Get"}, (*fs.PathError)(nil)} {
+		if got := formatTest(err); !strings.Contains(got, Mask) {
+			t.Errorf("format(%#v) = %q, want it masked", err, got)
+		}
+	}
+}
+
+// TestOversizedKeysNotForwarded checks that an attribute whose key costs
+// more than the budget left is not passed on with its key: eight
+// attributes sharing a 16 MiB key make little output.
+func TestOversizedKeysNotForwarded(t *testing.T) {
+	r := newDefault(t)
+	key := strings.Repeat("k", 16<<20)
+	attrs := make([]any, 8)
+	for i := range attrs {
+		attrs[i] = slog.Int(key, i)
+	}
+	var buf bytes.Buffer
+	h := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r))
+	runBounded(t, func() {
+		h.Info("m", attrs...)
+		h.With(attrs...).Info("m")
+		h.WithGroup("password").Info("m", attrs...)
+		h.Info("m", slog.Group("g", attrs...))
+	})
+	if buf.Len() > 1<<20 {
+		t.Errorf("handler wrote %d bytes", buf.Len())
+	}
+	if got := r.Attr(slog.Int(key, 1)); got.Key != Mask || got.Value.String() != Mask {
+		t.Errorf("Attr kept a %d-byte key", len(got.Key))
+	}
+}
+
+// TestLongMapKeysCharged checks that the bytes of string keys, which
+// sorting compares, are charged before sorting: a map whose keys share a
+// 4 MiB prefix, logged by 10,000 attributes, is not sorted for each.
+func TestLongMapKeysCharged(t *testing.T) {
+	prefix := strings.Repeat("p", 4<<20)
+	type key struct{ S string }
+	strs := map[string]int{}
+	structs := map[key]int{}
+	anys := map[any]int{}
+	for i := range 8 {
+		s := prefix + strconv.Itoa(i)
+		strs[s], structs[key{s}], anys[s] = i, i, i
+	}
+	r := newDefault(t)
+	for name, m := range map[string]any{"string": strs, "struct": structs, "any": anys} {
+		t.Run(name, func(t *testing.T) {
+			attrs := make([]slog.Attr, 10_000)
+			for i := range attrs {
+				attrs[i] = slog.Any("m", m)
+			}
+			g := slog.Attr{Key: "g", Value: slog.GroupValue(attrs...)}
+			runBounded(t, func() { r.Attr(g) })
+			if got := formatTest(m); got != Mask {
+				t.Errorf("format = %.100q", got)
+			}
+		})
+	}
+	// Short string keys are still written in order.
+	if got := formatTest(map[string]int{"b": 2, "a": 1}); got != "map[a:1 b:2]" {
+		t.Errorf("format = %q", got)
 	}
 }

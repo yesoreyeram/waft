@@ -69,9 +69,11 @@ import (
 // more; and sorting a map one more per key value past the first that
 // comparing keys may look at. An attribute reached after the budget runs
 // out is not copied: the rest of its group (or record, or WithAttrs call)
-// is replaced with one attribute whose key and value are [Mask]. An
-// attribute whose key or string value costs more than the visits left
-// keeps its key, and its value is replaced with the mask; inside a
+// is replaced with one attribute whose key and value are [Mask]. So is an
+// attribute whose key costs more than the visits left: its key is not
+// passed on, since the next handler would write it. An attribute whose
+// string value costs more than the visits left keeps its key, and its
+// value is replaced with the mask; inside a
 // formatted value, the rest of the value is. A string, key or method
 // result that would take a formatted value past 1 MiB, or past the
 // budget, is masked before it is copied, and so is the rest of that
@@ -114,9 +116,14 @@ func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	// Checking the key reads all of it: charge it like any other text.
-	// An attribute too deep to look into uses up its visit too.
-	if !b.take() || depth > maxDepth || !b.takeN(textCost(len(a.Key))) {
+	// Checking and passing on the key reads all of it: charge it like
+	// any other text. A key that costs more than is left is neither
+	// checked nor passed on (see [chargeKey]). An attribute too deep to
+	// look into uses up its visit too.
+	if !chargeKey(a.Key, b) {
+		return restAttr
+	}
+	if depth > maxDepth {
 		return slog.String(a.Key, Mask)
 	}
 	v, depth, _ := resolve(a.Value, b, depth)
@@ -173,9 +180,19 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 }
 
 // restAttr stands for the attributes of a group, record or WithAttrs call
-// that are left once the budget is spent: they are not copied or looked
-// into.
+// that are left once the budget is spent, and for an attribute whose key
+// costs more than the budget left: they are not copied or looked into,
+// and their keys are not passed on.
 var restAttr = slog.String(Mask, Mask)
+
+// chargeKey uses up the visit of an attribute with the given key, and one
+// more for each KiB of the key, or reports false if the budget does not
+// have them. The next handler writes every key passed on to it, so a key
+// that is not charged is not passed on either: one long key shared by
+// many attributes is passed on, and written, only while the budget lasts.
+func chargeKey(key string, b *budget) bool {
+	return b.take() && b.takeN(textCost(len(key)))
+}
 
 // redactAttrs returns the n attributes of seq redacted with redact, using
 // up budget b. Every attribute uses at least one visit, the zero Attr
@@ -271,8 +288,8 @@ func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	if !b.take() || !b.takeN(textCost(len(a.Key))) {
-		return slog.String(a.Key, Mask)
+	if !chargeKey(a.Key, b) {
+		return restAttr
 	}
 	v, depth, _ := resolve(a.Value, b, 0)
 	if isEmptyGroup(v) {

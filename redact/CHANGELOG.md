@@ -100,8 +100,12 @@ All notable changes to this module are documented here. The format follows
     copies, as `Error` and `String` calls did, also through a pointer.
   - Each KiB of an attribute key, of a string value redacted, and of
     formatted text costs one more visit, so one long string shared by many
-    attributes is not scanned again for each of them; a key or string that
-    costs more than the visits left has its value masked.
+    attributes is not scanned again for each of them. A string value that
+    costs more than the visits left is masked. An attribute whose key does
+    is replaced with one `[redacted]=[redacted]` attribute, in `Attr`,
+    `Handle` and `WithAttrs` alike: the key is not passed on, since the
+    next handler would write it (eight attributes sharing a 16 MiB key
+    wrote 128 MiB).
   - Reading a map entry, which copies its key and value, costs one more
     visit per KiB of the entry, charged for the whole map before any entry
     is read.
@@ -109,7 +113,23 @@ All notable changes to this module are documented here. The format follows
     linear in the types it is made of; a key type of many levels of
     two-field structs, with 2^n leaves but no bytes, used to be walked
     leaf by leaf. Counting the values held by interface keys stops at the
-    100 levels that comparing keys looks at.
+    100 levels that comparing keys looks at. Strings in keys, also inside
+    struct, array and interface keys, cost one more visit per KiB, since
+    sorting and the equal-key check compare their bytes: keys that share
+    a multi-MiB prefix mask the map instead of being compared in full.
+  - Errors that wrap others no longer have their `Error` method called
+    when its message could hold an unbounded number of wrapped messages.
+    `*fs.PathError`, `*os.LinkError`, `*os.SyscallError`, `*url.Error`
+    and `*net.OpError` are written by the formatter itself, with the same
+    text as `Error()`: their own fields, then the wrapped error under the
+    budget and the cycle check (an `errors.Join` tree with shared branches
+    wrapped in a `*fs.PathError` used to be expanded in full). The
+    `Error` method of any other error with an `Unwrap` method is called
+    only after the errors it wraps, counted once per path, are charged
+    and fit in the budget (and their known text in 1 MiB); otherwise the
+    error is masked. An error that wraps itself is masked rather than
+    overflowing the stack. Errors made by `fmt.Errorf` with `%w` are
+    called as before: their message is made with them.
   - `Header` shares one budget per call: each value costs a visit, and
     each KiB of a value or a header name one more, charged before it is
     read. Names are taken in sorted order, so the values reached do not
@@ -119,3 +139,8 @@ All notable changes to this module are documented here. The format follows
     A 1 MiB value repeated 10,000 times was scanned (or hashed) 10,000
     times. `URL` reads one string, a fixed number of times, and `String`
     already bounds its own work.
+- `URL` checks a query or fragment parameter with an empty value as a
+  whole, `key=`, as `String` would see it: a rule such as `TKT-(\d+)=` now
+  masks `?TKT-123=` and `#TKT-123=`. Empty parameters without a match are
+  kept as they are. The user name and password are also checked as a whole,
+  `name:password`, and both are masked if only that matches.

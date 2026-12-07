@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math/big"
 	"net"
+	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -31,6 +34,20 @@ var (
 	// joinErrorType is the type of the errors made by [errors.Join], whose
 	// Error method calls Error on every error it holds.
 	joinErrorType = reflect.TypeOf(errors.Join(errors.New("")))
+	// The standard library's error types that wrap one error and write
+	// its message after fields of their own. The formatter writes them
+	// itself (see [formatter.wrapper]).
+	pathErrorType    = reflect.TypeFor[*fs.PathError]()
+	linkErrorType    = reflect.TypeFor[*os.LinkError]()
+	syscallErrorType = reflect.TypeFor[*os.SyscallError]()
+	urlErrorType     = reflect.TypeFor[*url.Error]()
+	opErrorType      = reflect.TypeFor[*net.OpError]()
+	// The types of the errors made by fmt.Errorf with %w. Their message
+	// is made when the error is, so their Error method only returns it.
+	fmtWrapErrorType  = reflect.TypeOf(fmt.Errorf("%w", errors.New("")))
+	fmtWrapErrorsType = reflect.TypeOf(fmt.Errorf("%w %w", errors.New(""), errors.New("")))
+	unwrapType        = reflect.TypeFor[interface{ Unwrap() error }]()
+	unwrapAllType     = reflect.TypeFor[interface{ Unwrap() []error }]()
 )
 
 // formatter writes values of kind [slog.KindAny], and the values of
@@ -46,11 +63,20 @@ var (
 //     [Redactor.Attr] does;
 //   - an error made by [errors.Join] is written as its Error method writes
 //     it, the messages of the errors it holds one per line, but by the
-//     formatter itself, under its budget;
+//     formatter itself, under its budget; so is a *fs.PathError,
+//     *os.LinkError, *os.SyscallError, *url.Error or *net.OpError: its
+//     own fields, then ": " and the error it wraps;
 //   - any other value whose type implements error or [fmt.Stringer] is
 //     written as the result of its Error or String method, in that order,
 //     called through [text]; Format, MarshalText and MarshalJSON are never
-//     called, and neither are the methods of unexported struct fields;
+//     called, and neither are the methods of unexported struct fields.
+//     An Error method cannot be bounded once called, so that of any other
+//     error that wraps errors (an Unwrap method), which may write their
+//     messages, is called only once the errors it wraps, counted once for
+//     each path to them, have been charged and fit in the budget and the
+//     text (see [formatter.wraps]); otherwise the error is masked. The
+//     errors made by fmt.Errorf with %w are not counted: their message is
+//     made with them;
 //   - a struct is "{Name:value Other:value}", a slice or array
 //     "[a b c]", a map "map[k:v k2:v2]" with its keys sorted (numbers by
 //     value, strings by bytes, other keys by kind and then by value), and
@@ -75,7 +101,9 @@ var (
 //     value: one visit per KiB of each entry), or whose keys are arrays,
 //     structs or interfaces holding more values in all than that (each key
 //     costs one visit for each value past its first that comparing it may
-//     look at; a map[[1000000]byte]T is masked). The cost of a key type
+//     look at, and one for each KiB of each string it holds, since
+//     comparing strings that share a long prefix reads it; a
+//     map[[1000000]byte]T is masked). The cost of a key type
 //     is found once per type, in time linear in the types it is made of;
 //   - a write that would take the text past maxFormatLen (a long string,
 //     map key or Error or String result), or cost more visits than are
@@ -254,6 +282,14 @@ func (f *formatter) value(v reflect.Value, depth int) {
 				f.mask()
 				return
 			}
+			// An error that wraps others may write their messages too,
+			// and a wrapped error may be shared many times over: call
+			// its Error method only if the errors it wraps, counted
+			// once per path, fit in the budget (see [formatter.wraps]).
+			if isErr && isWrapper(t) && !f.wraps(v.Interface().(error), depth) {
+				f.mask()
+				return
+			}
 			if isErr {
 				f.method(v.Interface().(error).Error)
 			} else {
@@ -366,6 +402,8 @@ func (f *formatter) special(v reflect.Value, depth int) bool {
 			f.any(err, depth+1)
 		}
 		f.pop()
+	case pathErrorType, linkErrorType, syscallErrorType, urlErrorType, opErrorType:
+		f.wrapper(v, depth)
 	case bigIntType, bigRatType:
 		if v.IsNil() {
 			f.write("<nil>")
@@ -406,6 +444,169 @@ func (f *formatter) special(v reflect.Value, depth int) bool {
 	return true
 }
 
+// wrapper writes v, a standard library error that wraps one error, as
+// its Error method writes it: its own fields, then ": " and the wrapped
+// error, written by the formatter under the budget and the cycle check,
+// never by the Error method, which would write the wrapped error without
+// a bound. A nil v, or a nil wrapped error, whose Error method would
+// panic, is masked (a nil *net.OpError is written "<nil>", as its method
+// writes it).
+func (f *formatter) wrapper(v reflect.Value, depth int) {
+	if v.IsNil() {
+		if v.Type() == opErrorType {
+			f.write("<nil>")
+		} else {
+			f.mask()
+		}
+		return
+	}
+	if !f.push(v) {
+		return
+	}
+	defer f.pop()
+	var wrapped error
+	switch e := v.Interface().(type) {
+	case *fs.PathError:
+		f.write(e.Op)
+		f.buf = append(f.buf, ' ')
+		f.write(e.Path)
+		wrapped = e.Err
+	case *os.LinkError:
+		f.write(e.Op)
+		f.buf = append(f.buf, ' ')
+		f.write(e.Old)
+		f.buf = append(f.buf, ' ')
+		f.write(e.New)
+		wrapped = e.Err
+	case *os.SyscallError:
+		f.write(e.Syscall)
+		wrapped = e.Err
+	case *url.Error:
+		// As fmt.Sprintf("%s %q: %s", e.Op, e.URL, e.Err). A quoted
+		// byte takes at most 4 bytes.
+		f.write(e.Op)
+		f.buf = append(f.buf, ' ')
+		if f.fits(4*len(e.URL) + 2) {
+			f.write(strconv.Quote(e.URL))
+		}
+		wrapped = e.Err
+	case *net.OpError:
+		f.write(e.Op)
+		if e.Net != "" {
+			f.buf = append(f.buf, ' ')
+			f.write(e.Net)
+		}
+		if e.Source != nil {
+			f.buf = append(f.buf, ' ')
+			f.any(e.Source, depth+1) // through its String method
+		}
+		if e.Addr != nil {
+			if e.Source != nil {
+				f.buf = append(f.buf, "->"...)
+			} else {
+				f.buf = append(f.buf, ' ')
+			}
+			f.any(e.Addr, depth+1)
+		}
+		wrapped = e.Err
+	}
+	f.buf = append(f.buf, ": "...)
+	if wrapped == nil {
+		f.mask() // its Error method would panic
+		return
+	}
+	f.any(wrapped, depth+1)
+}
+
+// isWrapper reports whether errors of type t wrap other errors, whose
+// messages their Error method may write. The errors made by fmt.Errorf
+// with %w are not counted: their message is made with them, and their
+// Error method only returns it.
+func isWrapper(t reflect.Type) bool {
+	if t == fmtWrapErrorType || t == fmtWrapErrorsType {
+		return false
+	}
+	return t.Implements(unwrapType) || t.Implements(unwrapAllType)
+}
+
+// wraps reports whether the Error method of err, found at depth, an error
+// of a type that the formatter does not write itself and that wraps other
+// errors, may be called. Its Error method cannot be bounded once called,
+// so the errors it wraps are counted first, once for each path to them,
+// as an Error method that writes the message of each wrapped error would
+// write them: there must be no more than maxDepth levels of them, no
+// more than the budget left, and no more of their known text than
+// maxFormatLen. Each error counted uses one visit, and each KiB of its
+// text one more, whether the whole fits or not. The text of an error that
+// wraps none is that of its Error method, called here; the text of a
+// standard library wrapper is that of its own fields; the text of any
+// other wrapper is user code, not known before its Error method returns.
+// A panic in an Unwrap or Error method counts as not fitting.
+func (f *formatter) wraps(err error, depth int) bool {
+	total := 0
+	var walk func(e error, d int) bool
+	walk = func(e error, d int) bool {
+		if d > maxDepth || !f.b.take() {
+			return false
+		}
+		t := reflect.TypeOf(e)
+		wrapper := isWrapper(t)
+		n := 0
+		switch x := e.(type) {
+		case *fs.PathError:
+			n = len(x.Op) + len(x.Path)
+		case *os.LinkError:
+			n = len(x.Op) + len(x.Old) + len(x.New)
+		case *os.SyscallError:
+			n = len(x.Syscall)
+		case *url.Error:
+			n = len(x.Op) + 4*len(x.URL)
+		case *net.OpError:
+			n = len(x.Op) + len(x.Net)
+		}
+		if !wrapper {
+			if !f.b.takeN(copyCost(t, errorType)) {
+				return false
+			}
+			s := text(e.Error)
+			if s == Mask {
+				return false
+			}
+			n = len(s)
+		}
+		total += n
+		if total > maxFormatLen || !f.b.takeN(textCost(n)) {
+			return false
+		}
+		if !wrapper {
+			return true
+		}
+		type wrapped struct {
+			errs []error
+			ok   bool // false if Unwrap panicked
+		}
+		w := guard(func() wrapped {
+			switch u := e.(type) {
+			case interface{ Unwrap() []error }:
+				return wrapped{u.Unwrap(), true}
+			case interface{ Unwrap() error }:
+				return wrapped{[]error{u.Unwrap()}, true}
+			}
+			return wrapped{nil, true}
+		}, wrapped{})
+		if !w.ok {
+			return false
+		}
+		for _, child := range w.errs {
+			if child != nil && !walk(child, d+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return walk(err, depth)
+}
+
 // list writes the elements of slice or array v.
 func (f *formatter) list(v reflect.Value, depth int) {
 	f.buf = append(f.buf, '[')
@@ -444,8 +645,8 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 		f.mask()
 		return
 	}
-	// Keys of a type without interfaces all cost the same: check before
-	// copying any of them.
+	// Keys of a type without interfaces or strings all cost the same:
+	// check before copying any of them.
 	static := typeCost(kt, f.b.left+1)
 	if static >= 0 && !f.b.takeN(min(n*(static-1), f.b.left+1)) {
 		f.mask()
@@ -493,12 +694,11 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 
 // typeCost returns the number of values that [compareKeys] may look at to
 // compare two keys of type t: one for a key of a basic kind, a pointer or
-// a channel (a string is compared as one value, its bytes by memory
-// comparison), and the sum over the elements or fields of an array or
+// a channel, and the sum over the elements or fields of an array or
 // struct, at least one.
 // Past limit, which must be at most maxVisits+1, it returns limit+1. It
-// returns -1 if t holds an interface, whose cost depends on the value (see
-// [keyCost]), and the rest of t costs no more than limit.
+// returns -1 if t holds an interface or a string, whose cost depends on
+// the value (see [keyCost]), and the rest of t costs no more than limit.
 //
 // It takes time linear in the distinct types that t is made of, not in
 // its values: the cost of each type is found once and kept (see
@@ -509,7 +709,7 @@ func typeCost(t reflect.Type, limit int) int {
 	switch {
 	case c.cost > limit:
 		return limit + 1
-	case c.iface:
+	case c.dynamic:
 		return -1
 	}
 	return c.cost
@@ -518,11 +718,13 @@ func typeCost(t reflect.Type, limit int) int {
 // typeInfo is what [staticCost] finds for a type.
 type typeInfo struct {
 	// cost is the number of values that comparing two values of the type
-	// may look at, counting an interface as one, and at most maxCost.
+	// may look at, counting an interface or a string as one, and at most
+	// maxCost.
 	cost int
-	// iface reports whether the type holds an interface. It may be false
-	// when cost is maxCost: the walk stops there.
-	iface bool
+	// dynamic reports whether the type holds an interface or a string,
+	// whose cost depends on the value. It may be false when cost is
+	// maxCost: the walk stops there.
+	dynamic bool
 }
 
 // maxCost is where [staticCost] stops counting: more than any limit that
@@ -542,19 +744,19 @@ func staticCost(t reflect.Type) typeInfo {
 	}
 	c := typeInfo{cost: 1}
 	switch t.Kind() {
-	case reflect.Interface:
-		c.iface = true
+	case reflect.Interface, reflect.String:
+		c.dynamic = true
 	case reflect.Array:
 		if t.Len() > 0 {
 			e := staticCost(t.Elem())
-			c = typeInfo{min(e.cost*min(t.Len(), maxCost), maxCost), e.iface}
+			c = typeInfo{min(e.cost*min(t.Len(), maxCost), maxCost), e.dynamic}
 		}
 	case reflect.Struct:
 		sum := 0
 		for i := 0; i < t.NumField() && sum < maxCost; i++ {
 			e := staticCost(t.Field(i).Type)
 			sum = min(sum+e.cost, maxCost)
-			c.iface = c.iface || e.iface
+			c.dynamic = c.dynamic || e.dynamic
 		}
 		c.cost = max(sum, 1)
 	}
@@ -562,11 +764,13 @@ func staticCost(t reflect.Type) typeInfo {
 	return c
 }
 
-// keyCost is [typeCost] for the key k, whose type may hold interfaces: it
-// looks at the values they hold, stopping past limit, and, as
-// [compareKeys] does, below maxDepth levels of nesting, so a key that
-// holds a long chain of interfaces costs no more than the levels compared.
-// It takes time linear in the values it counts.
+// keyCost is [typeCost] for the key k, whose type may hold interfaces and
+// strings: it looks at the values interfaces hold, and counts a string as
+// one value and one more per KiB, since comparing two strings that share
+// a long prefix reads it, stopping past limit and, as [compareKeys] does,
+// below maxDepth levels of nesting, so a key that holds a long chain of
+// interfaces costs no more than the levels compared. It takes time linear
+// in the values it counts, not in the bytes of their strings.
 func keyCost(k reflect.Value, limit int) int {
 	return keyCostAt(k, limit, 0)
 }
@@ -584,6 +788,8 @@ func keyCostAt(k reflect.Value, limit, depth int) int {
 			return 1
 		}
 		return keyCostAt(k.Elem(), limit, depth+1)
+	case reflect.String:
+		return min(1+textCost(k.Len()), limit+1)
 	case reflect.Array:
 		sum := 0
 		for i := 0; i < k.Len() && sum <= limit; i++ {

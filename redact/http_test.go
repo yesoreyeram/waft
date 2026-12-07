@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"testing"
 )
 
@@ -126,5 +127,45 @@ func TestURLClasses(t *testing.T) {
 	u, _ = url.Parse("ftp://bob:alice%40example.com@h/")
 	if got, want := pii.URL(u), "ftp://bob:%5Bredacted%5D@h/"; got != want {
 		t.Errorf("PII password: got %q, want %q", got, want)
+	}
+}
+
+// TestURLWholeParameterEmptyValue checks that a parameter with an empty
+// value is checked as a whole, "key=", as String would see it, so a rule
+// that needs the '=' after a key matches in a URL too; and that the user
+// name and password are checked as a whole.
+func TestURLWholeParameterEmptyValue(t *testing.T) {
+	rules := Rules{Patterns: []PatternRule{
+		{Name: "ticket", Class: ClassSecret, Regexp: regexp.MustCompile(`TKT-(\d+)=`)},
+		{Name: "pair", Class: ClassSecret, Regexp: regexp.MustCompile(`bob:open`)},
+	}}
+	r, err := New(rules, WithClasses(ClassSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.String("TKT-123="); got != "TKT-[redacted]=" {
+		t.Fatalf("String = %q", got)
+	}
+	tests := []struct{ in, want string }{
+		{"https://h/?TKT-123=", "https://h/?[redacted]"},
+		{"https://h/#TKT-123=", "https://h/#[redacted]"},
+		{"https://h/?a=1&TKT-123=&b=", "https://h/?a=1&[redacted]&b="},
+		{"https://h/?TKT-123=&TKT-9=x", "https://h/?[redacted]&[redacted]"},
+		// Empty parameters without a match are kept as they are.
+		{"https://h/?a=&b&c=1#d=&e", "https://h/?a=&b&c=1#d=&e"},
+		{"https://h/?TKT-123", "https://h/?TKT-123"},
+		// The user name and password as a whole: both are masked (and
+		// the password always is, with secret rules).
+		{"https://bob:open@h/", "https://%5Bredacted%5D:%5Bredacted%5D@h/"},
+		{"https://bob:shut@h/", "https://bob:%5Bredacted%5D@h/"},
+	}
+	for _, tt := range tests {
+		u, err := url.Parse(tt.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.URL(u); got != tt.want {
+			t.Errorf("URL(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }

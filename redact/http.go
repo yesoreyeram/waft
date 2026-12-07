@@ -50,12 +50,15 @@ func (r *Redactor) Header(h http.Header) http.Header {
 // URL returns u as a string with secrets removed; u itself is not changed.
 // It replaces the userinfo password (if the Redactor has [ClassSecret]
 // rules, or if the password contains a pattern match), the username if it
-// contains a pattern match, and the value of every query or fragment
-// parameter whose key is sensitive or whose value contains a pattern match.
-// A parameter value is replaced as a whole. A parameter whose decoded key,
-// or whose decoded "key=value" text as a whole, contains a pattern match is
-// replaced entirely: a '=' may be part of a token, such as base64 padding
-// in "#Bearer%20abcdefgh==". A parameter whose key or value
+// contains a pattern match (both, if "username:password" as a whole does),
+// and the value of every query or fragment parameter whose key is
+// sensitive or whose value contains a pattern match. A parameter value is
+// replaced as a whole. A parameter whose decoded key, or whose decoded
+// "key=value" text as a whole, contains a pattern match is replaced
+// entirely: a '=' may be part of a token, such as base64 padding in
+// "#Bearer%20abcdefgh==". That includes a parameter with an empty value,
+// checked as "key=", so a rule that needs the '=' after a key matches it
+// in a URL as in [Redactor.String]. A parameter whose key or value
 // is not validly percent-encoded cannot be checked, so it is replaced too:
 // its value, or the whole parameter if the key is malformed. The path is
 // kept as it is. URL returns "" if u is nil.
@@ -70,12 +73,20 @@ func (r *Redactor) URL(u *url.URL) string {
 	}
 	c := *u
 	if c.User != nil {
-		name := c.User.Username()
+		orig := c.User.Username()
+		name := orig
 		if r.String(name) != name {
 			name = r.mask(name)
 		}
 		if pw, ok := c.User.Password(); ok {
-			if r.maskPasswords || r.String(pw) != pw {
+			pwHit := r.String(pw) != pw
+			// A rule may match only the user name and password as a
+			// whole, "name:password": then both are masked.
+			if whole := orig + ":" + pw; name == orig && !pwHit && r.String(whole) != whole {
+				name = r.mask(orig)
+				pwHit = true
+			}
+			if r.maskPasswords || pwHit {
 				pw = r.mask(pw)
 			}
 			c.User = url.UserPassword(name, pw)
@@ -106,23 +117,28 @@ func (r *Redactor) params(raw string, unescape func(string) (string, error)) str
 	parts := strings.Split(raw, "&")
 	changed := false
 	for i, part := range parts {
-		key, value, _ := strings.Cut(part, "=")
+		key, value, eq := strings.Cut(part, "=")
 		k, kerr := unescape(key)
 		v, verr := unescape(value)
+		// The decoded parameter as a whole: "k=v", "k=" for an empty
+		// value, or "k" with no '='. A rule may match only that, such as
+		// one that needs the '=' after a key.
+		whole := k
+		if eq {
+			whole = k + "=" + v
+		}
 		switch {
 		case kerr != nil:
 			// The key cannot be checked: mask the whole parameter.
 			parts[i] = r.mask(part)
 		case r.String(k) != k:
 			parts[i] = r.mask(k)
-		case value == "":
-			continue
 		case verr != nil:
 			parts[i] = key + "=" + r.mask(value) // mask the encoded text
-		case r.SensitiveKey(k) || r.String(v) != v:
+		case value != "" && (r.SensitiveKey(k) || r.String(v) != v):
 			parts[i] = key + "=" + r.mask(v)
-		case r.String(k+"="+v) != k+"="+v:
-			parts[i] = r.mask(k + "=" + v)
+		case whole != k && r.String(whole) != whole:
+			parts[i] = r.mask(whole)
 		default:
 			continue
 		}

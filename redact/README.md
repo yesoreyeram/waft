@@ -36,6 +36,8 @@ error messages before anything leaves the process. Standard library only.
   entry), so a value shared by many attributes cannot multiply it. Once
   the budget is spent, the rest of a group, record or `With` call is one
   `[redacted]=[redacted]` attribute, not a copy of every attribute left.
+  So is an attribute whose key costs more than the budget left: the key is
+  not passed on to the next handler.
 - `Header` has the same budget per call: each value is a visit, and each
   KiB of a value or a header name one more. Names are taken in sorted
   order; a value past the budget is the plain mask, unread. The result
@@ -52,7 +54,9 @@ error messages before anything leaves the process. Standard library only.
   are masked only if they contain personal data. A parameter whose decoded
   key, or whose decoded `key=value` text as a whole, holds a pattern match is
   masked entirely, since a `=` may belong to a token
-  (`#Bearer%20abcdefgh==`).
+  (`#Bearer%20abcdefgh==`); a parameter with an empty value is checked as
+  `key=`. The user name and password are also checked as a whole
+  (`name:password`). The path is kept as it is.
 - Empty groups, which slog handlers omit, stay omitted, even under a
   sensitive key.
 - The slog handler logs errors as their redacted `Error()` text, and other
@@ -68,10 +72,16 @@ error messages before anything leaves the process. Standard library only.
   crashes the handler. A method that never returns is user code and is not
   bounded. All of the formatter's own work is charged to the traversal
   budget: `slog.Value`, `slog.Attr` and `errors.Join` errors are written by
-  the formatter itself, not their unbounded `String`/`Error` methods; any
-  string, key or method result that would pass 1 MiB of text is masked
-  before it is copied; and a map whose keys are too costly to sort (such as
-  `[1000000]byte` keys) is masked whole.
+  the formatter itself, not their unbounded `String`/`Error` methods, and so
+  are `*fs.PathError`, `*os.LinkError`, `*os.SyscallError`, `*url.Error`
+  and `*net.OpError`, whose `Error` methods write the error they wrap; the
+  `Error` method of any other error that wraps errors is called only once
+  the errors it wraps, counted once per path, fit in the budget, and the
+  error is masked otherwise (`fmt.Errorf` `%w` errors, whose message is made
+  with them, are called as usual); any string, key or method result that
+  would pass 1 MiB of text is masked before it is copied; and a map whose
+  keys are too costly to sort (such as `[1000000]byte` keys, or string keys
+  sharing a multi-MiB prefix) is masked whole.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.
 
