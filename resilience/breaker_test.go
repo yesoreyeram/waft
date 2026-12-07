@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -124,6 +125,65 @@ func TestBreakerFailureRatio(t *testing.T) {
 				t.Fatalf("state = %v, want %v", b.State(), tt.want)
 			}
 		})
+	}
+}
+
+// Threshold boundaries: every comparison is >=, evaluated after each
+// counted result.
+func TestBreakerThresholdBoundaries(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      CircuitBreakerConfig
+		outcomes string // f = failure, s = success
+		want     State
+	}{
+		{"consecutive 1 trips on first failure", CircuitBreakerConfig{ConsecutiveFailures: 1}, "f", StateOpen},
+		{"consecutive 2 below", CircuitBreakerConfig{ConsecutiveFailures: 2}, "fsf", StateClosed},
+		{"consecutive 2 at", CircuitBreakerConfig{ConsecutiveFailures: 2}, "sff", StateOpen},
+		{"ratio exactly at 0.3 trips", CircuitBreakerConfig{FailureRatio: 0.3, MinRequests: 10}, "sssssssfff", StateOpen},
+		// 0.28*25 rounds to 7.000000000000001 in float64, so a product
+		// comparison misses 7 failures in 25 calls; the quotient does not.
+		{"ratio exactly at 0.28 trips", CircuitBreakerConfig{FailureRatio: 0.28, MinRequests: 25}, strings.Repeat("s", 18) + "fffffff", StateOpen},
+		{"ratio exactly at 0.14 trips", CircuitBreakerConfig{FailureRatio: 0.14, MinRequests: 50}, strings.Repeat("s", 43) + "fffffff", StateOpen},
+		{"ratio just below 0.28", CircuitBreakerConfig{FailureRatio: 0.28, MinRequests: 25}, strings.Repeat("s", 19) + "ffffff", StateClosed},
+		{"ratio just below 0.3", CircuitBreakerConfig{FailureRatio: 0.3, MinRequests: 10}, "ssssssssff", StateClosed},
+		{"ratio exactly at 0.1 trips", CircuitBreakerConfig{FailureRatio: 0.1, MinRequests: 10}, "sssssssssf", StateOpen},
+		{"ratio exactly at 0.7 trips", CircuitBreakerConfig{FailureRatio: 0.7, MinRequests: 10}, "sssfffffff", StateOpen},
+		{"ratio 1 needs every call failed", CircuitBreakerConfig{FailureRatio: 1, MinRequests: 10}, "sfffffffff", StateClosed},
+		{"ratio 1 all failed", CircuitBreakerConfig{FailureRatio: 1, MinRequests: 10}, "ffffffffff", StateOpen},
+		{"min requests 1, one failure", CircuitBreakerConfig{FailureRatio: 0.5, MinRequests: 1}, "f", StateOpen},
+		{"min requests 1, one success", CircuitBreakerConfig{FailureRatio: 0.5, MinRequests: 1}, "s", StateClosed},
+		{"min requests boundary", CircuitBreakerConfig{FailureRatio: 0.5, MinRequests: 4}, "ff", StateClosed},
+		{"min requests reached", CircuitBreakerConfig{FailureRatio: 0.5, MinRequests: 4}, "ssff", StateOpen},
+		{"tiny ratio, one failure", CircuitBreakerConfig{FailureRatio: 1e-9, MinRequests: 2}, "sf", StateOpen},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, _, _ := newTestBreaker(t, tt.cfg)
+			for _, c := range tt.outcomes {
+				var err error
+				if c == 'f' {
+					err = errUnavailable
+				}
+				_ = b.Execute(context.Background(), returning(err))
+			}
+			if b.State() != tt.want {
+				t.Fatalf("state = %v, want %v", b.State(), tt.want)
+			}
+		})
+	}
+}
+
+func TestBreakerCountersSaturate(t *testing.T) {
+	b, _, _ := newTestBreaker(t, CircuitBreakerConfig{FailureRatio: 0.5, MinRequests: 10})
+	b.mu.Lock()
+	b.failures = math.MaxInt
+	b.mu.Unlock()
+	_ = b.Execute(context.Background(), returning(errUnavailable))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.failures != math.MaxInt {
+		t.Fatalf("failures = %d, want saturated", b.failures)
 	}
 }
 
@@ -487,5 +547,40 @@ func TestWindow(t *testing.T) {
 	w.reset()
 	if total, _ := w.counts(epoch.Add(10 * time.Second)); total != 0 {
 		t.Fatalf("counts after reset = %d", total)
+	}
+}
+
+// A bucket starting at s counts while now < s+Window and drops out whole at
+// exactly s+Window.
+func TestWindowRolloverBoundary(t *testing.T) {
+	epoch := time.Unix(1000, 0)
+	w := newWindow(epoch, 10*time.Second, 10)
+	w.add(epoch.Add(time.Second), true) // bucket 1, starts at +1s
+	tests := []struct {
+		at   time.Duration
+		want int
+	}{
+		{time.Second, 1},
+		{11*time.Second - time.Nanosecond, 1},
+		{11 * time.Second, 0},
+	}
+	for _, tt := range tests {
+		if total, _ := w.counts(epoch.Add(tt.at)); total != tt.want {
+			t.Errorf("counts at +%v = %d, want %d", tt.at, total, tt.want)
+		}
+	}
+}
+
+func TestWindowSaturates(t *testing.T) {
+	epoch := time.Unix(1000, 0)
+	w := newWindow(epoch, 10*time.Second, 10)
+	w.add(epoch, true)
+	w.add(epoch.Add(time.Second), true)
+	w.buckets[0].total, w.buckets[0].failure = math.MaxInt, math.MaxInt
+	w.add(epoch, true)
+	w.buckets[1].total, w.buckets[1].failure = math.MaxInt, math.MaxInt
+	total, failed := w.counts(epoch.Add(time.Second))
+	if total != math.MaxInt || failed != math.MaxInt || w.buckets[0].total != math.MaxInt {
+		t.Fatalf("counts = %d, %d; bucket 0 = %d: overflowed", total, failed, w.buckets[0].total)
 	}
 }

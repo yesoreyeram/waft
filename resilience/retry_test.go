@@ -421,6 +421,91 @@ func TestRetryContextCheckedAfterBudgetLock(t *testing.T) {
 	}
 }
 
+func TestRetryAttemptTimeoutSemantics(t *testing.T) {
+	ctx := context.Background()
+	t.Run("attempt timeout is retried", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 3, AttemptTimeout: time.Millisecond})
+		calls := 0
+		err := Retry(ctx, p, func(actx context.Context) error {
+			calls++
+			if calls == 1 {
+				<-actx.Done()
+				return actx.Err()
+			}
+			return nil
+		})
+		if err != nil || calls != 2 {
+			t.Fatalf("Retry = %v, calls %d", err, calls)
+		}
+	})
+	t.Run("nil after the attempt deadline is a success", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 3, AttemptTimeout: time.Millisecond})
+		calls := 0
+		err := Retry(ctx, p, func(actx context.Context) error {
+			calls++
+			<-actx.Done()
+			return nil
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("Retry = %v, calls %d", err, calls)
+		}
+	})
+	t.Run("parent canceled during an attempt stops", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 3, AttemptTimeout: time.Hour})
+		pctx, cancel := context.WithCancel(ctx)
+		calls := 0
+		err := Retry(pctx, p, func(actx context.Context) error {
+			calls++
+			cancel()
+			<-actx.Done()
+			return fmt.Errorf("attempt: %w", errUnavailable)
+		})
+		if calls != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrRetriesExhausted) {
+			t.Fatalf("Retry = %v, calls %d", err, calls)
+		}
+	})
+	t.Run("attempt context canceled when fn returns", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 2, AttemptTimeout: time.Hour})
+		var seen []context.Context
+		_ = Retry(ctx, p, func(actx context.Context) error {
+			seen = append(seen, actx)
+			return errUnavailable
+		})
+		for i, a := range seen {
+			if !errors.Is(a.Err(), context.Canceled) {
+				t.Fatalf("attempt %d context not cancelled: %v", i, a.Err())
+			}
+		}
+	})
+	t.Run("longer than the remaining deadline", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 1, AttemptTimeout: 2 * time.Hour})
+		pctx, cancel := context.WithTimeout(ctx, time.Hour)
+		defer cancel()
+		parent, _ := pctx.Deadline()
+		err := Retry(pctx, p, func(actx context.Context) error {
+			if dl, _ := actx.Deadline(); !dl.Equal(parent) {
+				return fmt.Errorf("attempt deadline %v, want parent %v", dl, parent)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("zero means no attempt deadline", func(t *testing.T) {
+		p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 1})
+		err := Retry(ctx, p, func(actx context.Context) error {
+			if actx != ctx {
+				return errors.New("fn did not get the caller's context")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestRetryAttemptTimeout(t *testing.T) {
 	p, _ := newTestPolicy(t, RetryConfig{MaxAttempts: 1, AttemptTimeout: time.Minute})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)

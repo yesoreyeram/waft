@@ -64,7 +64,13 @@ type RetryConfig struct {
 	// context whose deadline is the earlier of the parent's deadline and
 	// now + AttemptTimeout (see [WithAttemptTimeout]). At most
 	// [MaxDurationLimit]. Measured by the real clock, like every context
-	// deadline.
+	// deadline. 0 passes the caller's context to fn unchanged. The attempt
+	// context is cancelled as soon as fn returns. An attempt is judged by
+	// fn's result only: nil is a success even if the attempt deadline
+	// passed at the same moment, and a timeout reported as
+	// [context.DeadlineExceeded] is retryable like any other retryable
+	// error. Only the caller's context being done (cancelled, or its
+	// deadline reached) stops the retries; an attempt timeout never does.
 	AttemptTimeout time.Duration
 	// Budget, if not nil, limits retries across all calls that share it.
 	Budget *RetryBudget

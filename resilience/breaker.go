@@ -72,12 +72,16 @@ type CircuitBreakerConfig struct {
 	// Name identifies the breaker in hook events, usually the dependency
 	// name.
 	Name string
-	// ConsecutiveFailures trips the breaker after that many failures in a
-	// row. 0 disables the condition (unless FailureRatio is also 0). At
-	// most [MaxBreakerCount].
+	// ConsecutiveFailures trips the breaker when the number of failures in
+	// a row is >= ConsecutiveFailures (1 trips on the first failure). 0
+	// disables the condition (unless FailureRatio is also 0). At most
+	// [MaxBreakerCount]. Counters saturate instead of overflowing.
 	ConsecutiveFailures int
-	// FailureRatio trips the breaker when the share of failures in the
-	// window reaches it, from 0 (disabled) to 1.
+	// FailureRatio trips the breaker when, after a counted result, the
+	// window holds at least MinRequests calls and failures/calls >=
+	// FailureRatio (the boundary trips: 3 failures in 10 calls trip 0.3).
+	// From 0 (disabled) to 1; 1 trips only when every call in the window
+	// failed.
 	FailureRatio float64
 	// Window is the length of the sliding window for FailureRatio. Default
 	// [DefaultWindow]; at most [MaxDurationLimit].
@@ -85,17 +89,24 @@ type CircuitBreakerConfig struct {
 	// WindowBuckets is the number of fixed buckets the window is split
 	// into, from 1 to [MaxWindowBuckets]; memory is constant. Default
 	// [DefaultWindowBuckets]. Window/WindowBuckets must be at least 1ms.
+	// Buckets are aligned to multiples of Window/WindowBuckets since the
+	// breaker was created. The window holds the current bucket and the
+	// WindowBuckets-1 before it: a bucket that starts at s counts while
+	// now < s+Window and drops out whole at exactly s+Window.
 	WindowBuckets int
 	// MinRequests is the smallest number of calls in the window for
-	// FailureRatio to apply. Default [DefaultMinRequests]; at most
+	// FailureRatio to apply (calls >= MinRequests; 1 lets one failed call
+	// trip a ratio). Default [DefaultMinRequests]; at most
 	// [MaxBreakerCount].
 	MinRequests int
 	// OpenDuration is how long the breaker stays open before it lets
 	// probes through. Default [DefaultOpenDuration]; at most
 	// [MaxDurationLimit].
 	OpenDuration time.Duration
-	// HalfOpenProbes is the number of probe calls let through in the
-	// half-open state; the breaker closes once that many succeed. Default
+	// HalfOpenProbes is the number of probe calls let through in each
+	// half-open period; the breaker closes once successes >=
+	// HalfOpenProbes and reopens on the first failure. 1 means a single
+	// probe at a time and one success to close. Default
 	// [DefaultHalfOpenProbes]; at most [MaxBreakerCount].
 	HalfOpenProbes int
 	// IsFailure reports whether an error counts as a failure. Default
@@ -351,7 +362,7 @@ func (b *CircuitBreaker) record(gen uint64, o outcome) []StateChange {
 		if o == outcomeSuccess {
 			b.failures = 0
 		} else {
-			b.failures++
+			b.failures = satInc(b.failures)
 		}
 		// A success can complete MinRequests with a failure ratio at or
 		// above the threshold, so check after every counted result.
@@ -380,7 +391,10 @@ func (b *CircuitBreaker) tripped(now time.Time) bool {
 	}
 	if b.window != nil {
 		total, failed := b.window.counts(now)
-		return total >= b.minRequests && float64(failed) >= b.ratio*float64(total)
+		// Divide rather than multiply: failed/total is correctly rounded,
+		// so a ratio exactly at the threshold (3/10 against 0.3) compares
+		// equal, while 0.3*10 rounds to 3.0000000000000004 and would not.
+		return total > 0 && total >= b.minRequests && float64(failed)/float64(total) >= b.ratio
 	}
 	return false
 }
@@ -446,10 +460,26 @@ func (w *window) add(t time.Time, failure bool) {
 	if b.index != idx {
 		*b = bucket{index: idx}
 	}
-	b.total++
+	b.total = satInc(b.total)
 	if failure {
-		b.failure++
+		b.failure = satInc(b.failure)
 	}
+}
+
+// satInc returns n+1, or n if that would overflow.
+func satInc(n int) int {
+	if n == math.MaxInt {
+		return n
+	}
+	return n + 1
+}
+
+// satAdd returns a+b for non-negative a and b, saturating at math.MaxInt.
+func satAdd(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
 }
 
 func (w *window) counts(t time.Time) (total, failure int) {
@@ -457,8 +487,8 @@ func (w *window) counts(t time.Time) (total, failure int) {
 	n := int64(len(w.buckets))
 	for _, b := range w.buckets {
 		if b.index >= 0 && b.index > idx-n && b.index <= idx {
-			total += b.total
-			failure += b.failure
+			total = satAdd(total, b.total)
+			failure = satAdd(failure, b.failure)
 		}
 	}
 	return total, failure
