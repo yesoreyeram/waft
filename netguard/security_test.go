@@ -185,8 +185,27 @@ func (f fakeH3) DialClientConn(context.Context, string, *url.URL, func()) (http.
 
 // setHTTP3 sets net/http's unexported HTTP/3 protocol bit, as x/net's
 // HTTP/3 support does through a linkname (http.go:protocolSetHTTP3).
-func setHTTP3(p *http.Protocols) {
-	(*struct{ bits uint8 })(unsafe.Pointer(p)).bits |= 1 << 3
+// It writes through unsafe only after checking the layout it assumes
+// (Go 1.27: struct{ bits uint8 }, HTTP/1, HTTP/2, unencrypted HTTP/2 and
+// HTTP/3 in bits 0 to 3), and skips the test otherwise, so a changed
+// layout cannot corrupt memory.
+func setHTTP3(t *testing.T, p *http.Protocols) {
+	t.Helper()
+	typ := reflect.TypeFor[http.Protocols]()
+	if typ.Kind() != reflect.Struct || typ.NumField() != 1 || typ.Field(0).Name != "bits" ||
+		typ.Field(0).Type.Kind() != reflect.Uint8 || typ.Size() != 1 {
+		t.Skip("http.Protocols is no longer struct{ bits uint8 }; cannot set the HTTP/3 bit")
+	}
+	bits := func(q *http.Protocols) *uint8 { return &(*struct{ bits uint8 })(unsafe.Pointer(q)).bits }
+	// The known bits must still be where the exported setters put them.
+	var probe http.Protocols
+	probe.SetHTTP1(true)
+	probe.SetHTTP2(true)
+	probe.SetUnencryptedHTTP2(true)
+	if *bits(&probe) != 0b0111 {
+		t.Skip("http.Protocols bit layout changed; cannot set the HTTP/3 bit")
+	}
+	*bits(p) |= 1 << 3
 }
 
 // TestRegisteredProtocolsNotCarriedOver pins that nothing registered on
@@ -221,7 +240,7 @@ func TestRegisteredProtocolsNotCarriedOver(t *testing.T) {
 	t.Run("HTTP/3", func(t *testing.T) {
 		var dials, trips atomic.Int32
 		p := new(http.Protocols)
-		setHTTP3(p)
+		setHTTP3(t, p)
 		base := &http.Transport{Protocols: p, TLSClientConfig: &tls.Config{RootCAs: pool}}
 		base.RegisterProtocol("http/3", fakeH3{&dials, &trips})
 		// Control: the base itself dials with the HTTP/3 transport.
