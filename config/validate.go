@@ -69,7 +69,10 @@ func (e *Errors) Addf(path, format string, args ...any) {
 // errors an error exposes through its own As method are recorded with
 // their paths too, alongside those its Unwrap reaches (each once), but As
 // can expose only one value of each type, so multi-error types should
-// implement Unwrap() []error. Each error of a join is its own problem,
+// implement Unwrap() []error; when an error exposes field errors only
+// through As and is not itself one of them, its whole text is recorded
+// under prefix as well, so no problem it holds is lost. An empty, non-nil
+// [*Errors] is recorded as a problem. Each error of a join is its own problem,
 // whether or not it holds field errors. A non-nil err always records at
 // least one problem: if nothing else is found, its text under prefix. A
 // nil *Errors or *FieldError passed as a non-nil error is recorded as a
@@ -107,6 +110,12 @@ func (e *Errors) Nest(prefix string, err error) {
 	}
 	switch x := err.(type) {
 	case *Errors:
+		if len(x.list) == 0 {
+			// An empty *Errors is a failure to its other callers, so it
+			// must not pass here.
+			e.Add(prefix, "validation returned an empty *config.Errors as its error")
+			return
+		}
 		for _, fe := range x.list {
 			e.Add(joinPath(prefix, fe.Path), fe.Message)
 		}
@@ -121,8 +130,9 @@ func (e *Errors) Nest(prefix string, err error) {
 	before := len(e.list)
 	// Field errors the error's own As method exposes, which wrapping
 	// alone would not reveal, such as those of a multi-error type.
+	var whole bool
 	if a, ok := err.(interface{ As(any) bool }); ok {
-		e.nestAs(prefix, a)
+		whole = e.nestAs(prefix, a, err.Error())
 	}
 	fromAs := len(e.list)
 	switch x := err.(type) {
@@ -132,6 +142,13 @@ func (e *Errors) Nest(prefix string, err error) {
 		}
 	case interface{ Unwrap() error }:
 		e.Nest(prefix, x.Unwrap())
+	default:
+		if fromAs > before && !whole {
+			// As yields at most one error of each type, so an error
+			// that exposes its parts only through As may hold more
+			// problems than were recorded: keep its whole text too.
+			e.Add(prefix, err.Error())
+		}
 	}
 	e.dropRepeats(before, fromAs)
 	if len(e.list) == before {
@@ -142,22 +159,27 @@ func (e *Errors) Nest(prefix string, err error) {
 }
 
 // nestAs records under prefix the field errors that a's own As method
-// yields. As yields at most one value of each type.
-func (e *Errors) nestAs(prefix string, a interface{ As(any) bool }) {
+// yields. As yields at most one value of each type. It reports whether
+// one of them is the whole error, whose text is text.
+func (e *Errors) nestAs(prefix string, a interface{ As(any) bool }, text string) (whole bool) {
 	var many *Errors
 	if a.As(&many) && many != nil {
 		for _, fe := range many.list {
 			e.Add(joinPath(prefix, fe.Path), fe.Message)
 		}
+		whole = len(many.list) > 0 && many.Error() == text
 	}
 	var onePtr *FieldError
 	if a.As(&onePtr) && onePtr != nil {
 		e.Add(joinPath(prefix, onePtr.Path), onePtr.Message)
+		whole = whole || onePtr.Error() == text
 	}
 	var one FieldError
 	if a.As(&one) && (onePtr == nil || one != *onePtr) {
 		e.Add(joinPath(prefix, one.Path), one.Message)
+		whole = whole || one.Error() == text
 	}
+	return whole
 }
 
 // dropRepeats removes from e.list[mid:] each entry that repeats one in

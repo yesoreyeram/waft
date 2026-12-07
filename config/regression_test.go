@@ -295,3 +295,51 @@ func TestErrorsNestNeverDropsOrCollapses(t *testing.T) {
 		t.Errorf("nil Errors.Error() = %q", s)
 	}
 }
+
+// asList holds several errors, as some multi-error types do, and exposes
+// them only through As, which yields the first match of each type.
+type asList []error
+
+func (l asList) Error() string {
+	s := make([]string, len(l))
+	for i, err := range l {
+		s[i] = err.Error()
+	}
+	return strings.Join(s, "; ")
+}
+
+func (l asList) As(target any) bool {
+	for _, err := range l {
+		if errors.As(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestErrorsNestNeverMasksFailures(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"empty *Errors", &Errors{}, []string{"http: validation returned an empty *config.Errors as its error"}},
+		{"empty *Errors wrapped", fmt.Errorf("x: %w", &Errors{}), []string{"http: validation returned an empty *config.Errors as its error"}},
+		{"As-only list with a plain failure", asList{FieldError{"tls", "bad"}, errors.New("db down")}, []string{"http.tls: bad", "http: tls: bad; db down"}},
+		{"As-only list of two field errors", asList{FieldError{"a", "bad"}, FieldError{"b", "bad"}}, []string{"http.a: bad", "http: a: bad; b: bad"}},
+		{"As-only error that is the field error", asOne{FieldError{"tls", "bad"}}, []string{"http.tls: bad"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs Errors
+			errs.Nest("http", tt.err)
+			var got []string
+			for _, fe := range errs.Fields() {
+				got = append(got, fe.Error())
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
