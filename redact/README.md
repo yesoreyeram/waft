@@ -26,6 +26,12 @@ error messages before anything leaves the process. Standard library only.
   or inside a run of adjacent masks, is never redacted again, while text glued
   to a mask (`[redacted]hunter2`) still is. A URL whose user name is already a
   mask (`postgres://[redacted]:hunter2@db`) still has its password masked.
+  This holds for every entry point, also near the budget: `Attr(Attr(a))`
+  equals `Attr(a)`, a second `Handler` in a chain changes nothing,
+  `Header(Header(h))` equals `Header(h)`, and `Error` returns a message
+  that gives itself again as an error. No part of a result costs more to
+  redact again than its source did: a redacted value longer than its source
+  (masks can be longer than what they replace) is charged the difference.
 - The slog traversal is bounded (100 levels; 10,000 attributes, `LogValue`
   calls and formatted elements, fields and map entries per record or call);
   a self-referential `LogValuer`, or a map, slice or pointer that holds
@@ -33,7 +39,11 @@ error messages before anything leaves the process. Standard library only.
   size of a value is charged to the same budget before it is done (one more
   visit per KiB of text read or written, and per KiB copied by a value
   receiver's `LogValue`, `Error` or `String` method or by reading a map
-  entry), so a value shared by many attributes cannot multiply it. Once
+  entry, and per map entry copied; sorting a map's keys and checking them
+  for equal keys is charged ⌈log2(n+1)⌉+1 times the cost of every key; a
+  method's result is checked against the budget before it is read), so a
+  value shared by many attributes cannot multiply it. A charge that fails
+  spends the budget, so everything after it fails closed. Once
   the budget is spent, the rest of a group, record or `With` call is one
   `[redacted]=[redacted]` attribute, not a copy of every attribute left.
   So is an attribute whose key costs more than the budget left: the key is
@@ -89,7 +99,8 @@ error messages before anything leaves the process. Standard library only.
   error is masked otherwise (`fmt.Errorf` `%w` errors, whose message is made
   with them, are called as usual); any string, key or method result that
   would pass 1 MiB of text is masked before it is copied; and a map whose
-  keys are too costly to sort (such as `[1000000]byte` keys, or string keys
+  entries are too costly to copy and sort (such as 2,000 `int` keys,
+  `[1000000]byte` keys, or string keys, or interface keys' type names,
   sharing a multi-MiB prefix) is masked whole.
 - A `Redactor` is immutable and safe for concurrent use. There is no global
   state.

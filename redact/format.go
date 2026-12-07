@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"math/big"
+	"math/bits"
 	"net"
 	"net/url"
 	"os"
@@ -68,8 +69,11 @@ var (
 //     own fields, then ": " and the error it wraps;
 //   - any other value whose type implements error or [fmt.Stringer] is
 //     written as the result of its Error or String method, in that order,
-//     called through [text]; Format, MarshalText and MarshalJSON are never
-//     called, and neither are the methods of unexported struct fields.
+//     called through [guard]; the result is checked against the text
+//     limit and the budget before it is read, then masked if it holds a
+//     recovered panic (see [panicked]). Format, MarshalText and
+//     MarshalJSON are never called, and neither are the methods of
+//     unexported struct fields.
 //     An Error method cannot be bounded once called, so that of any other
 //     error that wraps errors (an Unwrap method), which may write their
 //     messages, is called only once the errors it wraps, counted once for
@@ -95,15 +99,17 @@ var (
 //     each Error, String and LogValue call. A method called on a value
 //     larger than 1 KiB, which copies it, uses one more visit for each
 //     KiB, and so does each KiB of text written;
-//   - a map whose entries cost more to copy and sort than the visits
-//     left, masked as a whole: a map with more entries than that, whose
-//     keys and values are large (reading an entry copies its key and
-//     value: one visit per KiB of each entry), or whose keys are arrays,
-//     structs or interfaces holding more values in all than that (each key
-//     costs one visit for each value past its first that comparing it may
-//     look at, and one for each KiB of each string it holds, since
-//     comparing strings that share a long prefix reads it; a
-//     map[[1000000]byte]T is masked). The cost of a key type
+//   - a map whose entries cost more to copy, sort and check for equal
+//     keys than the visits left, masked as a whole, the budget spent.
+//     Copying an entry costs one visit, and one more per KiB of its key
+//     and value. Sorting n keys and checking neighbours is charged
+//     ⌈log2(n+1)⌉+1 rounds of comparisons, each costing every key once:
+//     one visit for each value that comparing it may look at, one for
+//     each KiB of each string it holds, since comparing strings that share
+//     a long prefix reads it, and one for each KiB of the type name of
+//     each value an interface holds, since keys of different types are
+//     ordered by type name. So a map of 700 int keys fits in the
+//     budget, and a map[[1000000]byte]T does not. The cost of a key type
 //     is found once per type, in time linear in the types it is made of;
 //   - a write that would take the text past maxFormatLen (a long string,
 //     map key or Error or String result), or cost more visits than are
@@ -137,10 +143,16 @@ func formatAny(x any, b *budget, depth int) (s string, cut bool) {
 	return string(f.buf), f.cut
 }
 
-// takeN uses up n visits, or reports false, using up none, if fewer are
-// left.
+// takeN uses up n visits, or reports false if fewer are left. A charge
+// that fails spends the budget: the work it was for is not done, and
+// nothing after it is looked into either, so everything past the budget
+// fails closed. A later part that would cost less is not reached, so the
+// result does not depend on which parts happen to be cheap, and redacting
+// a result again, which never costs more for any part, reaches every part
+// the first call did.
 func (b *budget) takeN(n int) bool {
 	if n > b.left {
+		b.left = 0
 		return false
 	}
 	b.left -= n
@@ -159,12 +171,15 @@ func (f *formatter) mask() {
 // too. It is checked before text whose length is known is made, so that
 // text which would not fit is not made at all.
 func (f *formatter) fits(n int) bool {
-	if f.full || n > maxFormatLen-len(f.buf) || textCost(n) > f.b.left {
-		f.full = true
-		f.mask()
-		return false
+	if !f.full && n <= maxFormatLen-len(f.buf) && textCost(n) <= f.b.left {
+		return true
 	}
-	return true
+	if textCost(n) > f.b.left {
+		f.b.left = 0 // a failed charge spends the budget (see [budget.takeN])
+	}
+	f.full = true
+	f.mask()
+	return false
 }
 
 // textCost is the number of visits that copying n bytes of text costs on
@@ -227,11 +242,19 @@ func (f *formatter) push(v reflect.Value) bool {
 func (f *formatter) pop() { f.path = f.path[:len(f.path)-1] }
 
 // method writes the result of an Error or String method, or the mask if it
-// panics or does not fit.
+// panics or does not fit. The result is checked against the text limit
+// and the budget before it is read at all: a method may return the same
+// long string each time it is called, at no cost to itself.
 func (f *formatter) method(m func() string) {
-	if s := text(m); s == Mask {
+	s := guard(m, Mask)
+	switch {
+	case s == Mask:
 		f.mask()
-	} else {
+	case !f.fits(len(s)):
+	case panicked(s):
+		f.b.left -= textCost(len(s)) // it was read
+		f.mask()
+	default:
 		f.write(s)
 	}
 }
@@ -595,18 +618,18 @@ func (f *formatter) wraps(err error, depth int) bool {
 			if !f.b.takeN(copyCost(t, errorType)) {
 				return false
 			}
-			s := text(e.Error)
+			s := guard(e.Error, Mask)
 			if s == Mask {
 				return false
 			}
-			n = len(s)
+			// Checked against the text limit and the budget before it
+			// is read (see [panicked]).
+			total += len(s)
+			return total <= maxFormatLen && f.b.takeN(textCost(len(s))) && !panicked(s)
 		}
 		total += n
 		if total > maxFormatLen || !f.b.takeN(textCost(n)) {
 			return false
-		}
-		if !wrapper {
-			return true
 		}
 		type wrapped struct {
 			errs []error
@@ -650,32 +673,43 @@ func (f *formatter) list(v reflect.Value, depth int) {
 	f.buf = append(f.buf, ']')
 }
 
-// mapValue writes map v with its keys sorted. Sorting looks into the keys,
-// so before it the cost of the keys is charged to the budget, and a map
-// whose keys cost more than the visits left is masked whole (see
-// [keyCost]).
+// mapValue writes map v with its keys sorted. Copying the entries,
+// sorting them and checking them for equal keys looks into every key
+// several times, so all of it is charged to the budget before any entry is
+// copied, from quantities that do not depend on the order map iteration
+// gives the entries: one visit per entry copied, and one more per KiB of
+// its key and value; and, for each of the ⌈log2(n+1)⌉+1 rounds of
+// comparisons that sorting n keys and then checking neighbours for
+// equality is charged, the cost of every key (see [keyCost]). A map that
+// costs more than the visits left is masked whole, and the budget is
+// spent.
 func (f *formatter) mapValue(v reflect.Value, depth int) {
 	n := v.Len()
 	if n == 0 {
 		f.write("map[]")
 		return
 	}
-	if n > f.b.left {
-		f.mask() // too many entries to sort and write: mask it whole
-		return
-	}
-	// Reading an entry copies its key and value: charge one visit per KiB
-	// for every entry, before any is copied.
 	kt, et := v.Type().Key(), v.Type().Elem()
-	perEntry := int(min((kt.Size()+et.Size())>>10, maxVisits+1))
-	if !f.b.takeN(min(n*perEntry, f.b.left+1)) {
-		f.mask()
+	perEntry := 1 + int(min((kt.Size()+et.Size())>>10, maxVisits+1))
+	if !f.b.takeN(min(n, f.b.left+1) * perEntry) {
+		f.mask() // too many entries, or too large, to copy
 		return
 	}
-	// Keys of a type without interfaces or strings all cost the same:
-	// check before copying any of them.
-	static := typeCost(kt, f.b.left+1)
-	if static >= 0 && !f.b.takeN(min(n*(static-1), f.b.left+1)) {
+	// The keys' cost: the same for every key of a type without
+	// interfaces or strings, found from the type; otherwise counted key
+	// by key, in full before any is charged, so that the decision does
+	// not depend on iteration order. The count stops once it passes the
+	// visits left: the map is masked then.
+	keys, limit := 0, f.b.left
+	if static := typeCost(kt, limit+1); static >= 0 {
+		keys = n * static // n, static <= maxVisits+2: no overflow
+	} else {
+		for it := v.MapRange(); it.Next() && keys <= limit; {
+			keys += keyCost(it.Key(), limit+1)
+		}
+	}
+	rounds := bits.Len(uint(n)) + 1
+	if !f.b.takeN(min(rounds*keys, limit+1)) {
 		f.mask()
 		return
 	}
@@ -683,29 +717,12 @@ func (f *formatter) mapValue(v reflect.Value, depth int) {
 		return
 	}
 	defer f.pop()
-	if static < 0 {
-		// Keys whose cost depends on their value are counted before any
-		// is charged, so that the decision, and the budget left after
-		// it, do not depend on the order map iteration gives them. The
-		// count stops once it passes the visits left; such a map uses
-		// them all up (the counting was work) and is masked.
-		left, total := f.b.left, 0
-		for it := v.MapRange(); it.Next() && total <= left; {
-			total += keyCost(it.Key(), left+1) - 1
-		}
-		if total > left {
-			f.b.left = 0
-			f.mask()
-			return
-		}
-		f.b.left -= total
-	}
 	type entry struct{ k, v reflect.Value }
 	entries := make([]entry, 0, n)
 	for it := v.MapRange(); it.Next(); {
 		entries = append(entries, entry{it.Key(), it.Value()})
 	}
-	slices.SortStableFunc(entries, func(a, b entry) int { return compareKeys(a.k, b.k, 0) })
+	slices.SortFunc(entries, func(a, b entry) int { return compareKeys(a.k, b.k, 0) })
 	// Distinct keys that compare equal (NaNs, or keys holding them) keep
 	// the map's random iteration order, so the text, and a hash of it,
 	// would change from call to call. Fail closed instead.
@@ -806,7 +823,9 @@ func staticCost(t reflect.Type) typeInfo {
 // keyCost is [typeCost] for the key k, whose type may hold interfaces and
 // strings: it looks at the values interfaces hold, and counts a string as
 // one value and one more per KiB, since comparing two strings that share
-// a long prefix reads it, stopping past limit and, as [compareKeys] does,
+// a long prefix reads it, and the value an interface holds one more per
+// KiB of the name of its type, which comparing keys of different types
+// reads, stopping past limit and, as [compareKeys] does,
 // below maxDepth levels of nesting, so a key that holds a long chain of
 // interfaces costs no more than the levels compared. It takes time linear
 // in the values it counts, not in the bytes of their strings.
@@ -826,7 +845,10 @@ func keyCostAt(k reflect.Value, limit, depth int) int {
 		if k.IsNil() {
 			return 1
 		}
-		return keyCostAt(k.Elem(), limit, depth+1)
+		// Keys of different dynamic types are ordered by the names of
+		// their types, which a comparison reads: one more visit per KiB.
+		name := textCost(len(k.Elem().Type().String()))
+		return min(name+keyCostAt(k.Elem(), limit, depth+1), limit+1)
 	case reflect.String:
 		return min(1+textCost(k.Len()), limit+1)
 	case reflect.Array:

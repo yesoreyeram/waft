@@ -449,6 +449,13 @@ func target(m []int) (int, int) {
 // nil pointer), the result is [Mask]: the parts that were written could
 // hold the start of a secret whose end was cut, which the rules would not
 // match.
+//
+// The result is a fixed point: as the message of an error, it gives
+// itself again. So it is [Mask] too if redacting the message would take
+// it past the text limit of the formatter (masks can be longer than what
+// they replace) or past the budget, which charges the message as
+// [Redactor.Attr] charges a string, or if it holds text that the
+// formatter takes for a recovered panic, "(PANIC=".
 func (r *Redactor) Error(err error) string {
 	if err == nil {
 		return ""
@@ -458,7 +465,29 @@ func (r *Redactor) Error(err error) string {
 	if cut {
 		return Mask
 	}
-	return r.String(s)
+	red, ok := r.redactText(s, &b)
+	if !ok || len(red) > maxFormatLen || panicked(red) {
+		return Mask
+	}
+	return red
+}
+
+// redactText returns [Redactor.String] of s, having charged budget b for
+// reading s, one visit per KiB, before, and for the result, if it is
+// longer, after: masks can be longer than the text they replace, and
+// whatever reads the result again (the next handler, or a second
+// redaction) reads all of it. It reports false, the budget spent, if b
+// does not have either charge. So redacting the result again never costs
+// more than redacting s did.
+func (r *Redactor) redactText(s string, b *budget) (string, bool) {
+	if !b.takeN(textCost(len(s))) {
+		return "", false
+	}
+	red := r.String(s)
+	if !b.takeN(max(textCost(len(red))-textCost(len(s)), 0)) {
+		return "", false
+	}
+	return red, true
 }
 
 // guard returns f(), or fallback if f panics. Every call into code outside
@@ -474,16 +503,13 @@ func guard[T any](f func() T, fallback T) (out T) {
 	return f()
 }
 
-// text returns the string made by f, which calls code outside this
-// package, or [Mask] if f panics. fmt recovers panics in the methods it
-// calls and prints them as "%!v(PANIC=...)"; such text is masked too, so
-// the panic message is never passed on.
-func text(f func() string) string {
-	s := guard(f, Mask)
-	if strings.Contains(s, "(PANIC=") {
-		return Mask
-	}
-	return s
+// panicked reports whether s, the result of a method outside this
+// package, holds a panic that fmt recovered: fmt recovers panics in the
+// methods it calls and writes them as "%!v(PANIC=...)". Such text is
+// masked, so the panic message is never passed on. Callers check s
+// against the budget and the text limit first: this reads all of it.
+func panicked(s string) bool {
+	return strings.Contains(s, "(PANIC=")
 }
 
 // SensitiveKey reports whether key matches one of the key rules.

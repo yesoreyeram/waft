@@ -70,20 +70,33 @@ import (
 // entry and method call) is a visit, and so is a value too deep to look
 // into. Work that grows with the input is charged before it is done: a
 // LogValue, Error or String call on a value over 1 KiB costs one more
-// visit per KiB it copies; each KiB of a key, of a string redacted and of
-// formatted text, and of the key and value of a map entry read, one
-// more; and sorting a map one more per key value past the first that
-// comparing keys may look at. An attribute reached after the budget runs
-// out is not copied: the rest of its group (or record, or WithAttrs call)
-// is replaced with one attribute whose key and value are [Mask]. So is an
-// attribute whose key costs more than the visits left: its key is not
-// passed on, since the next handler would write it. An attribute whose
-// string value costs more than the visits left keeps its key, and its
-// value is replaced with the mask; inside a
-// formatted value, the rest of the value is. A string, key or method
-// result that would take a formatted value past 1 MiB, or past the
-// budget, is masked before it is copied, and so is the rest of that
-// value.
+// visit per KiB it copies; each KiB of a key, of a string redacted, of
+// formatted text written and again when it is checked, of a method's
+// result (checked before it is read), and of the key and value of a map
+// entry copied, one more; each map entry copied one more; and sorting a
+// map and checking it for equal keys the cost of every key,
+// ⌈log2(n+1)⌉+1 times for n keys (a map that costs more is masked
+// whole). A redacted string or error message longer than its source
+// (masks can be longer than what they replace) costs one more visit per
+// KiB of the difference.
+//
+// A charge that fails spends the budget: the attribute it was for, and
+// everything after it, fail closed, even parts that would cost less. An
+// attribute reached after the budget runs out is not copied: the rest of
+// its group (or record, or WithAttrs call) is replaced with one attribute
+// whose key and value are [Mask]. So is an attribute whose key costs more
+// than the visits left: its key is not passed on, since the next handler
+// would write it. An attribute whose string value costs more than the
+// visits left keeps its key, and its value is replaced with the mask. A
+// string, key or method result that would take a formatted value past 1
+// MiB, or past the budget, is masked before it is copied, and so is the
+// rest of that value.
+//
+// The result is a fixed point: Attr of it is equal to it. Redacting
+// already redacted text changes nothing (see [Redactor.String]), a mask
+// is never masked or hashed again, and no part of the result costs more
+// to redact than its source did, so a second call reaches every part that
+// the first did, and passes it on unchanged.
 func (r *Redactor) Attr(a slog.Attr) slog.Attr {
 	b := budget{left: maxVisits}
 	return r.attr(a, &b, 0)
@@ -149,12 +162,14 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 	case slog.KindString:
 		// Redacting a string reads all of it: charge it before, so that
 		// one long string shared by many attributes is not read again
-		// for each of them past the budget.
+		// for each of them past the budget; and charge a result longer
+		// than s too (see [Redactor.redactText]).
 		s := v.String()
-		if !b.takeN(textCost(len(s))) {
+		red, ok := r.redactText(s, b)
+		if !ok {
 			return slog.StringValue(Mask)
 		}
-		if red := r.String(s); red != s {
+		if red != s {
 			return slog.StringValue(red)
 		}
 	case slog.KindGroup:
@@ -174,7 +189,13 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 			if cut {
 				return slog.StringValue(Mask)
 			}
-			return slog.StringValue(r.String(s))
+			// The message is then redacted as a string is: writing it
+			// was charged, and so is reading it to redact it.
+			red, ok := r.redactText(s, b)
+			if !ok {
+				return slog.StringValue(Mask)
+			}
+			return slog.StringValue(red)
 		}
 		// Pass on only the checked text, never the value itself: the next
 		// handler might log another form of it, such as its MarshalJSON or
@@ -186,7 +207,8 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		// whose end was cut, such as a PEM header and body without the
 		// footer that the rule needs, and would pass the check.
 		s, cut := formatAny(v.Any(), b, depth)
-		if cut {
+		// Checking the text reads it again: charge it as a string.
+		if cut || !b.takeN(textCost(len(s))) {
 			return slog.StringValue(Mask)
 		}
 		if r.matched(s) {
@@ -264,10 +286,17 @@ func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 // Handle redacts the message and attributes of rec into a new record and
-// passes it to the next handler.
+// passes it to the next handler. The message is redacted first, and is
+// charged to the record's budget as a string attribute is: a message that
+// costs more than the budget is replaced with [Mask], and so are the
+// attributes after it.
 func (h *Handler) Handle(ctx context.Context, rec slog.Record) error {
-	out := slog.NewRecord(rec.Time, rec.Level, h.r.String(rec.Message), rec.PC)
 	b := budget{left: maxVisits}
+	msg, ok := h.r.redactText(rec.Message, &b)
+	if !ok {
+		msg = Mask
+	}
+	out := slog.NewRecord(rec.Time, rec.Level, msg, rec.PC)
 	out.AddAttrs(redactAttrs(rec.Attrs, rec.NumAttrs(), &b, func(a slog.Attr) slog.Attr {
 		return h.attr(a, &b)
 	})...)

@@ -61,8 +61,8 @@ All notable changes to this module are documented here. The format follows
   before it is copied, as is the rest of the value; a `*big.Int`,
   `*big.Rat` or `net.IP` too long to fit is masked without calling
   `String`; a method call on a large value costs one visit per KiB it
-  copies; and sorting a map costs one visit per key value past the first
-  that comparing keys may look at, so a map whose keys cost more than the
+  copies; and copying, sorting and checking a map's entries is charged
+  before it is done (see below), so a map whose keys cost more than the
   budget left (`map[[1000000]byte]T`) is masked whole. A user `String` or
   `Error` method that builds a huge string is only bounded after it
   returns. Errors logged through `Attr` and `Handler` are written by the
@@ -197,3 +197,50 @@ All notable changes to this module are documented here. The format follows
   returned by an `Unwrap` method, no longer panics while the wrapped errors
   are counted; it is masked (a nil `*net.OpError` is written `<nil>`, as its
   `Error` method writes it).
+- Redacting a result again changes nothing, for every entry point and every
+  shape of value: `Attr(Attr(a))` equals `Attr(a)`, a second `Handler` in a
+  chain passes on what the first did, `Error(errors.New(Error(err)))` equals
+  `Error(err)`, and `Header(Header(h))` equals `Header(h)`. Three gaps let
+  a second call mask what the first kept, near the budget:
+  - Masks can be longer than what they replace (`x x` becomes
+    `[redacted] [redacted]`), so a redacted string cost more to read the
+    second time. A string, error message, header value or record message
+    whose redacted form is longer now costs one more visit per KiB of the
+    difference, and is masked if the budget does not have it.
+  - Formatted text was charged per write, a KiB at a time, so a struct of
+    fields with long names and values cost a visit per 2 KiB, while the
+    same text as a string cost one per KiB. Checking the text against the
+    rules, which reads it again, now costs one visit per KiB too.
+  - A charge that failed left the budget as it was, so a cheaper part
+    after it was still read; a second call, which had more left at that
+    point, could then pay for the expensive part and run out before the
+    cheaper one. A charge that fails now spends the budget: everything
+    after it fails closed, in `Attr`, `Handler`, `Header`, `Error` and the
+    formatter alike.
+  `Error` also returns the mask for a message that redaction makes longer
+  than the formatter's 1 MiB text limit, or that holds `(PANIC=`, the text
+  the formatter masks as a recovered panic, since either would be masked
+  the second time. `FuzzAttrIdempotent` checks `Attr`, chained handlers and
+  `Error` on strings, errors, joined errors, maps, slices, structs,
+  pointers, LogValuers, sensitive groups and masks, repeated so that the
+  budget runs out at varying points.
+- Every copy, comparison and scan is charged before it is done:
+  - A map costs one visit per entry copied, on top of a visit per KiB of
+    its key and value, and sorting its keys and checking neighbours for
+    equal keys costs ⌈log2(n+1)⌉+1 rounds of comparisons for n keys, each
+    round the cost of every key. Each key was charged once, although the
+    sort compares it about log2(n) times and the equal-key check once
+    more, and small entries were copied and sorted without a charge of
+    their own. A map of 2,000 `int` keys is now masked whole; one of 700
+    fits.
+  - Interface keys of different dynamic types are ordered by type name;
+    each KiB of that name now costs a visit, so keys whose type names share
+    a multi-MiB prefix mask the map instead of being compared in full
+    (they were written in a few bytes, and so cost almost nothing).
+  - The result of an `Error` or `String` method is checked against the
+    text limit and the budget before it is scanned for `(PANIC=`: a method
+    that returns the same 8 MiB string each time was scanned in full for
+    every attribute that held it.
+  - The message of a record is charged to the record's budget, as a string
+    attribute is; one that costs more than the budget is masked, and so are
+    the attributes after it.

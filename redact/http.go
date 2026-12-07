@@ -15,14 +15,18 @@ import (
 //
 // The work is bounded as for [Redactor.Attr]: one call has a budget of
 // 10,000 visits. Each value costs one visit, and each KiB of a value or a
-// name one more, charged before it is read. Names are taken in sorted
+// name one more, charged before it is read; so does each KiB by which a
+// redacted value is longer than the value, since masks can be longer than
+// what they replace. A charge that fails spends the budget: every value
+// after it is masked too. Names are taken in sorted
 // order, so which values the budget reaches does not depend on map
 // iteration order. Sorting is charged before it starts, from quantities
 // that do not depend on that order either: n·⌈log2(n+1)⌉ comparisons for
 // n names, each one visit and one more per KiB of the longest name (see
 // [sortCost]). If that costs more than the budget, every value is the
 // plain [Mask], unread. So the same header gives the same result in any
-// map order, and redacting the result again changes nothing. A value the
+// map order, and redacting the result again changes nothing: no part of
+// the result costs more to redact again than its source did. A value the
 // budget does not reach, or every value of a name it cannot afford to
 // check, is replaced with the plain [Mask]
 // without being read, hashed or copied. The result always has the same
@@ -52,12 +56,20 @@ func (r *Redactor) Header(h http.Header) http.Header {
 		redacted := make([]string, len(values))
 		for i, v := range values {
 			switch {
-			case !checked || !b.take() || !b.takeN(textCost(len(v))):
+			case !checked || !b.take():
 				redacted[i] = Mask
 			case sensitive:
-				redacted[i] = r.mask(v)
+				if b.takeN(textCost(len(v))) {
+					redacted[i] = r.mask(v)
+				} else {
+					redacted[i] = Mask
+				}
 			default:
-				redacted[i] = r.String(v)
+				if red, ok := r.redactText(v, &b); ok {
+					redacted[i] = red
+				} else {
+					redacted[i] = Mask
+				}
 			}
 		}
 		out[name] = redacted
