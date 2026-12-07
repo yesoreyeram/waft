@@ -61,6 +61,11 @@ error messages before anything leaves the process. Standard library only.
   sensitive `WithGroup`) a value is masked without being looked into; with
   `WithHashKey` it is hashed over the text of the package's own bounded
   formatter, or masked plainly if a part of it was cut.
+- `URL` is a fixed point on its own result, even with rules that match mask
+  text: each masked part (the userinfo, each query or fragment parameter) is
+  checked again as it is emitted, and if a mask next to its neighbour makes a
+  new match, the part is masked further from its original text (so hashes
+  still correlate). The path is never changed.
 - URLs fail closed: a query or fragment parameter that is not validly
   percent-encoded is masked, since it cannot be checked. Fragments are decoded
   as paths, so a `+` stays a `+`. Userinfo passwords are always masked when

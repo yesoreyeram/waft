@@ -138,108 +138,193 @@ func sortCost(n, maxLen, limit int) int {
 // space; fragment parameters are decoded as in a path, where '+' is kept.
 //
 // The mask in the userinfo is percent-encoded, as URL syntax requires.
+//
+// The result is a fixed point: URL of the result, parsed, gives it again.
+// A mask put in place of a part can make a new match, of the mask with
+// its neighbour: with the rules "open" and `q=\[redacted\]`, masking the
+// value of "q=x-open-y" gives "q=[redacted]", which the second rule
+// matches whole. So each part redacted (the userinfo, and each query and
+// fragment parameter) is checked again as it is emitted, with the same
+// rules. If that would mask more, more is masked, from the original text
+// so that hashes still correlate: in the userinfo, the user name or the
+// password that the check would mask; in a parameter, the parameter as a
+// whole. The masked form is then checked once more, and if it were still
+// not a fixed point, which no rule set is known to cause, URL returns
+// [Mask] for the whole URL rather than a result that would change. Each
+// part is checked at most three times, so the work stays linear in the
+// length of the URL. The path is never changed, so it needs no check.
 func (r *Redactor) URL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
 	c := *u
 	if c.User != nil {
-		orig := c.User.Username()
-		name := orig
-		nameHit := r.matched(orig)
-		if pw, ok := c.User.Password(); ok {
-			// Every candidate is checked, and the union of what they
-			// cover is masked: the user name, the password, and the two
-			// as a whole, "name:password", which a rule may match alone
-			// or overlapping a match of one part (see [touched]).
-			pwHit := r.matched(pw)
-			inName, inPw := r.touched(orig, ":", pw)
-			nameHit, pwHit = nameHit || inName, pwHit || inPw
-			if nameHit {
-				name = r.mask(orig)
-			}
-			if r.maskPasswords || pwHit {
-				pw = r.mask(pw)
-			}
+		pw, hasPw := c.User.Password()
+		name, pw, ok := r.userinfo(c.User.Username(), pw, hasPw)
+		switch {
+		case !ok:
+			return Mask
+		case hasPw:
 			c.User = url.UserPassword(name, pw)
-		} else {
-			if nameHit {
-				name = r.mask(orig)
-			}
+		default:
 			c.User = url.User(name)
 		}
 	}
-	c.RawQuery = r.params(c.RawQuery, url.QueryUnescape)
+	query, ok := r.params(c.RawQuery, url.QueryUnescape)
+	if !ok {
+		return Mask
+	}
+	c.RawQuery = query
 	fragment := c.EscapedFragment()
 	c.Fragment, c.RawFragment = "", ""
 	s := c.String()
 	if fragment != "" {
-		s += "#" + r.params(fragment, url.PathUnescape)
+		fragment, ok = r.params(fragment, url.PathUnescape)
+		if !ok {
+			return Mask
+		}
+		s += "#" + fragment
 	}
 	return s
 }
 
+// userinfo returns the redacted user name and password (if hasPw), and
+// false if they do not reach a fixed point (see [Redactor.URL]). A part
+// is masked if [Redactor.userHits] finds it sensitive in the original, or
+// in the pair as emitted after masking; a masked part is always the mask
+// of its original text. Each round masks at least one more of the two
+// parts, so two rounds are enough; the third confirms.
+func (r *Redactor) userinfo(name, pw string, hasPw bool) (string, string, bool) {
+	maskName, maskPw := r.userHits(name, pw, hasPw)
+	for range 3 {
+		n, p := name, pw
+		if maskName {
+			n = r.mask(name)
+		}
+		if maskPw {
+			p = r.mask(pw)
+		}
+		// A hit on a part already masked changes nothing: the mask of a
+		// mask is itself.
+		inName, inPw := r.userHits(n, p, hasPw)
+		if (!inName || maskName) && (!inPw || maskPw) {
+			return n, p, true
+		}
+		maskName, maskPw = maskName || inName, maskPw || inPw
+	}
+	return "", "", false
+}
+
+// userHits reports which of the user name and the password URL masks:
+// a part with a pattern match, a part that a match of "name:password"
+// reaches into (see [Redactor.touched]), and the password if the
+// Redactor masks every password. Every candidate is checked, and the union
+// of what they cover is masked.
+func (r *Redactor) userHits(name, pw string, hasPw bool) (inName, inPw bool) {
+	inName = r.matched(name)
+	if !hasPw {
+		return inName, false
+	}
+	pairName, pairPw := r.touched(name, ":", pw)
+	return inName || pairName, r.maskPasswords || pairPw || r.matched(pw)
+}
+
 // params redacts an encoded "k=v&k2=v2" parameter list whose components
-// are decoded with unescape. A value that is sensitive (by its key or a
-// pattern match) is masked on its own. A key with a pattern match, or a
-// component that matches only as a whole, such as a token split at a
-// padding '=', is masked as a whole. It fails closed: a component that
-// cannot be decoded is masked.
-func (r *Redactor) params(raw string, unescape func(string) (string, error)) string {
+// are decoded with unescape, one parameter at a time (see
+// [Redactor.param]). It reports false if some parameter has no fixed
+// point.
+func (r *Redactor) params(raw string, unescape func(string) (string, error)) (string, bool) {
 	if raw == "" {
-		return raw
+		return raw, true
 	}
 	parts := strings.Split(raw, "&")
 	changed := false
 	for i, part := range parts {
-		key, value, eq := strings.Cut(part, "=")
-		k, kerr := unescape(key)
-		v, verr := unescape(value)
-		if kerr != nil {
-			// The key cannot be checked: mask the whole parameter.
-			parts[i] = r.mask(part)
-			changed = true
-			continue
+		out, ok := r.param(part, unescape)
+		if !ok {
+			return "", false
 		}
-		// Every candidate is checked, and the union of what they cover
-		// is masked: the key, the value, and the parameter as a whole,
-		// "k=v" or "k=" for an empty value, which a rule may match alone
-		// (such as one that needs the '=' after a key) or overlapping a
-		// match of the key or the value. A value that cannot be decoded
-		// is masked, and checked as a whole in its encoded form.
-		if verr != nil {
-			v = value
+		if out != part {
+			parts[i], changed = out, true
 		}
-		keyHit := r.matched(k)
-		valHit := verr != nil || value != "" && (r.SensitiveKey(k) || r.matched(v))
-		wholeHit := false
-		if eq {
-			inKey, inValue := r.touched(k, "=", v)
-			keyHit = keyHit || inKey
-			wholeHit = inKey || inValue
-		}
-		switch {
-		case keyHit && eq:
-			parts[i] = r.mask(k + "=" + v)
-		case keyHit:
-			parts[i] = r.mask(k)
-		case valHit && verr != nil:
-			parts[i] = key + "=" + r.mask(value) // mask the encoded text
-		case valHit:
-			parts[i] = key + "=" + r.mask(v)
-		case wholeHit:
-			// Only the whole matches, within the value: mask the whole,
-			// as a '=' may be part of a token ("Bearer abcdefgh==").
-			parts[i] = r.mask(k + "=" + v)
-		default:
-			continue
-		}
-		changed = true
 	}
 	if !changed {
-		return raw
+		return raw, true
 	}
-	return strings.Join(parts, "&")
+	return strings.Join(parts, "&"), true
+}
+
+// param redacts one encoded parameter (see [Redactor.paramOnce]), then
+// checks what it emits again: a mask in place of the value can make a new
+// match with the key. If redacting the result would change it, the
+// parameter is masked whole, from its original text; if even that would
+// change, which no rule set is known to cause, param reports false. A
+// mask holds no '&', '=' or '#', so the emitted text is read back as the
+// same one parameter.
+func (r *Redactor) param(part string, unescape func(string) (string, error)) (string, bool) {
+	out, whole := r.paramOnce(part, unescape)
+	if out == part {
+		return part, true // nothing masked: stable as it is
+	}
+	if again, _ := r.paramOnce(out, unescape); again == out {
+		return out, true
+	}
+	if again, _ := r.paramOnce(whole, unescape); again == whole {
+		return whole, true
+	}
+	return "", false
+}
+
+// paramOnce redacts one encoded parameter whose components are decoded
+// with unescape, and returns the parameter masked whole as well. A value
+// that is sensitive (by its key or a pattern match) is masked on its own.
+// A key with a pattern match, or a component that matches only as a
+// whole, such as a token split at a padding '=', is masked as a whole. It
+// fails closed: a component that cannot be decoded is masked.
+func (r *Redactor) paramOnce(part string, unescape func(string) (string, error)) (out, whole string) {
+	key, value, eq := strings.Cut(part, "=")
+	k, kerr := unescape(key)
+	v, verr := unescape(value)
+	if kerr != nil {
+		// The key cannot be checked: mask the whole parameter.
+		m := r.mask(part)
+		return m, m
+	}
+	// Every candidate is checked, and the union of what they cover is
+	// masked: the key, the value, and the parameter as a whole, "k=v" or
+	// "k=" for an empty value, which a rule may match alone (such as one
+	// that needs the '=' after a key) or overlapping a match of the key
+	// or the value. A value that cannot be decoded is masked, and checked
+	// as a whole in its encoded form.
+	if verr != nil {
+		v = value
+	}
+	if !eq {
+		whole = r.mask(k)
+	} else {
+		whole = r.mask(k + "=" + v)
+	}
+	keyHit := r.matched(k)
+	valHit := verr != nil || value != "" && (r.SensitiveKey(k) || r.matched(v))
+	wholeHit := false
+	if eq {
+		inKey, inValue := r.touched(k, "=", v)
+		keyHit = keyHit || inKey
+		wholeHit = inKey || inValue
+	}
+	switch {
+	case keyHit:
+		return whole, whole
+	case valHit && verr != nil:
+		return key + "=" + r.mask(value), whole // mask the encoded text
+	case valHit:
+		return key + "=" + r.mask(v), whole
+	case wholeHit:
+		// Only the whole matches, within the value: mask the whole, as a
+		// '=' may be part of a token ("Bearer abcdefgh==").
+		return whole, whole
+	}
+	return part, whole
 }
 
 // touched reports which of a and b the rules mask in a+sep+b, the two

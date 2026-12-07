@@ -244,3 +244,22 @@ All notable changes to this module are documented here. The format follows
   - The message of a record is charged to the record's budget, as a string
     attribute is; one that costs more than the budget is masked, and so are
     the attributes after it.
+- `URL` is a fixed point on its own result when a mask makes a new match
+  with its neighbour. With the rules `open` and `q=\[redacted\]`,
+  `?q=x-open-y` became `?q=[redacted]`, then `?[redacted]` on a second
+  call (fragments too); with `open` and `bob:\[redacted\]`, PII rules only,
+  `https://bob:x-open-y@h/` kept `bob` the first time and masked it the
+  second, and a user name masked whole could likewise make a new pair match
+  with the password. Each part URL masks is now checked again as it is
+  emitted, with the same rules: in the userinfo, a part that the check
+  would mask is masked too, until nothing changes (at most two rounds); a
+  parameter whose emitted form would change is masked whole. Masks are
+  always made from the original text, so hashes still correlate. If even
+  that were not a fixed point, which no rule set is known to cause, the
+  whole URL would be `[redacted]`. Each part is checked at most three
+  times, so the work stays linear in the length of the URL. The path is
+  never changed. `TestURLIdempotent` covers both cases, fragments, a user
+  name that makes a pair match, the path and hashed masks;
+  `FuzzURLIdempotent` checks rule sets that match mask text next to user
+  names, passwords, keys and values, and that the whole-URL fallback is
+  never reached.

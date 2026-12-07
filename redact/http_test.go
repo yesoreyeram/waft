@@ -255,3 +255,128 @@ func TestURLCoverageFromSpans(t *testing.T) {
 		}
 	}
 }
+
+// maskRules returns a Redactor whose rules match "open" and each of
+// extra, all of class PII, which may match mask text: a mask put in
+// place of a part can then make a new match with its neighbour.
+func maskRules(t testing.TB, extra []string, opts ...Option) *Redactor {
+	t.Helper()
+	rules := Rules{Patterns: []PatternRule{{Name: "open", Class: ClassPII, Regexp: regexp.MustCompile(`open`)}}}
+	for i, e := range extra {
+		rules.Patterns = append(rules.Patterns, PatternRule{Name: "extra" + string(rune('a'+i)), Class: ClassPII, Regexp: regexp.MustCompile(e)})
+	}
+	// PII only: a password is masked only if a rule covers it.
+	r, err := New(rules, append([]Option{WithClasses(ClassPII)}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// urlTwice returns URL of raw, and URL of that result parsed again.
+func urlTwice(t *testing.T, r *Redactor, raw string) (once, twice string) {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	once = r.URL(u)
+	back, err := url.Parse(once)
+	if err != nil {
+		t.Fatalf("URL(%q) = %q does not parse: %v", raw, once, err)
+	}
+	return once, r.URL(back)
+}
+
+// TestURLIdempotent checks that a mask put in place of a part, which
+// makes a new match with its neighbour, is caught when the part is
+// emitted: the part is masked further at once, from its original text, so
+// a second call changes nothing. The path is never changed.
+func TestURLIdempotent(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		extra []string
+		in    string
+		want  string
+	}{
+		{"query value", []string{`q=\[redacted\]`}, "https://h/?q=x-open-y&a=1", "https://h/?[redacted]&a=1"},
+		{"fragment value", []string{`q=\[redacted\]`}, "https://h/p#q=x-open-y&a=1", "https://h/p#[redacted]&a=1"},
+		{"query key", []string{`\[redacted\]=v`}, "https://h/?x-open-y=v", "https://h/?[redacted]"},
+		{"password makes pair", []string{`bob:\[redacted\]`}, "https://bob:x-open-y@h/", "https://%5Bredacted%5D:%5Bredacted%5D@h/"},
+		{"name makes pair", []string{`bob`, `\[redacted\]:pw`}, "https://x-bob-y:pw@h/", "https://%5Bredacted%5D:%5Bredacted%5D@h/"},
+		{"name alone", []string{`\[redacted\]@`}, "https://x-open-y@h/", "https://%5Bredacted%5D@h/"},
+		{"path", []string{`q=\[redacted\]`}, "https://h/x-open-y/q=x-open-y", "https://h/x-open-y/q=x-open-y"},
+		{"no new match", []string{`q=\[redacted\]x`}, "https://h/?q=x-open-y", "https://h/?q=[redacted]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := maskRules(t, c.extra)
+			once, twice := urlTwice(t, r, c.in)
+			if once != c.want {
+				t.Errorf("URL(%q) = %q, want %q", c.in, once, c.want)
+			}
+			if twice != once {
+				t.Errorf("not idempotent: once %q, twice %q", once, twice)
+			}
+		})
+	}
+	// A part masked further is masked from its original text, so its
+	// hash still correlates with the same text elsewhere.
+	r := maskRules(t, []string{`q=\[redacted:[0-9a-f]{8}\]`}, WithHashKey([]byte("k")))
+	once, twice := urlTwice(t, r, "https://h/?q=x-open-y")
+	if want := "https://h/?" + r.mask("q=x-open-y"); once != want || twice != once {
+		t.Errorf("hashed: once %q, twice %q, want %q", once, twice, want)
+	}
+}
+
+// FuzzURLIdempotent checks that URL is a fixed point on its own results
+// for rule sets whose patterns match mask text next to other text, so
+// that masking one part can make a new match: with the user name, the
+// password, a parameter's key or its value. The whole URL is masked only
+// as a last resort, which no input is known to reach.
+func FuzzURLIdempotent(f *testing.F) {
+	f.Add("https://h/?q=x-open-y", uint8(0))
+	f.Add("https://bob:x-open-y@h/#q=open&r=1", uint8(1))
+	f.Add("https://bob:pw@h/?open=1&q=", uint8(2))
+	f.Add("https://open:open@h/?q=x-open-y#q=x-open-y", uint8(3))
+	sets := [][]string{
+		{`q=\[redacted\]`},
+		{`bob:\[redacted\]`, `\[redacted\]&`},
+		{`bob`, `\[redacted\]:pw`, `\[redacted\]=1`},
+		{`\]:\[`, `=\[red`, `acted\]$`},
+		{`[a-z]+[=:]\[redacted[^\]]*\]`, `\[redacted[^\]]*\][=:][a-z]+`},
+	}
+	var rs []*Redactor
+	for _, set := range sets {
+		rs = append(rs, maskRules(f, set), maskRules(f, set, WithHashKey([]byte("k"))))
+		rules := DefaultRules()
+		for _, e := range append(set, `open`) {
+			rules.Patterns = append(rules.Patterns, PatternRule{Name: e, Class: ClassPII, Regexp: regexp.MustCompile(e)})
+		}
+		d, err := New(rules)
+		if err != nil {
+			f.Fatal(err)
+		}
+		rs = append(rs, d)
+	}
+	f.Fuzz(func(t *testing.T, raw string, pick uint8) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return
+		}
+		if _, err := url.Parse(u.String()); err != nil {
+			return
+		}
+		r := rs[int(pick)%len(rs)]
+		once := r.URL(u)
+		if once == Mask {
+			t.Fatalf("URL(%q) fell back to the whole mask", raw)
+		}
+		back, err := url.Parse(once)
+		if err != nil {
+			t.Fatalf("URL(%q) = %q does not parse: %v", raw, once, err)
+		}
+		if twice := r.URL(back); twice != once {
+			t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", raw, once, twice)
+		}
+	})
+}
