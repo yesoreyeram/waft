@@ -73,7 +73,10 @@ func Load(ctx context.Context, path string, dst any) error {
 // nothing does yaml.v3 decode into dst, running each custom unmarshaler
 // once. If one of them fails or panics, Decode reports a single problem
 // without a line or the unmarshaler's message, and dst may be partly
-// updated.
+// updated. The same holds for yaml.v3's limit on the share of aliases,
+// which depends on what yaml.v3 decodes and so is found only while
+// decoding: Decode then reports "document contains excessive aliasing",
+// and dst may be partly updated.
 //
 // Errors are a [*DecodeError] that never gives the offending values, which
 // might be sensitive. Empty input leaves dst unchanged.

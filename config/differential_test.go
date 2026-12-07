@@ -342,7 +342,13 @@ func checkDifferential(t *testing.T, data string, sel uint8) {
 		return
 	}
 	var de *DecodeError
-	if errors.As(errOurs, &de) && slices.Equal(de.Problems, []string{errRejected}) {
+	if errors.As(errOurs, &de) && slices.Equal(de.Problems, []string{errAliasing}) {
+		// Found while decoding, after dst may have been partly set; both
+		// decoders refuse the document.
+		if errTheirs == nil {
+			t.Fatalf("%s: Decode(%q) reported excessive aliasing, yaml.v3 accepted it", dt.name, data)
+		}
+	} else if errors.As(errOurs, &de) && slices.Equal(de.Problems, []string{errRejected}) {
 		if dt.hookFree {
 			t.Fatalf("%s: Decode(%q) found no line for a type without custom unmarshalers; yaml.v3: %v", dt.name, data, errTheirs)
 		}
@@ -369,6 +375,8 @@ func FuzzDecodeMatchesYAMLv3(f *testing.F) {
 			"hook: x\ni: nope\n", "a: [x]\nb: nope\n",
 			// Found by fuzzing: an alias inside its own anchor, in a yaml.Node.
 			"{raw: &a0 {u8: *a0}}",
+			// yaml.v3's alias limit, found while decoding (see Decode).
+			"a: &a [" + strings.Repeat("1, ", 500) + "1]\nany: [" + strings.Repeat("*a, ", 200) + "*a]\n",
 			// Shapes.
 			"arr: [1, 2]\nstrs: [a, 1]\nmap: {a: 1}\nnested: {i: 1, f: 1}\nptr: 3\npnested: {n: 1}\nn: 2\nother: x\n",
 			"list: [{n: 1}, ~]\ngrid: [[1, 2.5]]\ndeep: {a: [yes, ~]}\n",
