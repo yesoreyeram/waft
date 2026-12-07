@@ -718,3 +718,79 @@ func TestRoundTripErrorTypes(t *testing.T) {
 		t.Fatalf("TLS failure classified as a refusal: %v", err)
 	}
 }
+
+// TestSessionCacheNotShared checks that the guarded transport keeps its
+// own TLS session cache. crypto/tls (Go 1.27) re-checks a resumed session
+// against the current RootCAs and evicts it from the cache when that
+// fails, so a shared cache would let the guarded transport evict the
+// base's sessions, and let each side fill the other's cache.
+func TestSessionCacheNotShared(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(hello))
+	quiet(srv)
+	srv.StartTLS()
+	defer srv.Close()
+	trusted := x509.NewCertPool()
+	trusted.AddCert(srv.Certificate())
+	cache := tls.NewLRUClientSessionCache(8)
+
+	// fetch makes a request on a new connection and reports whether the
+	// TLS session was resumed.
+	fetch := func(rt http.RoundTripper) (bool, error) {
+		req := newRequest(t, mustParse(t, srv.URL))
+		req.Close = true
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			return false, err
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.TLS.DidResume, nil
+	}
+	trustedBase := func() *http.Transport {
+		return &http.Transport{TLSClientConfig: &tls.Config{RootCAs: trusted, ClientSessionCache: cache}}
+	}
+
+	// A client that trusts the server fills the shared cache.
+	for range 2 {
+		if _, err := fetch(trustedBase()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if resumed, err := fetch(trustedBase()); err != nil || !resumed {
+		t.Fatalf("test setup: the shared cache did not resume a session (%v)", err)
+	}
+
+	// A guarded transport built on a base sharing that cache, whose
+	// policy's root pool does not trust the server (every httptest server
+	// uses the same certificate, so an empty pool stands in for an
+	// unrelated root), must not resume, and must not touch the cache.
+	g := mustNew(t, Policy{Allow: []string{srv.URL}, AllowedPrefixes: loopback, TLS: TLSPolicy{RootCAs: x509.NewCertPool()}})
+	base := &http.Transport{TLSClientConfig: &tls.Config{ClientSessionCache: cache}}
+	rt, err := g.Transport(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.(*guardedTransport).t.TLSClientConfig.ClientSessionCache; got == nil || got == cache {
+		t.Fatal("guarded transport shares the base's session cache, or has none")
+	}
+	if _, err := fetch(rt); err == nil {
+		t.Fatal("handshake succeeded without a root the policy trusts")
+	}
+	if resumed, err := fetch(trustedBase()); err != nil || !resumed {
+		t.Fatalf("the guarded transport evicted the base's cached session (resumed=%v, %v)", resumed, err)
+	}
+
+	// With a trusted policy root, the guarded transport resumes the
+	// sessions it verified itself, from its own cache.
+	g = mustNew(t, Policy{Allow: []string{srv.URL}, AllowedPrefixes: loopback, TLS: TLSPolicy{RootCAs: trusted}})
+	rt, err = g.Transport(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed, err := fetch(rt); err != nil || resumed {
+		t.Fatalf("first guarded connection: resumed=%v, %v", resumed, err)
+	}
+	if resumed, err := fetch(rt); err != nil || !resumed {
+		t.Fatalf("second guarded connection: resumed=%v, %v", resumed, err)
+	}
+}

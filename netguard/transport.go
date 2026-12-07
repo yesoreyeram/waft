@@ -28,7 +28,13 @@ import (
 //   - dials with [Guard.DialContext]; the base DialContext and Dial are
 //     replaced, so dial settings come from the [Policy];
 //   - uses a clone of the base TLS configuration with MinVersion raised to
-//     the policy minimum and RootCAs set from [TLSPolicy.RootCAs].
+//     the policy minimum and RootCAs set from [TLSPolicy.RootCAs]. The
+//     clone shares no mutable state with the base that affects trust:
+//     a base RootCAs pool is cloned, and a base ClientSessionCache is
+//     replaced by a new, empty cache of the default size, so the guarded
+//     transport resumes only TLS sessions it verified itself. Other fields (callbacks
+//     such as GetClientCertificate, certificates, KeyLogWriter, and the
+//     slices) are shared as they are; the guard never writes to them.
 //
 // Other base settings are kept and trusted as the caller's own
 // configuration, because none of them can open a connection or change
@@ -103,6 +109,18 @@ func (g *Guard) Transport(base *http.Transport) (http.RoundTripper, error) {
 	}
 	if g.insecureTesting {
 		cfg.InsecureSkipVerify = true
+	}
+	// tls.Config.Clone shares the session cache. crypto/tls re-checks a
+	// cached session against the current RootCAs before resuming it, but
+	// a shared cache still mixes sessions verified under different
+	// trust: this transport would evict the base's sessions when that
+	// check fails, and each side would resume from sessions the other
+	// stored. Give the guarded config a cache of its own, so it only
+	// ever resumes sessions it verified itself, whatever the toolchain's
+	// resumption checks. The same config secures connections to an
+	// https proxy.
+	if cfg.ClientSessionCache != nil {
+		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(0)
 	}
 	t.TLSClientConfig = cfg
 	t.Proxy = g.proxyFor

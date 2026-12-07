@@ -71,7 +71,7 @@ Fixed blocks cannot be lifted by any setting: the endpoints in the table below, 
 
 ### TLS
 
-`TLS.MinVersion` is TLS 1.2 by default (1.3 allowed). `TLS.RootCAs` replaces the system roots. A base transport with `InsecureSkipVerify` is refused; only the `InsecureSkipVerifyForTesting()` option, which no configuration file can set, turns verification off.
+`TLS.MinVersion` is TLS 1.2 by default (1.3 allowed). `TLS.RootCAs` replaces the system roots. The guarded TLS configuration shares no trust-related state with the base: a base `RootCAs` pool is cloned, and a base `ClientSessionCache` is replaced by a fresh cache, so the guarded transport resumes only TLS sessions it verified itself and never reads, fills or evicts the base's sessions. (Go 1.27's `crypto/tls` also re-checks a cached session against the current `RootCAs` before resuming it; the separate cache does not rely on that.) This also applies to connections to an `https` proxy, which use the same configuration. A base transport with `InsecureSkipVerify` is refused; only the `InsecureSkipVerifyForTesting()` option, which no configuration file can set, turns verification off.
 
 ### Proxy
 
