@@ -11,12 +11,15 @@ import (
 )
 
 // FuzzBackoff checks that every policy NewRetryPolicy accepts computes
-// ceilings that are never negative, never above MaxDelay, never decreasing,
+// ceilings that are never negative, never above MaxDelay, strictly
+// increasing until MaxDelay when the multiplier is above 1,
 // and jittered delays within [0, ceiling], for any attempt number.
 func FuzzBackoff(f *testing.F) {
 	f.Add(int64(100*time.Millisecond), int64(10*time.Second), 2.0, 5, uint64(1))
 	f.Add(int64(1), int64(MaxDurationLimit), MaxMultiplierLimit, 100, uint64(2))
 	f.Add(int64(time.Hour), int64(time.Hour), 1.0, 1, uint64(3))
+	f.Add(int64(1), int64(time.Microsecond), 1.5, 50, uint64(7))
+	f.Add(int64(100*time.Millisecond), int64(10*time.Second), 1.0000001, 100, uint64(8))
 	f.Add(int64(-1), int64(math.MaxInt64), math.Inf(1), -5, uint64(4))
 	f.Add(int64(0), int64(0), 0.0, 0, uint64(5))
 	f.Add(int64(math.MaxInt64), int64(math.MinInt64), math.NaN(), math.MaxInt, uint64(6))
@@ -39,6 +42,9 @@ func FuzzBackoff(f *testing.F) {
 			c := backoffCeiling(p.initialDelay, p.maxDelay, p.multiplier, r)
 			if c < 0 || c > p.maxDelay || c < prev {
 				t.Fatalf("retry %d: ceiling %v (prev %v, max %v)", r, c, prev, p.maxDelay)
+			}
+			if p.multiplier > 1 && prev != 0 && prev < p.maxDelay && c <= prev {
+				t.Fatalf("retry %d: ceiling %v did not grow from %v (multiplier %v)", r, c, prev, p.multiplier)
 			}
 			if j := p.jitter(c); j < 0 || j > c {
 				t.Fatalf("retry %d: jitter %v outside [0, %v]", r, j, c)

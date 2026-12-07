@@ -7,6 +7,8 @@ All notable changes to this module are documented here. The format follows [Keep
 ### Added
 
 - Initial release: `Retry` with exponential backoff, full jitter, retry-after hints and per-attempt timeouts, driven by `faults` categories.
+- The backoff ceiling is computed in floating point and saturates at `MaxDelay`; with a multiplier above 1 it strictly increases after every retry until the cap, even for 1ns delays or multipliers just above 1.
+- `Retry` never starts an attempt once the context deadline, read with the policy's clock, has passed, even if the context is not done yet, and skips a wait that would reach the deadline.
 - `RetryBudget`: retries as a ratio of requests (steps of 0.001; other ratios are rejected, not rounded), with a per-second minimum that holds under concurrent use.
 - `CircuitBreaker` with consecutive-failure and failure-ratio thresholds (the ratio is checked after every counted result), a fixed-bucket sliding window and limited half-open probes; fn is never called with a context that a hook ended.
 - `Bulkhead` with an optional bounded wait queue.

@@ -212,6 +212,55 @@ func TestBackoffCeiling(t *testing.T) {
 	}
 }
 
+// For every valid configuration with a multiplier above 1, the ceiling
+// strictly increases until it reaches MaxDelay, then stays there.
+func TestBackoffCeilingGrows(t *testing.T) {
+	tests := []struct {
+		name              string
+		initial, maxDelay time.Duration
+		mult              float64
+	}{
+		{"1ns initial, 1.5x truncates to 1ns", time.Nanosecond, time.Microsecond, 1.5},
+		{"multiplier just above 1", 100 * time.Millisecond, 10 * time.Second, 1.0000001},
+		{"multiplier just above 1, 1ns", time.Nanosecond, time.Millisecond, 1 + 1e-12},
+		{"default", DefaultInitialDelay, DefaultMaxDelay, DefaultMultiplier},
+		{"near the max", MaxDurationLimit - 1, MaxDurationLimit, MaxMultiplierLimit},
+		{"large multiplier", time.Nanosecond, MaxDurationLimit, MaxMultiplierLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prev := time.Duration(0)
+			for r := 1; r <= MaxAttemptsLimit; r++ {
+				c := backoffCeiling(tt.initial, tt.maxDelay, tt.mult, r)
+				if c > tt.maxDelay || c <= 0 {
+					t.Fatalf("retry %d: ceiling %v outside (0, %v]", r, c, tt.maxDelay)
+				}
+				if prev != 0 && prev < tt.maxDelay && c <= prev {
+					t.Fatalf("retry %d: ceiling %v did not grow from %v", r, c, prev)
+				}
+				if prev == tt.maxDelay && c != tt.maxDelay {
+					t.Fatalf("retry %d: ceiling %v left the cap", r, c)
+				}
+				prev = c
+			}
+		})
+	}
+	// Equal initial and max delay, and a multiplier of 1, stay constant.
+	for r := 1; r <= 5; r++ {
+		if c := backoffCeiling(time.Second, time.Second, 2, r); c != time.Second {
+			t.Fatalf("initial == max: retry %d = %v", r, c)
+		}
+		if c := backoffCeiling(time.Second, time.Minute, 1, r); c != time.Second {
+			t.Fatalf("multiplier 1: retry %d = %v", r, c)
+		}
+	}
+	// The exact product does not drift with truncation: 3ns * 1.5^4 =
+	// 15.1875ns, not 3 -> 4 -> 6 -> 9 -> 13.
+	if c := backoffCeiling(3, time.Second, 1.5, 5); c != 15 {
+		t.Fatalf("3ns * 1.5^4 = %v, want 15ns", c)
+	}
+}
+
 func TestRetryContext(t *testing.T) {
 	t.Run("done before first attempt", func(t *testing.T) {
 		p, _ := newTestPolicy(t, RetryConfig{})
@@ -262,6 +311,32 @@ func TestRetryContext(t *testing.T) {
 		}
 		if retried || budget.Available() != 1 {
 			t.Fatalf("retry reported %v, budget %d: spent on a canceled context", retried, budget.Available())
+		}
+	})
+	t.Run("deadline passed during an overrunning wait", func(t *testing.T) {
+		p, fc := newTestPolicy(t, RetryConfig{MaxAttempts: 5, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		// The wait fits the deadline, but the clock overruns past it
+		// before the context's own timer fires.
+		fc.onSleep = func(time.Duration) { fc.Advance(2 * time.Hour) }
+		calls := 0
+		err := Retry(ctx, p, sequence(&calls, repeat(errUnavailable, 5)...))
+		if calls != 1 {
+			t.Fatalf("calls = %d: an attempt started after the deadline", calls)
+		}
+		if !errors.Is(err, ErrRetriesExhausted) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errUnavailable) {
+			t.Fatalf("Retry = %v", err)
+		}
+	})
+	t.Run("deadline passed before the first attempt", func(t *testing.T) {
+		p, fc := newTestPolicy(t, RetryConfig{})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		fc.Advance(2 * time.Hour)
+		calls := 0
+		if err := Retry(ctx, p, sequence(&calls)); !errors.Is(err, context.DeadlineExceeded) || calls != 0 {
+			t.Fatalf("Retry = %v, calls %d", err, calls)
 		}
 	})
 	t.Run("deadline too close", func(t *testing.T) {

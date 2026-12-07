@@ -50,7 +50,11 @@ type RetryConfig struct {
 	// [MaxDurationLimit].
 	MaxDelay time.Duration
 	// Multiplier grows the backoff ceiling after each retry, from 1 to
-	// [MaxMultiplierLimit]. Default [DefaultMultiplier].
+	// [MaxMultiplierLimit]. Default [DefaultMultiplier]. Above 1, the
+	// ceiling strictly increases after every retry until it reaches
+	// MaxDelay, even when the product rounds to the same nanosecond (it
+	// then grows by 1ns); 1 keeps it constant. The actual delay is drawn
+	// uniformly from [0, ceiling].
 	Multiplier float64
 	// MaxRetryAfter is the longest retry-after hint (see [RetryAfterer])
 	// Retry is willing to wait. An error whose hint is longer is returned
@@ -160,8 +164,12 @@ func NewRetryPolicy(cfg RetryConfig) (*RetryPolicy, error) {
 // hint exceeds MaxRetryAfter is returned at once.
 //
 // Retry checks ctx before every attempt and never calls fn once ctx is
-// done; it does not wait past the context deadline either: if the next
-// delay would reach the deadline, it stops early. Every other error is
+// done or once its deadline, read with the policy's Clock, has passed
+// (which can happen before ctx is done, for example after a wait that
+// overran). It does not wait past the deadline either: if the next delay
+// would reach it, it skips the wait and stops early. The per-attempt
+// deadline (AttemptTimeout) starts with each attempt and is never later
+// than the overall one. Every other error is
 // returned unchanged. When Retry gives up on a retryable error it returns
 // an error with code [CodeRetriesExhausted] (or [CodeRetryBudgetExhausted]
 // when the budget denies the retry) that wraps the last error and copies
@@ -196,6 +204,17 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 			}
 			return giveUp(ErrRetriesExhausted, last,
 				fmt.Sprintf("context done after %d attempts", attempt-1), err)
+		}
+		// The context's deadline, read with the policy's clock, may have
+		// passed even though ctx is not done yet (a wait that overran, or
+		// a clock ahead of the context's timer). Never start an attempt
+		// after its deadline.
+		if dl, has := ctx.Deadline(); has && !p.clock.Now().Before(dl) {
+			if last == nil {
+				return context.DeadlineExceeded
+			}
+			return giveUp(ErrRetriesExhausted, last,
+				fmt.Sprintf("deadline passed after %d attempts", attempt-1), context.DeadlineExceeded)
 		}
 		err := p.call(ctx, fn)
 		if err == nil {
@@ -284,22 +303,33 @@ func (p *RetryPolicy) jitter(ceiling time.Duration) time.Duration {
 }
 
 // backoffCeiling returns min(maxDelay, initial * multiplier^(retry-1)) for
-// retry >= 1, computed without overflow: the growth stops as soon as the
-// next step would reach maxDelay. It returns 0 for invalid arguments.
+// retry >= 1. The product is kept in floating point, so truncation to whole
+// nanoseconds never compounds, and it saturates at maxDelay, so it cannot
+// overflow. With a multiplier above 1 the result strictly increases with
+// retry until it reaches maxDelay: when the exact product rounds down to
+// the previous value (for example 1ns * 1.5), it grows by 1ns instead. A
+// multiplier of 1 keeps it at initial. It returns 0 for invalid arguments.
 func backoffCeiling(initial, maxDelay time.Duration, multiplier float64, retry int) time.Duration {
 	if initial <= 0 || maxDelay <= 0 || retry < 1 || !(multiplier >= 1) {
 		return 0
 	}
 	d := min(initial, maxDelay)
-	if multiplier == 1 {
+	if multiplier == 1 || d == maxDelay {
 		return d
 	}
-	for i := 1; i < retry && d < maxDelay; i++ {
-		next := float64(d) * multiplier
-		if !(next < float64(maxDelay)) { // also catches +Inf
+	exact := float64(d)
+	for i := 1; i < retry; i++ {
+		exact *= multiplier
+		if !(exact < float64(maxDelay)) { // also catches +Inf
 			return maxDelay
 		}
-		d = time.Duration(next)
+		// exact < float64(maxDelay) <= 2^63, so the conversion is safe.
+		next := max(time.Duration(exact), d+1)
+		if next >= maxDelay {
+			return maxDelay
+		}
+		d = next
+		exact = max(exact, float64(d))
 	}
 	return d
 }
