@@ -263,3 +263,25 @@ All notable changes to this module are documented here. The format follows
   `FuzzURLIdempotent` checks rule sets that match mask text next to user
   names, passwords, keys and values, and that the whole-URL fallback is
   never reached.
+- `String` (and so every entry point) bounds the matches it finds in turn,
+  not only the searches again inside replaced values. It used
+  `FindAllStringSubmatchIndex`, which finds every match before it returns:
+  each search may read on to the end of the text before it settles on a
+  match, so a pattern such as `a.*z|(b)` on 64 KiB of `abab...` read the
+  text once per match, in time quadratic in its length, past every budget
+  (`String` and the slog handler stalled). The matches are now found one
+  search at a time, with the same results as `FindAll` (the text before
+  each search is context for `^`, `\b` and `\B`, through a second regexp
+  per rule, `(?s:.)(pattern)`, run from the rune before it, in the same
+  matching mode). Each search reads the text through a reader that counts
+  the bytes it reads against the rule's allowance (8 times the length of
+  the text, and 4 KiB more), shared with the searches inside replaced
+  values, and stops it once the allowance is spent: the whole text is then
+  masked. A search of no more than 256 bytes is charged them whole before
+  it runs, and runs on the string directly. Text with many matches, each
+  found without reading far past it, is still redacted in full. No other
+  call in the package runs a regexp over untrusted text (`Prefilter` and
+  `Check` are the caller's own functions). `TestSearchReadsBounded` times
+  out on the old code; `TestSearchInTurnAsFindAll` checks the matches
+  against `FindAll` for patterns with `^`, `\b`, `\B`, empty matches, both
+  matching modes and invalid UTF-8.

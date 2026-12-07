@@ -6,10 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Mask replaces redacted text when no hash key is configured.
@@ -165,7 +169,10 @@ func WithClasses(classes ...Class) Option {
 type Redactor struct {
 	keys     []string // normalised key names
 	patterns []PatternRule
-	hashKey  []byte
+	// resume holds, for each pattern, the regexp that continues its
+	// search after the start of the text (see [resumeRegexp]).
+	resume  []*regexp.Regexp
+	hashKey []byte
 	// maskPasswords is set if ClassSecret is enabled: URL then masks
 	// every userinfo password.
 	maskPasswords bool
@@ -210,7 +217,12 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 			// caller's Regexp does not reach it.
 			re := *p.Regexp
 			p.Regexp = &re
+			resume, err := resumeRegexp(&re)
+			if err != nil {
+				return nil, fmt.Errorf("redact: pattern rule %d (%q): %w", i, p.Name, err)
+			}
 			r.patterns = append(r.patterns, p)
+			r.resume = append(r.resume, resume)
 		}
 	}
 	return r, nil
@@ -234,9 +246,13 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 // the result, and every new match is mapped back to s and merged, until
 // nothing changes. The result is therefore idempotent: redacting it again
 // changes nothing. If that takes more than a few passes, or one rule's
-// repeated searches would cost more than a fixed multiple of the length of
-// s, the whole of s is replaced with one mask: no part of a result that
-// is not a fixed point is passed on. Every decision depends only on s and
+// searches would read more than a fixed multiple of the length of s, the
+// whole of s is replaced with one mask: no part of a result that is not a
+// fixed point is passed on. The bytes a search reads are counted as it
+// reads them, and it is stopped once the rule's allowance is spent: one
+// search may read on far past the match it finds, so a pattern such as
+// `a.*z|(b)` on "abab...", which reads to the end of the text for every
+// match, fails closed instead of taking time quadratic in the length. Every decision depends only on s and
 // the set of rules, not on their order, so the result does not either.
 func (r *Redactor) String(s string) string {
 	_, t, all := r.coverage(s)
@@ -358,8 +374,8 @@ func merge(ranges [][2]int) [][2]int {
 // Check or lies wholly inside a run of masks already in t (see maskSpans)
 // is left out; a match that overlaps part of a run is widened to the whole
 // run, so a mask is never cut in two. It reports false if, for some rule,
-// searching again inside replaced values would cost more than a fixed
-// multiple of len(t).
+// its searches (for the matches in turn, and again inside replaced values)
+// would read more than a fixed multiple of len(t) (see [ruleSearch]).
 //
 // That limit is per rule: each rule's searches are counted on their own,
 // so whether it is reached does not depend on the order of the rules (a
@@ -395,38 +411,229 @@ func (r *Redactor) matches(t string) ([][2]int, bool) {
 	limit := 8*len(t) + 4096
 	for k := range r.patterns {
 		p := &r.patterns[k]
-		work := 0 // this rule's searches inside replaced values
 		if p.Prefilter != nil && !p.Prefilter(t) {
 			continue
 		}
-		for _, m := range p.Regexp.FindAllStringSubmatchIndex(t, -1) {
+		rs := ruleSearch{r: r, k: k, t: t, limit: limit}
+		ok := rs.each(func(m []int) bool {
 			add(p, m)
 			// Search again from the start of the replaced text, for
 			// matches of the same rule that begin inside it.
 			for outer := m[1]; ; {
-				pos, _ := target(m)
-				if pos <= m[0] || pos >= outer {
-					break
+				start, _ := target(m)
+				if start <= m[0] || start >= outer {
+					return true
 				}
-				if work > limit {
-					return nil, false
+				var ok bool
+				if m, ok = rs.search(start, false); !ok {
+					return false
 				}
-				m = p.Regexp.FindStringSubmatchIndex(t[pos:])
 				if m == nil {
-					work += len(t) - pos
-					break
+					return true
 				}
-				for g := range m {
-					if m[g] >= 0 {
-						m[g] += pos
-					}
-				}
-				work += m[1] - pos
 				add(p, m)
 			}
+		})
+		if !ok {
+			return nil, false
 		}
 	}
 	return spans, true
+}
+
+// ruleSearch runs the searches of one rule over the text t, charging each
+// to the rule's allowance of limit bytes read.
+//
+// work counts the bytes the searches read, as they read them: a search
+// reads the text through a reader that stops it once the allowance is
+// spent, and then the whole text fails closed. One search may read far
+// past the match it returns, even to the end of the text (`a.*z|(b)` on
+// "abab..." does, for every match), so neither the number of matches nor
+// their lengths bound the work; this does. It covers the matches found in
+// turn, as FindAll would find them, and the searches again inside
+// replaced values alike: FindAll itself is never called, since it finds
+// every match before it returns, without a bound.
+type ruleSearch struct {
+	r     *Redactor
+	k     int // the pattern
+	t     string
+	limit int
+	work  int
+}
+
+// search returns the leftmost match of the pattern that starts at or after
+// from, and false, the search cut short, if the allowance ran out. If
+// resume is set, the text before from is context for ^, \b and \B, as for
+// FindAll after a match ending at from (see [Redactor.findFrom]);
+// otherwise from counts as the start of the text.
+func (rs *ruleSearch) search(from int, resume bool) ([]int, bool) {
+	re := rs.r.patterns[rs.k].Regexp
+	if n := len(rs.t) - from; n <= shortSearch {
+		// Short enough to charge whole before it runs, and search
+		// faster than through a reader.
+		if rs.work += n + 1; rs.work > rs.limit {
+			return nil, false
+		}
+		if resume {
+			return rs.r.findFromString(rs.k, rs.t, from), true
+		}
+		return shift(re.FindStringSubmatchIndex(rs.t[from:]), from), true
+	}
+	in := &meteredReader{s: rs.t, i: from, left: rs.limit - rs.work}
+	var m []int
+	if resume {
+		m = rs.r.findFrom(rs.k, in, from)
+	} else {
+		m = shift(re.FindReaderSubmatchIndex(in), from)
+	}
+	rs.work += in.read + 1
+	return m, !in.cut
+}
+
+// each calls yield with the matches of the pattern in turn, as
+// [regexp.Regexp.FindAllStringSubmatchIndex] gives them: after each, the
+// next search starts at its end, an empty match right after a match is
+// skipped, and an empty match moves the start on by one rune. It stops if
+// yield returns false, and reports false if the allowance ran out or
+// yield returned false.
+func (rs *ruleSearch) each(yield func(m []int) bool) bool {
+	prevEnd := -1
+	for pos := 0; pos <= len(rs.t); {
+		m, ok := rs.search(pos, true)
+		if !ok {
+			return false
+		}
+		if m == nil {
+			return true
+		}
+		accept := true
+		if m[1] == pos {
+			accept = m[0] != prevEnd
+			if _, w := utf8.DecodeRuneInString(rs.t[pos:]); w > 0 {
+				pos += w
+			} else {
+				pos = len(rs.t) + 1
+			}
+		} else {
+			pos = m[1]
+		}
+		prevEnd = m[1]
+		if accept && !yield(m) {
+			return false
+		}
+	}
+	return true
+}
+
+// shift adds off to every position in the match m, leaving out the groups
+// that took no part (-1). It returns nil for nil.
+func shift(m []int, off int) []int {
+	for g := range m {
+		if m[g] >= 0 {
+			m[g] += off
+		}
+	}
+	return m
+}
+
+// findFrom returns the leftmost match of pattern k in t that starts at or
+// after pos, as [regexp.Regexp.FindAllStringSubmatchIndex] finds it after
+// a match ending at pos: the text before pos is context for ^, \b and \B,
+// though no match may start there. It reads t from the rune before pos,
+// with the resume regexp of the pattern, whose groups are those of the
+// pattern shifted by one.
+func (r *Redactor) findFrom(k int, in *meteredReader, pos int) []int {
+	if pos == 0 {
+		return r.patterns[k].Regexp.FindReaderSubmatchIndex(in)
+	}
+	_, w := utf8.DecodeLastRuneInString(in.s[:pos])
+	in.i -= w
+	m := r.resume[k].FindReaderSubmatchIndex(in)
+	if m == nil {
+		return nil
+	}
+	return shift(m[2:], pos-w)
+}
+
+// shortSearch is the length of text up to which a search is charged the
+// whole text left, before it runs, rather than the bytes it reads.
+const shortSearch = 256
+
+// findFromString is findFrom for a string, without a reader.
+func (r *Redactor) findFromString(k int, t string, pos int) []int {
+	if pos == 0 {
+		return r.patterns[k].Regexp.FindStringSubmatchIndex(t)
+	}
+	_, w := utf8.DecodeLastRuneInString(t[:pos])
+	m := r.resume[k].FindStringSubmatchIndex(t[pos-w:])
+	if m == nil {
+		return nil
+	}
+	return shift(m[2:], pos-w)
+}
+
+// meteredReader reads the runes of s from i, as a regexp reads a string
+// (an invalid byte is U+FFFD, one byte wide), counting the bytes read. It
+// ends the text once left bytes have been read, and records that it cut
+// it: the search result is then not to be trusted.
+type meteredReader struct {
+	s    string
+	i    int
+	left int  // bytes it may still read
+	read int  // bytes read
+	cut  bool // it ended the text early
+}
+
+func (r *meteredReader) ReadRune() (rune, int, error) {
+	if r.i >= len(r.s) {
+		return 0, 0, io.EOF
+	}
+	if r.left <= 0 {
+		r.cut = true
+		return 0, 0, io.EOF
+	}
+	c, w := rune(r.s[r.i]), 1
+	if c >= utf8.RuneSelf {
+		c, w = utf8.DecodeRuneInString(r.s[r.i:])
+	}
+	r.i += w
+	r.left -= w
+	r.read += w
+	return c, w, nil
+}
+
+// resumeRegexp returns the regexp that resumes the search of re after the
+// start of the text: "(?s:.)(re)", in the matching mode of re. Run on the
+// text from the rune before a position, its group 1 is the leftmost match
+// of re that starts at or after that position, with the rune before it as
+// context, as re would see it in the whole text. Go's regexp package
+// cannot start a search at an offset with the text before it as context,
+// and FindAll, which can, reads on to the end of the text for each match
+// without a bound on the number of matches. The pattern is parsed and
+// printed again, so text such as an unterminated \Q cannot swallow the
+// closing parenthesis.
+func resumeRegexp(re *regexp.Regexp) (*regexp.Regexp, error) {
+	tree, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	resume, err := regexp.Compile("(?s:.)(" + tree.String() + ")")
+	if err != nil {
+		return nil, err
+	}
+	if isLongest(re) {
+		resume.Longest()
+	}
+	return resume, nil
+}
+
+// isLongest reports whether re uses leftmost-longest matching (see
+// [regexp.Regexp.Longest]). The regexp package has no accessor for it, so
+// it reads the unexported field; TestResumeRegexpMode checks that the
+// field is still there and means what it did.
+func isLongest(re *regexp.Regexp) bool {
+	f := reflect.ValueOf(re).Elem().FieldByName("longest")
+	return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
 }
 
 // target returns the range a match replaces: the first capturing group

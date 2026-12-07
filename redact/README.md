@@ -32,6 +32,10 @@ error messages before anything leaves the process. Standard library only.
   that gives itself again as an error. No part of a result costs more to
   redact again than its source did: a redacted value longer than its source
   (masks can be longer than what they replace) is charged the difference.
+- Pattern searches are bounded: each rule's searches may read at most 8
+  times the length of the text (and 4 KiB more), counted as they read, so a
+  pattern such as `a.*z|(b)`, which reads to the end of the text for every
+  match, masks the text instead of taking quadratic time.
 - The slog traversal is bounded (100 levels; 10,000 attributes, `LogValue`
   calls and formatted elements, fields and map entries per record or call);
   a self-referential `LogValuer`, or a map, slice or pointer that holds
