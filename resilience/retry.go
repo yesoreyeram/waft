@@ -192,30 +192,11 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 	}
 	var last error
 	for attempt := 1; ; attempt++ {
-		if attempt == 1 && p.budget != nil {
-			// May block on the shared budget; ctx is checked after it.
-			p.budget.recordRequest(ctx)
+		if err := p.beforeAttempt(ctx, attempt, last); err != nil {
+			return err
 		}
-		// Checked after every step that can block (the budget, hooks, the
-		// wait) and immediately before fn.
-		if err := ctx.Err(); err != nil {
-			if last == nil {
-				return err
-			}
-			return giveUp(ErrRetriesExhausted, last,
-				fmt.Sprintf("context done after %d attempts", attempt-1), err)
-		}
-		// The context's deadline, read with the policy's clock, may have
-		// passed even though ctx is not done yet (a wait that overran, or
-		// a clock ahead of the context's timer). Never start an attempt
-		// after its deadline.
-		if dl, has := ctx.Deadline(); has && !p.clock.Now().Before(dl) {
-			if last == nil {
-				return context.DeadlineExceeded
-			}
-			return giveUp(ErrRetriesExhausted, last,
-				fmt.Sprintf("deadline passed after %d attempts", attempt-1), context.DeadlineExceeded)
-		}
+		// Nothing between beforeAttempt's final ctx check and fn can block
+		// or call out: p.call only derives the attempt context.
 		err := p.call(ctx, fn)
 		if err == nil {
 			return nil
@@ -250,6 +231,37 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 				fmt.Sprintf("context done after %d attempts", attempt), serr)
 		}
 	}
+}
+
+// beforeAttempt runs every step that must precede an attempt, ending with
+// the context check, so that check is the last thing before fn. Steps that
+// can block or call out (the shared budget's lock, the Clock) come first;
+// a context that ends during them is always seen. last is the previous
+// attempt's error, nil before the first attempt.
+func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error) error {
+	stop := func(reason string, cause error) error {
+		if last == nil {
+			return cause
+		}
+		return giveUp(ErrRetriesExhausted, last,
+			fmt.Sprintf("%s after %d attempts", reason, attempt-1), cause)
+	}
+	if attempt == 1 && p.budget != nil {
+		// May block on the shared budget; deposits only if ctx is live.
+		p.budget.recordRequest(ctx)
+	}
+	// The context's deadline, read with the policy's clock, may have
+	// passed even though ctx is not done yet (a wait that overran, or a
+	// clock ahead of the context's timer). Never start an attempt after
+	// its deadline.
+	if dl, has := ctx.Deadline(); has && !p.clock.Now().Before(dl) {
+		return stop("deadline passed", context.DeadlineExceeded)
+	}
+	// Last: the Clock call above may have taken time or ended ctx.
+	if err := ctx.Err(); err != nil {
+		return stop("context done", err)
+	}
+	return nil
 }
 
 // call runs fn with the per-attempt timeout, if any.

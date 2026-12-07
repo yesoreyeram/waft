@@ -339,6 +339,37 @@ func TestRetryContext(t *testing.T) {
 			t.Fatalf("Retry = %v, calls %d", err, calls)
 		}
 	})
+	t.Run("canceled while reading the clock before an attempt", func(t *testing.T) {
+		for _, failFirst := range []bool{false, true} {
+			clock := &cancelOnNow{stillClock: stillClock{now: time.Now()}}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			defer cancel()
+			cfg := RetryConfig{Clock: clock, MaxAttempts: 3}
+			if failFirst {
+				// Arm after the pre-wait deadline check, so the next Now
+				// call is the one before the second attempt.
+				cfg.Hooks.OnRetry = func(RetryEvent) { clock.arm(cancel) }
+			} else {
+				clock.arm(cancel)
+			}
+			p, _ := newTestPolicy(t, cfg)
+			calls := 0
+			errs := []error{}
+			if failFirst {
+				errs = append(errs, errUnavailable)
+			}
+			err := Retry(ctx, p, sequence(&calls, errs...))
+			if want := len(errs); calls != want {
+				t.Fatalf("failFirst %v: calls = %d, want %d: fn ran with a canceled context", failFirst, calls, want)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("failFirst %v: Retry = %v", failFirst, err)
+			}
+			if failFirst && (!errors.Is(err, ErrRetriesExhausted) || !errors.Is(err, errUnavailable)) {
+				t.Fatalf("give-up wrapper lost: %v", err)
+			}
+		}
+	})
 	t.Run("deadline too close", func(t *testing.T) {
 		p, fc := newTestPolicy(t, RetryConfig{MaxAttempts: 5, InitialDelay: time.Minute, MaxDelay: time.Minute})
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
