@@ -144,8 +144,8 @@ func NewRetryBudget(cfg RetryBudgetConfig) (*RetryBudget, error) {
 // once per call; call it yourself only in a hand-written retry loop.
 func (b *RetryBudget) RecordRequest() {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.balance = min(b.balance+b.deposit, b.capacity)
-	b.mu.Unlock()
 }
 
 // depositReservation is a request deposited by [Retry] before its first
@@ -159,7 +159,9 @@ type depositReservation struct {
 
 // reserveRequest is RecordRequest for [Retry]: it deposits only if live
 // reports true once the lock is held, so a call abandoned while waiting
-// for the lock earns nothing.
+// for the lock earns nothing. live reads the policy's Clock; it runs
+// before any change and the unlock is deferred, so a panicking Clock
+// leaves the budget unchanged and unlocked.
 func (b *RetryBudget) reserveRequest(live func() bool) depositReservation {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -177,10 +179,14 @@ func (r *depositReservation) release() {
 	if r.b == nil || r.units == 0 {
 		return
 	}
-	r.b.mu.Lock()
-	r.b.balance -= min(r.units, r.b.balance)
-	r.b.mu.Unlock()
+	r.b.takeBack(r.units)
 	r.units = 0
+}
+
+func (b *RetryBudget) takeBack(units int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.balance -= min(units, b.balance)
 }
 
 // AllowRetry takes one token and reports whether a retry is allowed.
@@ -198,7 +204,9 @@ func (b *RetryBudget) allowRetry() retryToken {
 		return tokenBanked
 	}
 	// Read the clock and decide in one critical section, so the
-	// allowance sees time in order.
+	// allowance sees time in order. The clock is read before the
+	// allowance changes and the unlock is deferred, so a panicking Clock
+	// leaves the budget unchanged and unlocked.
 	if b.reserve != nil && b.reserve.take(b.clock.Now()) {
 		return tokenReserve
 	}
@@ -227,16 +235,20 @@ func (r *budgetReservation) release() {
 	if r.b == nil || r.t == tokenNone {
 		return
 	}
-	b := r.b
+	r.b.giveBack(r.t)
+	r.t = tokenNone
+}
+
+// giveBack returns a token taken by allowRetry. It needs no clock.
+func (b *RetryBudget) giveBack(t retryToken) {
 	b.mu.Lock()
-	switch r.t {
+	defer b.mu.Unlock()
+	switch t {
 	case tokenBanked:
 		b.balance = min(b.balance+budgetScale, b.capacity)
 	case tokenReserve:
 		b.reserve.giveBack()
 	}
-	b.mu.Unlock()
-	r.t = tokenNone
 }
 
 // Available returns the number of whole retries banked from earlier

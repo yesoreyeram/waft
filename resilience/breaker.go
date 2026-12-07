@@ -299,8 +299,9 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 	if cerr := contextStopNow(ctx, b.clock, 0); cerr != nil {
 		return cerr
 	}
-	p.started()
+	p.ran = true
 	err = fn(ctx)
+	p.returned = true
 	b.emit(p.finish(b.classify(ctx, err)))
 	return err
 }
@@ -308,31 +309,39 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 // admission is a call let through by the breaker, holding its half-open
 // probe slot if any, until its outcome is recorded.
 type admission struct {
-	b       *CircuitBreaker
-	gen     uint64
-	ran     bool // fn was called
-	settled bool // the outcome was recorded
+	b        *CircuitBreaker
+	gen      uint64
+	at       time.Time // the breaker's clock when the call was admitted
+	ran      bool      // fn was called
+	returned bool      // fn returned (did not panic)
+	settled  bool      // the outcome was recorded
 }
 
-func (p *admission) started() { p.ran = true }
-
-// finish records outcome o and returns the state changes to report.
+// finish records outcome o, reading the breaker's clock, and returns the
+// state changes to report. settled is set only once record has returned:
+// if the Clock panics in record (which reads it before any change, under a
+// deferred unlock), the call is still unsettled and release frees it.
 func (p *admission) finish(o outcome) []StateChange {
+	events := p.b.record(p.gen, o, p.b.clock.Now)
 	p.settled = true
-	return p.b.record(p.gen, o)
+	return events
 }
 
-// release records the call if it was not recorded: as a failure if fn ran
-// (it panicked), otherwise as ignored, which frees the probe slot.
+// release settles the call if it was not settled, which happens only when
+// something panicked: fn (a failure), or a hook, IsFailure or the Clock
+// (ignored, which frees the probe slot). It does not read the Clock, which
+// may be what panicked: a failure is recorded at the admission time.
 func (p *admission) release() {
 	if p.settled {
 		return
 	}
 	o := outcomeIgnore
-	if p.ran {
+	if p.ran && !p.returned {
 		o = outcomeFailure
 	}
-	p.b.emit(p.finish(o))
+	events := p.b.record(p.gen, o, func() time.Time { return p.at })
+	p.settled = true
+	p.b.emit(events)
 }
 
 // isRejection reports whether err is a rejection by a component of this
@@ -387,18 +396,27 @@ func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, 
 		}
 		b.admitted++
 	}
-	return &admission{b: b, gen: b.gen}, events, nil
+	return &admission{b: b, gen: b.gen, at: now}, events, nil
 }
 
 // record applies the outcome of a call admitted in generation gen and
-// returns the state changes to report.
-func (b *CircuitBreaker) record(gen uint64, o outcome) []StateChange {
+// returns the state changes to report. It reads the time with clock only
+// for a counted outcome, before any change, under a deferred unlock, so a
+// panicking clock leaves the breaker unchanged and unlocked. An ignored
+// outcome needs no time.
+func (b *CircuitBreaker) record(gen uint64, o outcome, clock func() time.Time) []StateChange {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if gen != b.gen || o == outcomeIgnore && b.state != StateHalfOpen {
+	if gen != b.gen {
 		return nil
 	}
-	now := b.clock.Now()
+	if o == outcomeIgnore {
+		if b.state == StateHalfOpen {
+			b.admitted--
+		}
+		return nil
+	}
+	now := clock()
 	switch b.state {
 	case StateClosed:
 		if b.window != nil {
@@ -416,8 +434,6 @@ func (b *CircuitBreaker) record(gen uint64, o outcome) []StateChange {
 		}
 	case StateHalfOpen:
 		switch o {
-		case outcomeIgnore:
-			b.admitted--
 		case outcomeSuccess:
 			b.successes++
 			if b.successes >= b.probes {
