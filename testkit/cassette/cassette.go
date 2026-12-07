@@ -653,7 +653,8 @@ func isToken(s string) bool {
 
 // checkResponseMeta rejects response metadata that replay could not serve
 // consistently: a protocol whose name and version disagree, a status line
-// for another code, or an empty transfer coding. Absent fields are fine.
+// for another code or holding a control character, or a transfer coding
+// that is not an HTTP token. Absent fields are fine.
 func checkResponseMeta(r Response) error {
 	if r.Proto == "" {
 		if r.ProtoMajor != 0 || r.ProtoMinor != 0 {
@@ -665,9 +666,17 @@ func checkResponseMeta(r Response) error {
 	if code := strconv.Itoa(r.StatusCode); r.Status != "" && r.Status != code && !strings.HasPrefix(r.Status, code+" ") {
 		return errors.New("status line does not match the status code")
 	}
+	if !validHeaderValue(r.Status) {
+		// http.Response.Write would emit a CR or LF verbatim, injecting
+		// header lines.
+		return errors.New("status line holds a control character")
+	}
 	for _, te := range r.TransferEncoding {
 		if te == "" {
 			return errors.New("empty transfer encoding")
+		}
+		if !isToken(te) {
+			return errors.New("transfer encoding is not an HTTP token")
 		}
 	}
 	return nil

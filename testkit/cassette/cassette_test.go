@@ -1218,3 +1218,24 @@ func TestResponseBodyReadAfterClose(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRejectsInjectableStatusAndCodings(t *testing.T) {
+	for name, resp := range map[string]string{
+		"CRLF in status":  `{"status_code":200,"status":"200 OK\r\nX-Injected: yes"}`,
+		"LF in status":    `{"status_code":200,"status":"200 OK\nX-Injected: yes"}`,
+		"NUL in status":   `{"status_code":200,"status":"200 OK\u0000"}`,
+		"CRLF in coding":  `{"status_code":200,"transfer_encoding":["chunked\r\nX-Injected: yes"]}`,
+		"space in coding": `{"status_code":200,"transfer_encoding":["a b"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"` + hash(nil) + `"},"response":` + resp + `}]}`
+			if _, err := Parse([]byte(data)); err == nil {
+				t.Error("Parse accepted a status or transfer coding that http.Response.Write would emit verbatim")
+			}
+		})
+	}
+	ok := `{"version":1,"interactions":[{"request":{"method":"GET","url":"http://x/a","body_sha256":"` + hash(nil) + `"},"response":{"status_code":200,"status":"200 OK\tfine","transfer_encoding":["chunked"]}}]}`
+	if _, err := Parse([]byte(ok)); err != nil {
+		t.Errorf("Parse(tab in status, chunked) = %v", err)
+	}
+}
