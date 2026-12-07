@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func TestDecodeMergedMapKeys(t *testing.T) {
@@ -405,3 +407,22 @@ type wrapAfter struct{ err error }
 
 func (w wrapAfter) Error() string { return w.err.Error() + " (after)" }
 func (w wrapAfter) Unwrap() error { return w.err }
+
+func TestDecodeCheckStopsAtProblemCap(t *testing.T) {
+	var root yaml.Node
+	in := "[" + strings.Repeat("x, ", 50000) + "x]"
+	if err := yaml.Unmarshal([]byte(in), &root); err != nil {
+		t.Fatal(err)
+	}
+	c := checker{budget: maxVisits}
+	c.check(&root, reflect.TypeFor[[]int](), nil)
+	if len(c.problems) != maxProblems+1 || c.problems[maxProblems] != errMoreProblems {
+		t.Fatalf("got %d problems, want %d and the marker", len(c.problems), maxProblems+1)
+	}
+	if len(c.reported) != 0 {
+		t.Errorf("%d reports kept after the cap", len(c.reported))
+	}
+	if used := maxVisits - c.budget; used > 2*maxProblems {
+		t.Errorf("the check went on after the cap: %d visits", used)
+	}
+}

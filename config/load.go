@@ -446,6 +446,9 @@ type report struct {
 
 // add records problem p about node n, unless it was already reported.
 func (c *checker) add(n *yaml.Node, p string) {
+	if len(c.problems) > maxProblems {
+		return // full: nothing more is kept
+	}
 	r := report{n, p}
 	if c.reported[r] {
 		return
@@ -457,20 +460,22 @@ func (c *checker) add(n *yaml.Node, p string) {
 	switch {
 	case len(c.problems) < maxProblems:
 		c.problems = append(c.problems, p)
-	case len(c.problems) == maxProblems:
+	default:
+		// Full: the walk stops, and the reports are no longer needed.
 		c.problems = append(c.problems, errMoreProblems)
+		c.reported = nil
 	}
 }
 
 // maxProblems bounds the problems a DecodeError lists; past it, the list
-// ends with errMoreProblems.
+// ends with errMoreProblems and the check stops, keeping nothing more.
 const maxProblems = 100
 
 const errMoreProblems = "more problems not shown"
 
 // spend uses a visit, reporting false once there are none left.
 func (c *checker) spend() bool {
-	if c.budget == 0 {
+	if c.budget == 0 || len(c.problems) > maxProblems {
 		return false
 	}
 	if c.budget--; c.budget == 0 {
