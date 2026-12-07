@@ -1,10 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -413,5 +415,83 @@ func TestDescribeNodeAliases(t *testing.T) {
 		N yaml.Node `yaml:"n"`
 	}{*big}); out != "" || err == nil {
 		t.Errorf("Describe(huge node) = %d bytes, %v", len(out), err)
+	}
+}
+
+// hugeText encodes as text far past Describe's byte budget.
+type hugeText struct{}
+
+func (hugeText) MarshalText() ([]byte, error) { return bytes.Repeat([]byte("x"), 17<<20), nil }
+
+// failingText fails or panics in MarshalText.
+type failingText struct{ panics bool }
+
+func (f failingText) MarshalText() ([]byte, error) {
+	if f.panics {
+		panic("boom")
+	}
+	return nil, errors.New("no")
+}
+
+// countsMarshalYAML counts its MarshalYAML calls: the walk calls it
+// once, and the encoder once more.
+type countsMarshalYAML struct{ calls *int }
+
+func (c countsMarshalYAML) MarshalYAML() (any, error) {
+	*c.calls++
+	return "x", nil
+}
+
+func TestDescribeCountsMarshalText(t *testing.T) {
+	// Huge text is refused by the walk, before yaml.v3 would hold it all
+	// in memory, so the encoder never runs.
+	calls := 0
+	out, err := Describe(struct {
+		C countsMarshalYAML `yaml:"c"`
+		T hugeText          `yaml:"t"`
+	}{C: countsMarshalYAML{&calls}})
+	if out != "" || err == nil || !strings.Contains(err.Error(), "cyclic, too deep or too large") {
+		t.Errorf("Describe(huge MarshalText) = %d bytes, %v", len(out), err)
+	}
+	if calls != 1 {
+		t.Errorf("MarshalYAML called %d times, want 1: the encoder ran despite the huge text", calls)
+	}
+	// Text within the budget, a nil pointer and failing methods behave
+	// as before: encoded, null, and refused without the method's error.
+	if out, err := Describe(struct {
+		T *hugeText `yaml:"t"`
+		N net.IP    `yaml:"ip"`
+	}{N: net.IPv4(10, 0, 0, 1)}); err != nil || out != "t: null\nip: 10.0.0.1\n" {
+		t.Errorf("Describe(small text) = %q, %v", out, err)
+	}
+	for _, panics := range []bool{false, true} {
+		out, err := Describe(struct {
+			F failingText `yaml:"f"`
+		}{failingText{panics}})
+		if out != "" || err == nil || strings.Contains(err.Error(), "boom") {
+			t.Errorf("Describe(failing MarshalText, panics=%v) = %q, %v", panics, out, err)
+		}
+	}
+}
+
+type rawNode = yaml.Node
+
+// embedsNode embeds yaml.Node through an unexported alias, a field that
+// reflection cannot read as an interface.
+type embedsNode struct{ rawNode }
+
+func TestDescribeInaccessibleFieldReturnsError(t *testing.T) {
+	var out string
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Describe panicked: %v", r)
+			}
+		}()
+		out, err = Describe(embedsNode{})
+	}()
+	if out != "" || err == nil || !strings.Contains(err.Error(), "embedsNode") {
+		t.Errorf("Describe(unexported embedded node) = %q, %v", out, err)
 	}
 }

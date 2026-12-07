@@ -25,7 +25,8 @@ import (
 // encoder's error, or the panic of a custom MarshalYAML method, might
 // contain a value. Before encoding, Describe walks cfg, calling no
 // methods but MarshalYAML (whose result yaml.v3 encodes, so it is walked
-// too; it must return the same value each time), and refuses a value that refers to itself (through a
+// too) and MarshalText (whose length counts as string bytes), each of
+// which must return the same result each time, and refuses a value that refers to itself (through a
 // pointer, map or slice), is nested deeper than [maxDescribeDepth], or
 // would expand to more than [maxDescribeNodes] values, counting a value
 // reached twice twice, or would hold more than [maxDescribeBytes] of
@@ -34,20 +35,23 @@ import (
 // yaml.v3 expands from the type alone, and output past
 // [maxDescribeBytes]: yaml.v3 follows references without a bound, and a
 // stack overflow or exhausted memory cannot be recovered from. Values
-// that encode as text (MarshalText) count as one, and fields yaml.v3 skips (unexported, or tagged "-") are not walked.
+// that encode as text (MarshalText) count as one value, and fields yaml.v3 skips (unexported, or tagged "-") are not walked.
 func Describe(cfg any) (out string, err error) {
 	failed := fmt.Errorf("config: describe: value of type %T could not be encoded", cfg)
 	tooLarge := fmt.Errorf("config: describe: value of type %T is cyclic, too deep or too large to encode", cfg)
-	w := describeWalk{left: maxDescribeNodes, bytes: maxDescribeBytes, onPath: map[describeRef]bool{}, structs: map[reflect.Type]bool{}}
-	if !w.ok(reflect.ValueOf(cfg), 0) {
-		return "", tooLarge
-	}
-	// yaml.v3 panics on types it cannot encode, such as funcs and channels.
+	// yaml.v3 panics on types it cannot encode, such as funcs and
+	// channels, and on values it cannot read, such as an unexported
+	// embedded yaml.Node; the walk below reads values the same way, so
+	// recovery covers it too.
 	defer func() {
 		if recover() != nil {
 			out, err = "", failed
 		}
 	}()
+	w := describeWalk{left: maxDescribeNodes, bytes: maxDescribeBytes, onPath: map[describeRef]bool{}, structs: map[reflect.Type]bool{}}
+	if !w.ok(reflect.ValueOf(cfg), 0) {
+		return "", tooLarge
+	}
 	buf := cappedBuffer{left: maxDescribeBytes}
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
@@ -138,7 +142,20 @@ func (w *describeWalk) ok(v reflect.Value, depth int) bool {
 		return w.ok(reflect.ValueOf(r), depth+1)
 	}
 	if t.Implements(textMarshalerType) {
-		return true // encodes as the string MarshalText returns
+		if v.Kind() == reflect.Pointer && v.IsNil() {
+			return true // null, without calling the method
+		}
+		// yaml.v3 encodes the text MarshalText returns, holding all of it
+		// in memory before writing any, so its length counts toward the
+		// byte budget. Like MarshalYAML, MarshalText must return the
+		// same text each time. A method that fails or panics makes the
+		// encoding fail too, which Describe reports.
+		n, ok := marshalTextLen(v)
+		if !ok {
+			return true
+		}
+		w.bytes -= n
+		return w.bytes >= 0
 	}
 	switch v.Kind() {
 	case reflect.String:
@@ -240,6 +257,18 @@ func marshalYAML(v reflect.Value) (r any, ok bool) {
 	}()
 	r, err := v.Interface().(yaml.Marshaler).MarshalYAML()
 	return r, err == nil
+}
+
+// marshalTextLen returns the length of v's MarshalText result, and false
+// if the method fails or panics.
+func marshalTextLen(v reflect.Value) (n int, ok bool) {
+	defer func() {
+		if recover() != nil {
+			n, ok = 0, false
+		}
+	}()
+	b, err := v.Interface().(encoding.TextMarshaler).MarshalText()
+	return len(b), err == nil
 }
 
 var nodePtrType = reflect.PointerTo(nodeType)
