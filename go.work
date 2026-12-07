@@ -4,6 +4,7 @@ use (
 	./config
 	./faults
 	./frame
+	./netguard
 	./obs
 	./testkit
 	./tools/layercheck
