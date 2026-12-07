@@ -200,10 +200,11 @@ func TestProxyTLSPaths(t *testing.T) {
 				t.Cleanup(proxy.Close)
 			}
 			g := mustNew(t, Policy{
-				Allow:           []string{proxy.URL, tt.target.URL},
-				AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
-				Proxy:           proxy.URL,
-				TLS:             TLSPolicy{RootCAs: tt.roots, MinVersion: tt.minTLS},
+				Allow:            []string{proxy.URL, tt.target.URL},
+				AllowedPrefixes:  []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+				Proxy:            proxy.URL,
+				TrustProxyEgress: true,
+				TLS:              TLSPolicy{RootCAs: tt.roots, MinVersion: tt.minTLS},
 			})
 			body, err := get(t, client(t, g, nil), tt.target.URL)
 			if tt.check == nil {

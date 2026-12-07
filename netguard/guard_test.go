@@ -161,11 +161,11 @@ func TestNewErrors(t *testing.T) {
 		{"redirects large", Policy{MaxRedirects: MaxRedirectsLimit + 1}},
 		{"dial timeout", Policy{DialTimeout: -1}},
 		{"tls version", Policy{TLS: TLSPolicy{MinVersion: tls.VersionTLS11}}},
-		{"proxy unparsable", Policy{Proxy: "http://%zz"}},
-		{"proxy scheme", Policy{Proxy: "socks5://proxy.example:1080", Allow: []string{"http://proxy.example:1080"}}},
-		{"proxy path", Policy{Proxy: "http://proxy.example:3128/x", Allow: []string{"http://proxy.example:3128"}}},
-		{"proxy query", Policy{Proxy: "http://proxy.example:3128?secret=1", Allow: []string{"http://proxy.example:3128"}}},
-		{"proxy not allowed", Policy{Proxy: "http://user:hunter2@proxy.example:3128"}},
+		{"proxy unparsable", Policy{Proxy: "http://%zz", TrustProxyEgress: true}},
+		{"proxy scheme", Policy{Proxy: "socks5://proxy.example:1080", TrustProxyEgress: true, Allow: []string{"http://proxy.example:1080"}}},
+		{"proxy path", Policy{Proxy: "http://proxy.example:3128/x", TrustProxyEgress: true, Allow: []string{"http://proxy.example:3128"}}},
+		{"proxy query", Policy{Proxy: "http://proxy.example:3128?secret=1", TrustProxyEgress: true, Allow: []string{"http://proxy.example:3128"}}},
+		{"proxy not allowed", Policy{Proxy: "http://user:hunter2@proxy.example:3128", TrustProxyEgress: true}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -184,7 +184,7 @@ func TestNewErrors(t *testing.T) {
 		{MaxRedirects: MaxRedirectsLimit},
 		{TLS: TLSPolicy{MinVersion: tls.VersionTLS13, RootCAs: pool}},
 		{Allow: []string{"http://10.0.0.1"}, AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}},
-		{Allow: []string{"http://proxy.example:3128"}, Proxy: "http://user:pw@proxy.example:3128/"},
+		{Allow: []string{"http://proxy.example:3128"}, Proxy: "http://user:pw@proxy.example:3128/", TrustProxyEgress: true},
 	} {
 		if _, err := New(p, nil); err != nil {
 			t.Errorf("New(%+v): %v", p, err)
@@ -498,13 +498,13 @@ func TestCheckAddrOmitsZone(t *testing.T) {
 
 func TestProxyLengthLimit(t *testing.T) {
 	long := "http://user:" + strings.Repeat("s", MaxProxyLen) + "@proxy.example:3128"
-	_, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: long})
+	_, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: long, TrustProxyEgress: true})
 	wantCode(t, err, CodePolicyInvalid)
 	if strings.Contains(err.Error(), "sss") {
 		t.Fatal("error echoes the proxy URL")
 	}
 	ok := "http://user:" + strings.Repeat("s", MaxProxyLen-len("http://user:@proxy.example:3128")) + "@proxy.example:3128"
-	if _, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: ok}); err != nil {
+	if _, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: ok, TrustProxyEgress: true}); err != nil {
 		t.Fatalf("proxy of exactly MaxProxyLen bytes: %v", err)
 	}
 }

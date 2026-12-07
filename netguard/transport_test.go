@@ -321,9 +321,10 @@ func TestProxy(t *testing.T) {
 	proxyURL := strings.Replace(proxy.URL, "http://", "http://user:pw@", 1)
 
 	g := mustNew(t, Policy{
-		Allow:           []string{proxy.URL, "http://target.example"},
-		AllowedPrefixes: loopback,
-		Proxy:           proxyURL,
+		Allow:            []string{proxy.URL, "http://target.example"},
+		AllowedPrefixes:  loopback,
+		Proxy:            proxyURL,
+		TrustProxyEgress: true,
 	})
 	c := client(t, g, nil)
 	body, err := get(t, c, "http://target.example/path")
@@ -482,9 +483,10 @@ func TestHostOverride(t *testing.T) {
 	defer direct.Close()
 
 	g := mustNew(t, Policy{
-		Allow:           []string{proxy.URL, direct.URL, "http://target.example", "http://alias.example"},
-		AllowedPrefixes: loopback,
-		Proxy:           proxy.URL,
+		Allow:            []string{proxy.URL, direct.URL, "http://target.example", "http://alias.example"},
+		AllowedPrefixes:  loopback,
+		Proxy:            proxy.URL,
+		TrustProxyEgress: true,
 	})
 	c := client(t, g, nil)
 	do := func(raw, host string) (string, error) {
@@ -574,9 +576,10 @@ func TestRequestTargetCannotChangeAuthority(t *testing.T) {
 	}))
 	defer proxy.Close()
 	g := mustNew(t, Policy{
-		Allow:           []string{proxy.URL, "http://allowed.example"},
-		AllowedPrefixes: loopback,
-		Proxy:           proxy.URL,
+		Allow:            []string{proxy.URL, "http://allowed.example"},
+		AllowedPrefixes:  loopback,
+		Proxy:            proxy.URL,
+		TrustProxyEgress: true,
 	})
 	c := client(t, g, nil)
 	send := func(u *url.URL) error {
@@ -684,7 +687,7 @@ func TestRoundTripErrorTypes(t *testing.T) {
 	byName := "http://localhost:" + port
 	for _, p := range []Policy{
 		{Allow: []string{byName}},
-		{Allow: []string{byName, "http://target.example"}, Proxy: byName},
+		{Allow: []string{byName, "http://target.example"}, Proxy: byName, TrustProxyEgress: true},
 	} {
 		target := byName + "/"
 		if p.Proxy != "" {

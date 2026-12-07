@@ -81,8 +81,18 @@ type Policy struct {
 	// the proxy resolves and connects to the target, so the address checks
 	// apply to the proxy's address, not the target's. Only IP-literal
 	// targets are address-checked by this package; the proxy must enforce
-	// its own egress rules.
+	// its own egress rules. Because of that, a Proxy also needs
+	// TrustProxyEgress.
 	Proxy string
+
+	// TrustProxyEgress acknowledges that, through Proxy, the proxy and
+	// not this package resolves target host names and connects to their
+	// addresses: an allowed host name whose DNS points at a blocked
+	// address (loopback, private, cloud metadata) is reachable unless the
+	// proxy refuses it. [New] refuses a Proxy without TrustProxyEgress
+	// with [CodePolicyInvalid], so a proxy never silently weakens the
+	// address checks. It has no effect without Proxy.
+	TrustProxyEgress bool
 
 	// DialTimeout bounds each connection attempt; 0 means
 	// [DefaultDialTimeout]. The request context still applies.
@@ -219,6 +229,11 @@ func New(p Policy, opts ...Option) (*Guard, error) {
 		proxy, err := g.parseProxy(p.Proxy)
 		if err != nil {
 			return nil, err
+		}
+		if !p.TrustProxyEgress {
+			// The proxy resolves target names, so the dial-time address
+			// checks cannot apply to them: require an explicit opt-in.
+			return nil, newError(CodePolicyInvalid, "proxy: TrustProxyEgress must be set, because the proxy resolves target host names and this package cannot check their addresses")
 		}
 		g.proxy = proxy
 	}
