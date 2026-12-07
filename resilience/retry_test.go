@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -279,6 +281,38 @@ func TestRetryContext(t *testing.T) {
 			t.Fatalf("Retry = %v", err)
 		}
 	})
+}
+
+// blockedThenCanceled holds mu, runs call in a goroutine until it blocks
+// on mu, cancels its context, then releases mu and returns call's error.
+func blockedThenCanceled(mu *sync.Mutex, call func(ctx context.Context) error) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mu.Lock()
+	errc := make(chan error, 1)
+	go func() { errc <- call(ctx) }()
+	time.Sleep(5 * time.Millisecond) // let call reach mu
+	cancel()
+	mu.Unlock()
+	return <-errc
+}
+
+func TestRetryContextCheckedAfterBudgetLock(t *testing.T) {
+	budget, err := NewRetryBudget(RetryBudgetConfig{Ratio: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := newTestPolicy(t, RetryConfig{Budget: budget})
+	var called atomic.Bool
+	err = blockedThenCanceled(&budget.mu, func(ctx context.Context) error {
+		return Retry(ctx, p, func(context.Context) error { called.Store(true); return nil })
+	})
+	if called.Load() || !errors.Is(err, context.Canceled) || errors.Is(err, ErrRetriesExhausted) {
+		t.Fatalf("Retry = %v, fn called %v", err, called.Load())
+	}
+	if budget.Available() != 0 {
+		t.Fatalf("abandoned call recorded: Available = %d", budget.Available())
+	}
 }
 
 func TestRetryAttemptTimeout(t *testing.T) {

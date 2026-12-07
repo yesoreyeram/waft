@@ -59,7 +59,8 @@ func NewBulkhead(cfg BulkheadConfig) (*Bulkhead, error) {
 // returns an error with code [CodeBulkheadFull] at once if the queue is
 // full. If ctx ends while waiting, it returns a [CodeBulkheadFull] error
 // that wraps ctx.Err(). Both rejections call [Hooks.OnReject]. If ctx is
-// already done, Execute returns ctx.Err() without calling fn; if fn is nil
+// already done, or is done once the slot is acquired, Execute returns
+// ctx.Err() without calling fn; if fn is nil
 // it returns an [ErrInvalidConfig] error. Otherwise it returns fn's error
 // unchanged.
 func (b *Bulkhead) Execute(ctx context.Context, fn func(ctx context.Context) error) error {
@@ -74,6 +75,10 @@ func (b *Bulkhead) Execute(ctx context.Context, fn func(ctx context.Context) err
 		return err
 	}
 	defer func() { <-b.slots }()
+	if err := ctx.Err(); err != nil {
+		// Checked again after acquiring the slot, immediately before fn.
+		return err
+	}
 	return fn(ctx)
 }
 

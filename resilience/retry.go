@@ -167,7 +167,14 @@ func NewRetryPolicy(cfg RetryConfig) (*RetryPolicy, error) {
 // when the budget denies the retry) that wraps the last error and copies
 // its category and public message, so [faults.CategoryOf], [errors.Is]
 // and [errors.As] still see the underlying failure. If ctx is done before
-// the first attempt, Retry returns ctx.Err().
+// the first attempt, Retry returns ctx.Err(). The context is checked
+// immediately before every call of fn, after every step that can block or
+// take a lock (the budget, hooks and the wait between attempts).
+//
+// With a Budget, Retry records one request per call, before the first
+// attempt. A call whose context ends before that (for example while
+// waiting for the budget's lock) records nothing; once recorded, a request
+// counts even if the context ends before fn runs.
 //
 // A panic in fn is not recovered; it propagates to the caller. Retry
 // returns an [ErrInvalidConfig] error if p or fn is nil.
@@ -177,15 +184,18 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 	}
 	var last error
 	for attempt := 1; ; attempt++ {
+		if attempt == 1 && p.budget != nil {
+			// May block on the shared budget; ctx is checked after it.
+			p.budget.recordRequest(ctx)
+		}
+		// Checked after every step that can block (the budget, hooks, the
+		// wait) and immediately before fn.
 		if err := ctx.Err(); err != nil {
 			if last == nil {
 				return err
 			}
 			return giveUp(ErrRetriesExhausted, last,
 				fmt.Sprintf("context done after %d attempts", attempt-1), err)
-		}
-		if attempt == 1 && p.budget != nil {
-			p.budget.RecordRequest()
 		}
 		err := p.call(ctx, fn)
 		if err == nil {

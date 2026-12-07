@@ -224,6 +224,17 @@ func TestBreakerHookCancelsContext(t *testing.T) {
 	}
 }
 
+func TestBreakerContextCheckedAfterLock(t *testing.T) {
+	b, _, _ := newTestBreaker(t, CircuitBreakerConfig{})
+	called := false
+	err := blockedThenCanceled(&b.mu, func(ctx context.Context) error {
+		return b.Execute(ctx, func(context.Context) error { called = true; return nil })
+	})
+	if called || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute = %v, fn called %v", err, called)
+	}
+}
+
 func TestBreakerIgnoresRejections(t *testing.T) {
 	b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 1, OpenDuration: time.Second})
 	ctx := context.Background()

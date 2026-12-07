@@ -1,6 +1,7 @@
 package resilience
 
 import (
+	"context"
 	"math"
 	"sync"
 
@@ -105,6 +106,17 @@ func NewRetryBudget(cfg RetryBudgetConfig) (*RetryBudget, error) {
 func (b *RetryBudget) RecordRequest() {
 	b.mu.Lock()
 	b.balance = min(b.balance+b.deposit, b.capacity)
+	b.mu.Unlock()
+}
+
+// recordRequest is RecordRequest for [Retry]: it deposits only if ctx is
+// still live once the lock is held, so a call abandoned while waiting for
+// the lock earns nothing.
+func (b *RetryBudget) recordRequest(ctx context.Context) {
+	b.mu.Lock()
+	if ctx.Err() == nil {
+		b.balance = min(b.balance+b.deposit, b.capacity)
+	}
 	b.mu.Unlock()
 }
 

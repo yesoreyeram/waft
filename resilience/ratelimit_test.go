@@ -285,6 +285,43 @@ func TestKeyedLimiterCancelledWaitHint(t *testing.T) {
 	}
 }
 
+func TestKeyedLimiterWaitContextCheckedAfterLock(t *testing.T) {
+	l, _ := newTestLimiter(t, KeyedLimiterConfig{Rate: 1})
+	err := blockedThenCanceled(&l.mu, func(ctx context.Context) error { return l.Wait(ctx, "k") })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Wait = %v, want context.Canceled", err)
+	}
+	if err := l.Allow("k"); err != nil {
+		t.Fatalf("abandoned Wait took the token: %v", err)
+	}
+}
+
+// cancelOnSleep is a clock whose Sleep cancels the context but reports a
+// full wait, as when both happen at the same moment.
+type cancelOnSleep struct {
+	stillClock
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnSleep) Sleep(context.Context, time.Duration) error {
+	c.cancel()
+	return nil
+}
+
+func TestKeyedLimiterWaitContextCheckedAfterSleep(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock := &cancelOnSleep{stillClock: stillClock{now: time.Unix(1000, 0)}, cancel: cancel}
+	l, err := NewKeyedLimiter(KeyedLimiterConfig{Rate: 1, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Allow("k")
+	if err := l.Wait(ctx, "k"); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("Wait = %v, want a rejection wrapping context.Canceled", err)
+	}
+}
+
 func TestKeyedLimiterConcurrent(t *testing.T) {
 	l, _ := newTestLimiter(t, KeyedLimiterConfig{Rate: 1, Burst: 10, MaxKeys: 5})
 	var wg sync.WaitGroup
