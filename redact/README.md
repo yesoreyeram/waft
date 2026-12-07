@@ -56,7 +56,9 @@ error messages before anything leaves the process. Standard library only.
   masked entirely, since a `=` may belong to a token
   (`#Bearer%20abcdefgh==`); a parameter with an empty value is checked as
   `key=`. The user name and password are also checked as a whole
-  (`name:password`). The path is kept as it is.
+  (`name:password`). When rules overlap, every candidate (each part and
+  the pair or parameter as a whole) is checked and the union of what they
+  cover is masked. The path is kept as it is.
 - Empty groups, which slog handlers omit, stay omitted, even under a
   sensitive key.
 - The slog handler logs errors as their redacted `Error()` text, and other
@@ -65,8 +67,11 @@ error messages before anything leaves the process. Standard library only.
   `MarshalJSON` output. The text is written by the package's own formatter:
   `Error()` or `String()` if the type has one (`Format` is never called),
   structs as `{Name:value}`, slices as `[a b]`, maps as `map[k:v]` with
-  sorted keys, pointers as `&` and what they point to. A cycle, a channel or
-  function, or a part past the traversal budget is written as the mask. A
+  sorted keys, pointers as `&` and what they point to. A value with a part
+  the formatter could not write (a cycle, a channel or function, a part past
+  the traversal budget, or a method that panicked) is logged as the plain
+  mask as a whole, since the parts written could hold a secret whose end
+  was cut. A
   `LogValue`, `Error` or `String` method that panics, as one may for a typed
   nil pointer, is logged as the mask, without the panic message; it never
   crashes the handler. A method that never returns is user code and is not

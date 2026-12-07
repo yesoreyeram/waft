@@ -529,6 +529,42 @@ func isWrapper(t reflect.Type) bool {
 	return t.Implements(unwrapType) || t.Implements(unwrapAllType)
 }
 
+// ownTextLen returns the length of the text of e's own fields, if e is
+// one of the standard library wrappers that the formatter writes itself,
+// or 0. It reports false for a nil pointer of one of those types, whose
+// Error and Unwrap methods would panic (a nil *net.OpError's Error does
+// not, but its Unwrap does): every field read is nil-checked first.
+func ownTextLen(e error) (int, bool) {
+	switch x := e.(type) {
+	case *fs.PathError:
+		if x == nil {
+			return 0, false
+		}
+		return len(x.Op) + len(x.Path), true
+	case *os.LinkError:
+		if x == nil {
+			return 0, false
+		}
+		return len(x.Op) + len(x.Old) + len(x.New), true
+	case *os.SyscallError:
+		if x == nil {
+			return 0, false
+		}
+		return len(x.Syscall), true
+	case *url.Error:
+		if x == nil {
+			return 0, false
+		}
+		return len(x.Op) + 4*len(x.URL), true
+	case *net.OpError:
+		if x == nil {
+			return 0, false
+		}
+		return len(x.Op) + len(x.Net), true
+	}
+	return 0, true
+}
+
 // wraps reports whether the Error method of err, found at depth, an error
 // of a type that the formatter does not write itself and that wraps other
 // errors, may be called. Its Error method cannot be bounded once called,
@@ -551,18 +587,9 @@ func (f *formatter) wraps(err error, depth int) bool {
 		}
 		t := reflect.TypeOf(e)
 		wrapper := isWrapper(t)
-		n := 0
-		switch x := e.(type) {
-		case *fs.PathError:
-			n = len(x.Op) + len(x.Path)
-		case *os.LinkError:
-			n = len(x.Op) + len(x.Old) + len(x.New)
-		case *os.SyscallError:
-			n = len(x.Syscall)
-		case *url.Error:
-			n = len(x.Op) + 4*len(x.URL)
-		case *net.OpError:
-			n = len(x.Op) + len(x.Net)
+		n, ok := ownTextLen(e)
+		if !ok {
+			return false // a nil standard library wrapper
 		}
 		if !wrapper {
 			if !f.b.takeN(copyCost(t, errorType)) {

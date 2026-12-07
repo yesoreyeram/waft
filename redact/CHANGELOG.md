@@ -143,4 +143,22 @@ All notable changes to this module are documented here. The format follows
   whole, `key=`, as `String` would see it: a rule such as `TKT-(\d+)=` now
   masks `?TKT-123=` and `#TKT-123=`. Empty parameters without a match are
   kept as they are. The user name and password are also checked as a whole,
-  `name:password`, and both are masked if only that matches.
+  `name:password`.
+- `URL` checks every candidate when rules overlap and masks the union of
+  what they cover: the user name, the password and `name:password`; a
+  parameter's key, its value and `key=value`. A match of the pair that
+  reaches into a part masks that part, whatever else matched: rules
+  `bob:open` and `open` no longer leave `bob` in `bob:open@`, and a rule
+  `TKT-(\d+)=` masks `?TKT-123=alice%40example.com` whole, not only the
+  email address in its value.
+- An error or other `slog.KindAny` value of which the formatter could not
+  write some part (a cycle, a channel or function, a part past the budget or
+  the text limit, or a method that panicked) is now logged, and returned by
+  `Redactor.Error`, as the plain mask as a whole. Passing on the parts that
+  were written could expose a secret whose end was cut, such as a PEM
+  header and body without the footer the private-key rule needs.
+- A typed nil pointer of a standard library error wrapper (`*fs.PathError`,
+  `*os.LinkError`, `*os.SyscallError`, `*url.Error`, `*net.OpError`),
+  returned by an `Unwrap` method, no longer panics while the wrapped errors
+  are counted; it is masked (a nil `*net.OpError` is written `<nil>`, as its
+  `Error` method writes it).

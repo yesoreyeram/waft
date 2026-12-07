@@ -30,7 +30,13 @@ import (
 //     the mask as a whole if it contains a pattern match; the value itself
 //     never reaches the next handler, so its MarshalJSON or MarshalText
 //     output cannot leak. Implement [slog.LogValuer] to control how a type
-//     is logged.
+//     is logged;
+//   - an error or other value of kind [slog.KindAny] of which the
+//     formatter could not write some part (a cycle, a channel or
+//     function, a part past the budget or the text limit, or a method
+//     that panicked) is replaced with the plain [Mask] as a whole: the
+//     parts written could hold the start of a secret whose end was cut,
+//     such as a PEM header and body without the footer the rule needs.
 //
 // The formatter never hands a value to fmt. Its text is close to %+v:
 // "<nil>", numbers, booleans and strings as %v writes them; the result of
@@ -162,15 +168,27 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 			// might log another form of the error, such as its
 			// MarshalText or MarshalJSON output. The formatter writes
 			// it as Error does, but under the budget: an error made by
-			// errors.Join calls Error on every error it holds.
-			s, _ := formatAny(v.Any(), b, depth)
+			// errors.Join calls Error on every error it holds. Text
+			// with a part cut is not passed on at all (see below).
+			s, cut := formatAny(v.Any(), b, depth)
+			if cut {
+				return slog.StringValue(Mask)
+			}
 			return slog.StringValue(r.String(s))
 		}
 		// Pass on only the checked text, never the value itself: the next
 		// handler might log another form of it, such as its MarshalJSON or
 		// MarshalText output. The value is never handed to fmt, whose
-		// recursion has no bound and no cycle check.
-		s, _ := formatAny(v.Any(), b, depth)
+		// recursion has no bound and no cycle check. If a part of the
+		// value was cut (a cycle, a part past the budget or the text
+		// limit, an unsupported kind or a panic), the whole value is the
+		// plain mask: the parts written could hold the start of a secret
+		// whose end was cut, such as a PEM header and body without the
+		// footer that the rule needs, and would pass the check.
+		s, cut := formatAny(v.Any(), b, depth)
+		if cut {
+			return slog.StringValue(Mask)
+		}
 		if r.String(s) != s {
 			return slog.StringValue(r.mask(s))
 		}

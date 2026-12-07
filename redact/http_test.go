@@ -169,3 +169,47 @@ func TestURLWholeParameterEmptyValue(t *testing.T) {
 		}
 	}
 }
+
+// TestURLOverlappingRules checks that every candidate in a URL is checked
+// and the union of what they cover is masked, when rules overlap: the
+// user name, the password, and the two as a whole; a parameter's key, its
+// value, and the parameter as a whole.
+func TestURLOverlappingRules(t *testing.T) {
+	rules := Rules{Patterns: []PatternRule{
+		{Name: "pair", Class: ClassPII, Regexp: regexp.MustCompile(`bob:open`)},
+		{Name: "word", Class: ClassPII, Regexp: regexp.MustCompile(`open`)},
+		{Name: "user", Class: ClassPII, Regexp: regexp.MustCompile(`^carl$`)},
+		{Name: "carl pair", Class: ClassPII, Regexp: regexp.MustCompile(`carl:shut`)},
+		{Name: "ticket", Class: ClassPII, Regexp: regexp.MustCompile(`TKT-(\d+)=`)},
+		{Name: "email", Class: ClassPII, Regexp: regexp.MustCompile(`[a-z]+@[a-z.]+`)},
+	}}
+	// Without secret rules, passwords are masked only on a match.
+	r, err := New(rules, WithClasses(ClassPII))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct{ in, want string }{
+		// The password matches alone, and the pair as a whole: both.
+		{"https://bob:open@h/", "https://%5Bredacted%5D:%5Bredacted%5D@h/"},
+		// The user name matches alone, and the pair as a whole: both.
+		{"https://carl:shut@h/", "https://%5Bredacted%5D:%5Bredacted%5D@h/"},
+		// Only the password: the user name stays.
+		{"https://dan:open@h/", "https://dan:%5Bredacted%5D@h/"},
+		{"https://carl@h/", "https://%5Bredacted%5D@h/"},
+		// The value matches alone, and the key with '=' as a whole.
+		{"https://h/?TKT-123=alice%40example.com", "https://h/?[redacted]"},
+		{"https://h/#TKT-123=alice%40example.com", "https://h/#[redacted]"},
+		{"https://h/?TKT-123=%zz", "https://h/?[redacted]"},
+		// Only the value.
+		{"https://h/?id=alice%40example.com", "https://h/?id=[redacted]"},
+	}
+	for _, tt := range tests {
+		u, err := url.Parse(tt.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.URL(u); got != tt.want {
+			t.Errorf("URL(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

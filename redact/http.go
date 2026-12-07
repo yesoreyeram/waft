@@ -50,15 +50,22 @@ func (r *Redactor) Header(h http.Header) http.Header {
 // URL returns u as a string with secrets removed; u itself is not changed.
 // It replaces the userinfo password (if the Redactor has [ClassSecret]
 // rules, or if the password contains a pattern match), the username if it
-// contains a pattern match (both, if "username:password" as a whole does),
-// and the value of every query or fragment parameter whose key is
-// sensitive or whose value contains a pattern match. A parameter value is
-// replaced as a whole. A parameter whose decoded key, or whose decoded
-// "key=value" text as a whole, contains a pattern match is replaced
-// entirely: a '=' may be part of a token, such as base64 padding in
-// "#Bearer%20abcdefgh==". That includes a parameter with an empty value,
-// checked as "key=", so a rule that needs the '=' after a key matches it
-// in a URL as in [Redactor.String]. A parameter whose key or value
+// contains a pattern match, and the value of every query or fragment
+// parameter whose key is sensitive or whose value contains a pattern
+// match. A parameter value is replaced as a whole. A parameter whose
+// decoded key contains a pattern match is replaced entirely.
+//
+// Each part is also checked together with its neighbour, as
+// [Redactor.String] would see them: "username:password", and a
+// parameter's decoded "key=value" ("key=" for an empty value). Every
+// candidate is checked, and the union of what they cover is masked, so
+// rules that overlap (one matching the password, another the pair) leave
+// nothing out: a match of the pair that reaches into the username masks
+// it, and one that reaches into the password masks it. A match of a whole
+// parameter that reaches into its key replaces the parameter entirely, as
+// does one within its value that the value alone does not match: a '='
+// may be part of a token, such as base64 padding in
+// "#Bearer%20abcdefgh==". A parameter whose key or value
 // is not validly percent-encoded cannot be checked, so it is replaced too:
 // its value, or the whole parameter if the key is malformed. The path is
 // kept as it is. URL returns "" if u is nil.
@@ -75,22 +82,26 @@ func (r *Redactor) URL(u *url.URL) string {
 	if c.User != nil {
 		orig := c.User.Username()
 		name := orig
-		if r.String(name) != name {
-			name = r.mask(name)
-		}
+		nameHit := r.String(orig) != orig
 		if pw, ok := c.User.Password(); ok {
+			// Every candidate is checked, and the union of what they
+			// cover is masked: the user name, the password, and the two
+			// as a whole, "name:password", which a rule may match alone
+			// or overlapping a match of one part (see [touched]).
 			pwHit := r.String(pw) != pw
-			// A rule may match only the user name and password as a
-			// whole, "name:password": then both are masked.
-			if whole := orig + ":" + pw; name == orig && !pwHit && r.String(whole) != whole {
+			inName, inPw := r.touched(orig, ":", pw)
+			nameHit, pwHit = nameHit || inName, pwHit || inPw
+			if nameHit {
 				name = r.mask(orig)
-				pwHit = true
 			}
 			if r.maskPasswords || pwHit {
 				pw = r.mask(pw)
 			}
 			c.User = url.UserPassword(name, pw)
 		} else {
+			if nameHit {
+				name = r.mask(orig)
+			}
 			c.User = url.User(name)
 		}
 	}
@@ -120,25 +131,42 @@ func (r *Redactor) params(raw string, unescape func(string) (string, error)) str
 		key, value, eq := strings.Cut(part, "=")
 		k, kerr := unescape(key)
 		v, verr := unescape(value)
-		// The decoded parameter as a whole: "k=v", "k=" for an empty
-		// value, or "k" with no '='. A rule may match only that, such as
-		// one that needs the '=' after a key.
-		whole := k
-		if eq {
-			whole = k + "=" + v
-		}
-		switch {
-		case kerr != nil:
+		if kerr != nil {
 			// The key cannot be checked: mask the whole parameter.
 			parts[i] = r.mask(part)
-		case r.String(k) != k:
+			changed = true
+			continue
+		}
+		// Every candidate is checked, and the union of what they cover
+		// is masked: the key, the value, and the parameter as a whole,
+		// "k=v" or "k=" for an empty value, which a rule may match alone
+		// (such as one that needs the '=' after a key) or overlapping a
+		// match of the key or the value. A value that cannot be decoded
+		// is masked, and checked as a whole in its encoded form.
+		if verr != nil {
+			v = value
+		}
+		keyHit := r.String(k) != k
+		valHit := verr != nil || value != "" && (r.SensitiveKey(k) || r.String(v) != v)
+		wholeHit := false
+		if eq {
+			inKey, inValue := r.touched(k, "=", v)
+			keyHit = keyHit || inKey
+			wholeHit = inKey || inValue
+		}
+		switch {
+		case keyHit && eq:
+			parts[i] = r.mask(k + "=" + v)
+		case keyHit:
 			parts[i] = r.mask(k)
-		case verr != nil:
+		case valHit && verr != nil:
 			parts[i] = key + "=" + r.mask(value) // mask the encoded text
-		case value != "" && (r.SensitiveKey(k) || r.String(v) != v):
+		case valHit:
 			parts[i] = key + "=" + r.mask(v)
-		case whole != k && r.String(whole) != whole:
-			parts[i] = r.mask(whole)
+		case wholeHit:
+			// Only the whole matches, within the value: mask the whole,
+			// as a '=' may be part of a token ("Bearer abcdefgh==").
+			parts[i] = r.mask(k + "=" + v)
 		default:
 			continue
 		}
@@ -148,4 +176,17 @@ func (r *Redactor) params(raw string, unescape func(string) (string, error)) str
 		return raw
 	}
 	return strings.Join(parts, "&")
+}
+
+// touched reports which of a and b the rules change in a+sep+b, the two
+// parts as a whole: a, if the redacted whole no longer starts with a+sep,
+// and b, if it no longer ends with sep+b. A match of the whole that
+// reaches into sep counts for both.
+func (r *Redactor) touched(a, sep, b string) (inA, inB bool) {
+	whole := a + sep + b
+	red := r.String(whole)
+	if red == whole {
+		return false, false
+	}
+	return !strings.HasPrefix(red, a+sep), !strings.HasSuffix(red, sep+b)
 }

@@ -414,15 +414,21 @@ func target(m []int) (int, int) {
 // Error returns the redacted message of err, or "" if err is nil. The
 // message is written by the same bounded formatter as logged values: an
 // error made by errors.Join, whose Error method calls Error on every error
-// it holds, costs one visit per error, and parts past the traversal budget
-// are masked. If an Error method panics, as it may for a typed nil
-// pointer, its part is [Mask].
+// it holds, costs one visit per error. If any part of the message could
+// not be written in full (a part past the traversal budget or the text
+// limit, a cycle, or an Error method that panics, as one may for a typed
+// nil pointer), the result is [Mask]: the parts that were written could
+// hold the start of a secret whose end was cut, which the rules would not
+// match.
 func (r *Redactor) Error(err error) string {
 	if err == nil {
 		return ""
 	}
 	b := budget{left: maxVisits}
-	s, _ := formatAny(err, &b, 0)
+	s, cut := formatAny(err, &b, 0)
+	if cut {
+		return Mask
+	}
 	return r.String(s)
 }
 

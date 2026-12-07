@@ -476,3 +476,90 @@ func TestLongMapKeysCharged(t *testing.T) {
 		t.Errorf("format = %q", got)
 	}
 }
+
+// panicError is an error whose Error method panics.
+type panicError struct{}
+
+func (panicError) Error() string { panic("boom") }
+
+// TestCutTextMasked checks that text with a part the formatter could not
+// write (here a panic or a function) is not passed on at all: the parts
+// written hold a PEM header and body whose footer was cut, which the
+// private-key rule, needing the footer, would not match.
+func TestCutTextMasked(t *testing.T) {
+	const body = "MIIEsecretbodyline"
+	pem := "-----BEGIN RSA PRIVATE KEY-----\n" + body + "\n"
+	err := errors.Join(errors.New(pem), panicError{})
+	val := struct {
+		Key  string
+		Tail func()
+	}{pem, nil}
+	for _, rd := range []*Redactor{newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		if got := rd.Error(err); got != Mask {
+			t.Errorf("Error = %q, want %q", got, Mask)
+		}
+		for _, v := range []any{err, val} {
+			if got := rd.Attr(slog.Any("v", v)).Value.String(); got != Mask {
+				t.Errorf("Attr(%T) = %q, want %q", v, got, Mask)
+			}
+		}
+		var buf bytes.Buffer
+		slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), rd)).Info("m", "err", err, "v", val)
+		if strings.Contains(buf.String(), body) {
+			t.Errorf("handler output holds the key body: %s", buf.String())
+		}
+	}
+}
+
+// nilChildWrapper is an unknown error type whose Unwrap method returns
+// child, which may be a typed nil pointer.
+type nilChildWrapper struct{ child error }
+
+func (w nilChildWrapper) Error() string { return "outer" }
+func (w nilChildWrapper) Unwrap() error { return w.child }
+
+// TestTypedNilWrappedErrors checks that a typed nil pointer of a standard
+// library wrapper type, wherever it is reached (returned by an Unwrap
+// method, wrapped by a standard wrapper, or held by errors.Join), is
+// masked without a panic, through Error, Attr and the handler.
+func TestTypedNilWrappedErrors(t *testing.T) {
+	nils := []error{
+		(*fs.PathError)(nil),
+		(*os.LinkError)(nil),
+		(*os.SyscallError)(nil),
+		(*url.Error)(nil),
+		(*net.OpError)(nil),
+	}
+	r := newDefault(t)
+	var buf bytes.Buffer
+	h := slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r))
+	for _, n := range nils {
+		for _, err := range []error{
+			nilChildWrapper{n},
+			userWrapper{nilChildWrapper{n}},
+			&fs.PathError{Op: "open", Path: "/x", Err: n},
+			&url.Error{Op: "Get", URL: "http://h/", Err: n},
+			errors.Join(errors.New("a"), n),
+		} {
+			var got, attr string
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Errorf("%T around %T: panic %v", err, n, p)
+					}
+				}()
+				got = r.Error(err)
+				attr = r.Attr(slog.Any("err", err)).Value.String()
+				h.Info("m", "err", err)
+			}()
+			// A nil *net.OpError's Error method writes "<nil>", and the
+			// formatter does too where it writes the error itself.
+			if _, op := n.(*net.OpError); op && strings.HasSuffix(got, "<nil>") && attr == got {
+				continue
+			}
+			if got != Mask || attr != Mask {
+				t.Errorf("%T around %T: Error = %q, Attr = %q; want %q", err, n, got, attr, Mask)
+			}
+		}
+	}
+}
