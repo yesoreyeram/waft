@@ -87,23 +87,23 @@ Every refusal by the policy is a `*faults.Error` with one of the codes below. De
 
 - `New`, `Guard.Transport`, `Guard.CheckURL`, `Guard.CheckAddr` and `Guard.CheckRedirect` return only such errors, unwrapped.
 - `Guard.DialContext` returns every refusal unwrapped, also one by the dialer's Control hook after resolution (`net` wraps it in a `*net.OpError`; `DialContext` unwraps it). Other failures, such as DNS errors, refused connections, timeouts and context cancellation, are `net`'s own errors.
-- The round tripper returns every refusal unwrapped, also a dial-time one that `net/http` wraps (for example in a `*net.OpError` for a proxy connection), and passes on every other error of the wrapped `*http.Transport` (network, TLS, protocol, context) unchanged.
+- The round tripper returns every refusal unwrapped, also a dial-time one that `net/http` wraps (for example in a `*net.OpError` for a proxy connection); on a redirect hop it returns the refusal as the cause of a `netguard.redirect_denied` error. It passes on every other error of the wrapped `*http.Transport` (network, TLS, protocol, context) unchanged.
 - `http.Client` wraps every error of its transport, refusals included, in a `*url.Error`. That wrapper is outside this package and remains; `faults.As` finds the refusal inside it.
 
 Use `faults.CodeOf` and `faults.As`, which see through wrapping. A code of `internal.unknown` or `context.*` means the error is not a refusal.
 
 | Code | Category | Meaning |
 | --- | --- | --- |
-| `netguard.policy_invalid` | `invalid` | `New` was given an invalid policy |
-| `netguard.transport_invalid` | `invalid` | the base transport has a custom TLS dialer or `TLSNextProto` handlers |
-| `netguard.url_invalid` | `policy` | malformed or ambiguous URL or dial address |
-| `netguard.scheme_denied` | `policy` | not http or https, or not allowed for the host |
-| `netguard.host_denied` | `policy` | no allow rule matches the host |
+| `netguard.policy_invalid` | `invalid` | from `New` only: an invalid policy, including a `Proxy` without `TrustProxyEgress` |
+| `netguard.transport_invalid` | `invalid` | from `Guard.Transport` only: the base transport has a custom TLS dialer or `TLSNextProto` handlers |
+| `netguard.url_invalid` | `policy` | malformed, ambiguous or oversized URL, `Host` override, request target or dial address |
+| `netguard.scheme_denied` | `policy` | not http or https, not allowed for the host, or a dial that is not over TCP |
+| `netguard.host_denied` | `policy` | no allow rule matches the host of the URL, `Host` override or dial address |
 | `netguard.port_denied` | `policy` | a rule matches scheme and host but not the port |
 | `netguard.userinfo_denied` | `policy` | the URL has user information |
-| `netguard.address_blocked` | `policy` | the IP address is in a blocked range |
-| `netguard.redirect_denied` | `policy` | too many redirects, a downgrade, or a denied target (the cause says which) |
-| `netguard.tls_policy` | `policy` | a TLS setting violates the policy |
+| `netguard.address_blocked` | `policy` | the IP address is in a blocked range: an IP-literal URL (`CheckURL`, before any connection), or any address a dial resolves to, also for a proxy (at dial time); on a redirect hop it is the cause of `netguard.redirect_denied` |
+| `netguard.redirect_denied` | `policy` | a redirect hop was refused: too many redirects or a downgrade (`CheckRedirect`), or a target refused by `CheckRedirect`, the round tripper or the dialer (the cause holds that refusal); see [Redirect error codes](#redirect-error-codes) |
+| `netguard.tls_policy` | `policy` | from `Guard.Transport` only: the base TLS configuration violates the policy. Handshake failures (untrusted certificate, version below the minimum) are `crypto/tls` errors, passed on unchanged |
 
 `http.Client` wraps transport errors in a `*url.Error`, whose text includes the request URL (without its password, but with its query). When URLs may carry secrets, log `faults.CodeOf(err)` or the error from `faults.As`, not `err.Error()`.
 
@@ -160,7 +160,76 @@ netguard.address_blocked
 netguard.policy_invalid
 ```
 
-An IP-literal URL is address-checked before the allow list, so a request to a blocked address gets `netguard.address_blocked` whether or not a rule names it, and a rule naming a fixed-block address such as `169.254.169.254` makes `New` fail with `netguard.policy_invalid`. A host name on the allow list that resolves to a blocked address is refused when dialing, also with `netguard.address_blocked`. A redirect to one fails with `netguard.redirect_denied`, whose cause is the `netguard.address_blocked` error.
+An IP-literal URL is address-checked before the allow list, so a request to a blocked address gets `netguard.address_blocked` whether or not a rule names it, and a rule naming a fixed-block address such as `169.254.169.254` makes `New` fail with `netguard.policy_invalid`. A host name on the allow list that resolves to a blocked address is refused when dialing, also with `netguard.address_blocked`; as a redirect hop, the refusal is `netguard.redirect_denied` with that cause (see below).
+
+### Redirect error codes
+
+Every refusal of a redirect hop has code `netguard.redirect_denied`, with the underlying refusal (`netguard.host_denied`, `netguard.address_blocked`, ...) as its cause, whichever check makes it:
+
+- `CheckRedirect` runs before any connection and does no DNS lookup. It refuses too many redirects and an https to http downgrade (no cause), and a target that fails `CheckURL`, which includes an IP-literal target in a blocked range.
+- A target host name on the allow list passes `CheckRedirect`. If it resolves to a blocked address, the dialer refuses it, and the round tripper reports that refusal as `netguard.redirect_denied` too. It recognizes a redirect hop by `Request.Response`, which `http.Client` sets on every request it sends to follow a redirect and only then; `net/http` delivers a dial error to the request whose dial failed, so the refusal is attributed to the right hop.
+- Without `CheckRedirect` on the client, the round tripper still checks every hop and reports its refusals the same way; only the redirect limit and the downgrade rule are lost.
+
+The same refusals for a first request keep their own code, with no cause. This is the body of `Example_redirectCodes` in [`example_test.go`](example_test.go); `go test` checks its output and that this copy matches.
+
+```go
+g, err := netguard.New(netguard.Policy{
+	Allow: []string{"http://api.example.com", "http://localhost:8080"},
+})
+if err != nil {
+	panic(err)
+}
+transport, err := g.Transport(nil)
+if err != nil {
+	panic(err)
+}
+show := func(label string, err error) {
+	if err == nil {
+		fmt.Println(label, "passes")
+		return
+	}
+	cause := "-"
+	if fe, ok := faults.As(err); ok && fe.Cause != nil {
+		cause = faults.CodeOf(fe.Cause)
+	}
+	fmt.Println(label, faults.CodeOf(err), cause)
+}
+
+// CheckRedirect, before any connection.
+from, _ := http.NewRequest(http.MethodGet, "http://api.example.com/", nil)
+for _, target := range []string{
+	"http://evil.example/",   // not on the allow list
+	"http://10.0.0.1/",       // IP literal in a blocked range
+	"http://localhost:8080/", // allowed name: no DNS lookup here
+} {
+	to, _ := http.NewRequest(http.MethodGet, target, nil)
+	show(target, g.CheckRedirect(to, []*http.Request{from}))
+}
+
+// localhost resolves to a loopback address, which the dialer refuses:
+// as a first request, and as a redirect hop, which http.Client marks
+// by setting Response.
+for _, hop := range []bool{false, true} {
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost:8080/", nil)
+	label := "first request:"
+	if hop {
+		req.Response = &http.Response{StatusCode: http.StatusFound}
+		label = "redirect hop:"
+	}
+	_, err := transport.RoundTrip(req)
+	show(label, err)
+}
+```
+
+Output:
+
+```text
+http://evil.example/ netguard.redirect_denied netguard.host_denied
+http://10.0.0.1/ netguard.redirect_denied netguard.address_blocked
+http://localhost:8080/ passes
+first request: netguard.address_blocked -
+redirect hop: netguard.redirect_denied netguard.address_blocked
+```
 
 ## Non-goals
 

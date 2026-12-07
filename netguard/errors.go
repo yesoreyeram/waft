@@ -41,8 +41,9 @@ const (
 	// policy.
 	CodeAddressBlocked = "netguard.address_blocked"
 	// CodeRedirectDenied: a redirect was refused: too many redirects, an
-	// https to http downgrade, or a target the policy denies (the cause
-	// says which). Category policy.
+	// https to http downgrade, or a target the policy denies, whether
+	// [Guard.CheckRedirect], the round tripper or the dialer refused it
+	// (the cause holds the underlying refusal). Category policy.
 	CodeRedirectDenied = "netguard.redirect_denied"
 	// CodeTLSPolicy: a TLS setting violates the policy, for example
 	// InsecureSkipVerify or a maximum version below the policy minimum.

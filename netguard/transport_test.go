@@ -159,7 +159,7 @@ func TestRedirects(t *testing.T) {
 		c := &http.Client{Transport: tr}
 		defer c.CloseIdleConnections()
 		_, err = get(t, c, srv.URL+"/away")
-		wantCode(t, err, CodeHostDenied)
+		wantCause(t, err, CodeRedirectDenied, CodeHostDenied)
 	})
 	t.Run("too many", func(t *testing.T) {
 		p := policy

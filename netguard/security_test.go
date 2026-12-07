@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"unsafe"
+
+	"github.com/yesoreyeram/waft/faults"
 )
 
 // loopbackBoth opts both loopback ranges back in, so "localhost" works
@@ -311,7 +313,7 @@ func TestNoConnectionCoalescing(t *testing.T) {
 	_, err = get(t, withCheck, allowed+"/redirect")
 	wantCode(t, err, CodeRedirectDenied)
 	_, err = get(t, without, allowed+"/redirect")
-	wantCode(t, err, CodeHostDenied)
+	wantCause(t, err, CodeRedirectDenied, CodeHostDenied)
 
 	if n := rec.count(deniedHost); n != 0 {
 		t.Fatalf("the denied host got %d requests", n)
@@ -644,4 +646,83 @@ func TestTransportCloning(t *testing.T) {
 			t.Fatal("a hook set on the base afterwards ran")
 		}
 	})
+}
+
+// wantCause checks err's code and the code of its cause.
+func wantCause(t testing.TB, err error, code, cause string) {
+	t.Helper()
+	wantCode(t, err, code)
+	fe, ok := faults.As(err)
+	if !ok || fe.Cause == nil {
+		t.Fatalf("%s without a cause: %v", code, err)
+	}
+	if got := faults.CodeOf(fe.Cause); got != cause {
+		t.Fatalf("cause = %s, want %s (%v)", got, cause, err)
+	}
+}
+
+// TestRedirectErrorCodes pins the code of every refused redirect hop:
+// netguard.redirect_denied with the underlying refusal as the cause,
+// whether CheckRedirect, the round tripper's URL check or the dialer
+// refuses it, and with or without CheckRedirect on the client. The dial
+// case is a host name on the allow list that resolves to a blocked
+// address, which CheckRedirect cannot see (it does no DNS lookup). A
+// first request refused the same way keeps the underlying code.
+func TestRedirectErrorCodes(t *testing.T) {
+	// The first hop must be reachable while "localhost" (127.0.0.1, ::1)
+	// is blocked, so the first server listens on 127.0.0.2.
+	ln, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("cannot listen on 127.0.0.2: %v", err)
+	}
+	var blockedHits atomic.Int32
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		blockedHits.Add(1)
+	}))
+	defer blocked.Close()
+	byName := "http://localhost:" + portOf(t, blocked)
+	first := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targets := map[string]string{
+			"/name":    byName + "/",
+			"/literal": "http://10.0.0.1/",
+			"/denied":  "http://evil.example/",
+		}
+		http.Redirect(w, r, targets[r.URL.Path], http.StatusFound)
+	}))
+	first.Listener.Close()
+	first.Listener = ln
+	first.Start()
+	defer first.Close()
+
+	g := mustNew(t, Policy{
+		Allow:           []string{first.URL, byName},
+		AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("127.0.0.2/32")},
+	})
+	rt, err := g.Transport(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.(*guardedTransport).CloseIdleConnections()
+	withCheck := &http.Client{Transport: rt, CheckRedirect: g.CheckRedirect}
+	without := &http.Client{Transport: rt}
+
+	for _, tt := range []struct{ path, cause string }{
+		{"/name", CodeAddressBlocked},    // refused by the dialer
+		{"/literal", CodeAddressBlocked}, // refused before dialing
+		{"/denied", CodeHostDenied},
+	} {
+		for _, c := range []*http.Client{withCheck, without} {
+			_, err := get(t, c, first.URL+tt.path)
+			wantCause(t, err, CodeRedirectDenied, tt.cause)
+		}
+	}
+	// The same refusals for a first request keep their own code.
+	_, err = get(t, withCheck, byName+"/")
+	wantCode(t, err, CodeAddressBlocked)
+	if fe, _ := faults.As(err); fe.Cause != nil {
+		t.Fatalf("first request refusal has a cause: %v", err)
+	}
+	if blockedHits.Load() != 0 {
+		t.Fatal("the blocked server was reached")
+	}
 }

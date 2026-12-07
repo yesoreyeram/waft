@@ -48,9 +48,15 @@
 //     cancellation, are package net's own errors.
 //   - The round tripper from [Guard.Transport] returns every refusal
 //     unwrapped, also a dial-time one that net/http wraps (for example
-//     in a [*net.OpError] for a proxy connection), and passes on every
+//     in a [*net.OpError] for a proxy connection); on a redirect hop
+//     (Request.Response set, as http.Client does) it returns the refusal
+//     as the cause of a [CodeRedirectDenied] error. It passes on every
 //     other error of the wrapped [*http.Transport] (network, TLS,
 //     protocol, context) unchanged.
+//   - So every refusal of a redirect hop has code [CodeRedirectDenied],
+//     whether [Guard.CheckRedirect], the round tripper's URL check or
+//     the dialer (for an allowed host name that resolves to a blocked
+//     address) refuses it; the cause holds the underlying refusal.
 //   - [http.Client] wraps every error of its transport, refusals
 //     included, in a [*url.Error]; that wrapper is outside this package
 //     and remains. faults.As finds the refusal inside it.

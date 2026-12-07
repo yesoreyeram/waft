@@ -142,8 +142,10 @@ type guardedTransport struct {
 // RoundTrip implements [http.RoundTripper]. Like any RoundTripper, it
 // closes the request body, also when the request is refused. Every
 // refusal, including one by the dialer after the request was handed to
-// the wrapped [*http.Transport], is returned as a bare [*faults.Error];
-// any other error comes from the wrapped transport unchanged.
+// the wrapped [*http.Transport], is returned as a bare [*faults.Error]:
+// the refusal itself, or, for a redirect hop (req.Response set, as
+// http.Client does), a [CodeRedirectDenied] error with the refusal as its
+// cause. Any other error comes from the wrapped transport unchanged.
 func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, newError(CodeURLInvalid, "nil request")
@@ -152,7 +154,7 @@ func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if req.Body != nil {
 			req.Body.Close()
 		}
-		return nil, err
+		return nil, redirectHop(req, err)
 	}
 	resp, err := gt.t.RoundTrip(req)
 	if err != nil {
@@ -160,11 +162,25 @@ func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// example in a *net.OpError for a proxy connection; return the
 		// refusal itself, as documented.
 		if fe, ok := asRefusal(err); ok {
-			return nil, fe
+			return nil, redirectHop(req, fe)
 		}
 		return nil, err
 	}
 	return resp, nil
+}
+
+// redirectHop returns a refusal of req as the round tripper reports it:
+// unchanged for a first request, and as [CodeRedirectDenied] with the
+// refusal as its cause for a redirect hop, like [Guard.CheckRedirect].
+// http.Client sets Response on every request it sends to follow a
+// redirect (and only then), and net/http delivers a dial error to the
+// request whose dial failed, so a dial-time refusal is attributed to the
+// right hop.
+func redirectHop(req *http.Request, refusal error) error {
+	if req.Response == nil {
+		return refusal
+	}
+	return newError(CodeRedirectDenied, "redirect target is not allowed").WithCause(refusal)
 }
 
 // CloseIdleConnections closes the wrapped transport's idle connections.
@@ -214,7 +230,10 @@ func (g *Guard) proxyFor(*http.Request) (*url.URL, error) {
 //
 // The round tripper from [Guard.Transport] checks every request URL anyway;
 // CheckRedirect adds the redirect limit and the downgrade rule, and fails
-// before any connection is attempted. To do no size-dependent work twice
+// before any connection is attempted. It does no DNS lookup: an allowed
+// host name that resolves to a blocked address passes it and is refused
+// by the dialer, which the round tripper also reports as
+// [CodeRedirectDenied], with the [CodeAddressBlocked] refusal as the cause. To do no size-dependent work twice
 // per hop, CheckRedirect bounds the request target's length from the raw
 // URL fields but leaves serializing and re-parsing it, including the exact
 // length after escaping, to the round tripper.
