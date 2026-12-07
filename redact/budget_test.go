@@ -635,3 +635,34 @@ func TestHeaderSortCharged(t *testing.T) {
 		t.Errorf("Header = %v", got)
 	}
 }
+
+// TestRuleOrderIndependent checks that the limit on searching again inside
+// replaced values does not make the result depend on the order of the
+// rules. Rule k searches again many times inside a long run of "k=", at a
+// cost a little under the limit; rule q searches once, at a cost of about
+// the length of the text. A count shared by both rules and checked before
+// each search was passed only when q's search came last, so one order
+// masked the whole text and the other did not.
+func TestRuleOrderIndependent(t *testing.T) {
+	k := PatternRule{Name: "k", Regexp: regexp.MustCompile(`k=(\S+)`)}
+	q := PatternRule{Name: "q", Regexp: regexp.MustCompile(`q=(\S+)`)}
+	kq, err := New(Rules{Patterns: []PatternRule{k, q}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qk, err := New(Rules{Patterns: []PatternRule{q, k}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filler := strings.Repeat("y", 100_000)
+	for _, j := range []int{10, 850, 875, 900, 5_000} {
+		s := "q=v " + filler + " " + strings.Repeat("k=", j) + "v"
+		a, b := kq.String(s), qk.String(s)
+		if a != b {
+			t.Errorf("j=%d: order k,q gives %.40q (%d bytes), q,k gives %.40q (%d bytes)", j, a, len(a), b, len(b))
+		}
+		if again := kq.String(a); again != a {
+			t.Errorf("j=%d: not idempotent", j)
+		}
+	}
+}

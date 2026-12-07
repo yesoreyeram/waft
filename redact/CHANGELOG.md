@@ -139,6 +139,15 @@ All notable changes to this module are documented here. The format follows
     A 1 MiB value repeated 10,000 times was scanned (or hashed) 10,000
     times. `URL` reads one string, a fixed number of times, and `String`
     already bounds its own work.
+- `String` no longer depends on the order of the rules. The limit on
+  searching again inside replaced values was one count shared by all rules
+  and checked before each search, so one order could reach it (masking the
+  whole text) and another not. Each rule's searches are now counted on
+  their own against the limit; the work of a call stays bounded by the
+  number of rules times the limit. A result that is not a fixed point (pass
+  limit or search limit reached) is still the whole mask, so redacting
+  twice changes nothing. `FuzzString` checks both: redacting twice, and
+  the rules in reverse order.
 - Group names get the same protection as keys. A `WithGroup` name is
   charged like a key under a budget of its own (a visit and one per KiB);
   one that costs more is not checked or passed on, since the next handler

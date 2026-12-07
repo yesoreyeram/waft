@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -173,12 +174,41 @@ func FuzzString(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
+	// The same rules in reverse order must give the same results.
+	reversed := func(rules Rules, opts ...Option) *Redactor {
+		rules.Keys = slices.Clone(rules.Keys)
+		rules.Patterns = slices.Clone(rules.Patterns)
+		slices.Reverse(rules.Keys)
+		slices.Reverse(rules.Patterns)
+		rd, err := New(rules, opts...)
+		if err != nil {
+			f.Fatal(err)
+		}
+		return rd
+	}
+	orderPairs := [][2]*Redactor{
+		{r, reversed(DefaultRules())},
+		{hashed, reversed(DefaultRules(), WithHashKey([]byte("fuzz")))},
+		{custom, reversed(customRules)},
+		{customHashed, reversed(customRules, WithHashKey([]byte("fuzz")))},
+	}
 
 	f.Fuzz(func(t *testing.T, before, after string, pick uint8) {
 		// Prefilters are an optimisation only: they must never change the
 		// result.
 		if got, want := r.String(before+after), unfiltered.String(before+after); got != want {
 			t.Fatalf("prefilter changed the result for %q: %q, want %q", before+after, got, want)
+		}
+		// Redacting twice changes nothing, and the order of the rules does
+		// not change the result.
+		for _, pair := range orderPairs {
+			once := pair[0].String(before + after)
+			if twice := pair[0].String(once); twice != once {
+				t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", before+after, once, twice)
+			}
+			if rev := pair[1].String(before + after); rev != once {
+				t.Fatalf("rule order changed the result for %q:\n %q\n %q", before+after, once, rev)
+			}
 		}
 		for _, rd := range []*Redactor{custom, customHashed} {
 			once := rd.String(before + after)

@@ -233,9 +233,11 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 // break, for example, lets a quoted value run on. So the rules run again on
 // the result, and every new match is mapped back to s and merged, until
 // nothing changes. The result is therefore idempotent: redacting it again
-// changes nothing. If that takes more than a few passes, or the repeated
-// searches would cost more than a fixed multiple of the length of s, the
-// whole of s is replaced with one mask.
+// changes nothing. If that takes more than a few passes, or one rule's
+// repeated searches would cost more than a fixed multiple of the length of
+// s, the whole of s is replaced with one mask: no part of a result that
+// is not a fixed point is passed on. Every decision depends only on s and
+// the set of rules, not on their order, so the result does not either.
 func (r *Redactor) String(s string) string {
 	_, t, all := r.coverage(s)
 	if all {
@@ -355,8 +357,15 @@ func merge(ranges [][2]int) [][2]int {
 // replace, in no particular order. A match that is empty, fails its rule's
 // Check or lies wholly inside a run of masks already in t (see maskSpans)
 // is left out; a match that overlaps part of a run is widened to the whole
-// run, so a mask is never cut in two. It reports false if searching again
-// inside replaced values would cost more than a fixed multiple of len(t).
+// run, so a mask is never cut in two. It reports false if, for some rule,
+// searching again inside replaced values would cost more than a fixed
+// multiple of len(t).
+//
+// That limit is per rule: each rule's searches are counted on their own,
+// so whether it is reached does not depend on the order of the rules (a
+// count shared by all rules, checked before each search, was reached by
+// one order and not by another). The work of one call is bounded by the
+// number of rules times the limit.
 func (r *Redactor) matches(t string) ([][2]int, bool) {
 	var spans, masks [][2]int
 	masksFound := false
@@ -383,9 +392,10 @@ func (r *Redactor) matches(t string) ([][2]int, bool) {
 		}
 		spans = append(spans, [2]int{start, end})
 	}
-	work, limit := 0, 8*len(t)+4096
+	limit := 8*len(t) + 4096
 	for k := range r.patterns {
 		p := &r.patterns[k]
+		work := 0 // this rule's searches inside replaced values
 		if p.Prefilter != nil && !p.Prefilter(t) {
 			continue
 		}
