@@ -1,6 +1,7 @@
 package netguard_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -82,4 +83,58 @@ func ExampleGuard_Transport() {
 	// Output:
 	// hello
 	// netguard.host_denied
+}
+
+// Cloud metadata endpoints are refused with netguard.address_blocked
+// whatever the allow list says, in IPv4 and IPv6 form, when checking a
+// URL, when sending a request and when dialing. An allow rule naming one
+// is rejected by New: no AllowedPrefixes entry can lift the block. (A
+// host name that resolves to one is refused at dial time with the same
+// code.) The README shows this example; a test keeps the two in step.
+func Example_metadataEndpoints() {
+	// readme:begin
+	g, err := netguard.New(netguard.Policy{
+		Allow: []string{"https://api.example.com"},
+	})
+	if err != nil {
+		panic(err)
+	}
+	transport, err := g.Transport(nil)
+	if err != nil {
+		panic(err)
+	}
+	client := &http.Client{Transport: transport, CheckRedirect: g.CheckRedirect}
+
+	_, err = client.Get("http://169.254.169.254/latest/meta-data/")
+	fmt.Println(faults.CodeOf(err))
+
+	for _, raw := range []string{
+		"http://169.254.169.254/",
+		"http://[fd00:ec2::254]/",
+		"http://[::ffff:169.254.169.254]/",
+		"http://[64:ff9b::a9fe:a9fe]/",
+	} {
+		u, _ := url.Parse(raw)
+		fmt.Println(faults.CodeOf(g.CheckURL(u)))
+	}
+
+	_, err = g.DialContext(context.Background(), "tcp", "169.254.169.254:80")
+	fmt.Println(faults.CodeOf(err))
+
+	// Even an explicit rule with a prefix covering it cannot allow it.
+	_, err = netguard.New(netguard.Policy{
+		Allow:           []string{"http://169.254.169.254"},
+		AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("169.254.0.0/16")},
+	})
+	fmt.Println(faults.CodeOf(err))
+	// readme:end
+
+	// Output:
+	// netguard.address_blocked
+	// netguard.address_blocked
+	// netguard.address_blocked
+	// netguard.address_blocked
+	// netguard.address_blocked
+	// netguard.address_blocked
+	// netguard.policy_invalid
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -792,5 +793,47 @@ func TestFixedEndpoints(t *testing.T) {
 		if err := g.CheckAddr(netip.MustParseAddr(s)); err != nil {
 			t.Errorf("%s: %v", s, err)
 		}
+	}
+}
+
+// TestREADMEExample checks that the README example is the body of
+// Example_metadataEndpoints, whose output go test verifies, and that the
+// README lists the same output.
+func TestREADMEExample(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("example_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	begin, end := strings.Index(s, "// readme:begin\n"), strings.Index(s, "\t// readme:end")
+	if begin < 0 || end < begin {
+		t.Fatal("example markers not found")
+	}
+	var want []string
+	for _, line := range strings.Split(strings.TrimRight(s[begin+len("// readme:begin\n"):end], "\n"), "\n") {
+		want = append(want, strings.TrimPrefix(line, "\t"))
+	}
+	code := "```go\n" + strings.Join(want, "\n") + "\n```"
+	if !strings.Contains(string(readme), code) {
+		t.Errorf("README example differs from Example_metadataEndpoints; copy it again:\n%s", code)
+	}
+	// "// Output:" must start its own comment group, or go test compiles
+	// the example without running it.
+	if !strings.Contains(s, "\t// readme:end\n\n\t// Output:\n") {
+		t.Fatal("Example_metadataEndpoints: put a blank line between // readme:end and // Output:")
+	}
+	out := s[strings.Index(s, "\t// readme:end"):]
+	out = out[strings.Index(out, "// Output:\n")+len("// Output:\n"):]
+	out = out[:strings.Index(out, "\n}")]
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		lines = append(lines, strings.TrimPrefix(strings.TrimSpace(line), "// "))
+	}
+	if text := "```text\n" + strings.Join(lines, "\n") + "\n```"; !strings.Contains(string(readme), text) {
+		t.Errorf("README example output differs:\n%s", text)
 	}
 }

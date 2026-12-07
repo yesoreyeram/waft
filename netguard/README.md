@@ -107,23 +107,58 @@ Use `faults.CodeOf` and `faults.As`, which see through wrapping. A code of `inte
 
 ## Example
 
+A client that can reach only `https://api.example.com`, and what happens when anything tries the cloud metadata endpoint. This is the body of `Example_metadataEndpoints` in [`example_test.go`](example_test.go); `go test` checks its output and that this copy matches.
+
 ```go
 g, err := netguard.New(netguard.Policy{
-	Allow: []string{"https://api.github.com", "https://*.example.com"},
-	TLS:   netguard.TLSPolicy{MinVersion: tls.VersionTLS13},
+	Allow: []string{"https://api.example.com"},
 })
 if err != nil {
-	return err
+	panic(err)
 }
 transport, err := g.Transport(nil)
 if err != nil {
-	return err
+	panic(err)
 }
-client := &http.Client{Transport: transport, CheckRedirect: g.CheckRedirect, Timeout: 30 * time.Second}
+client := &http.Client{Transport: transport, CheckRedirect: g.CheckRedirect}
 
-resp, err := client.Get("http://169.254.169.254/latest/meta-data/")
-// faults.CodeOf(err) == netguard.CodeHostDenied (and, if it were allowed, CodeAddressBlocked)
+_, err = client.Get("http://169.254.169.254/latest/meta-data/")
+fmt.Println(faults.CodeOf(err))
+
+for _, raw := range []string{
+	"http://169.254.169.254/",
+	"http://[fd00:ec2::254]/",
+	"http://[::ffff:169.254.169.254]/",
+	"http://[64:ff9b::a9fe:a9fe]/",
+} {
+	u, _ := url.Parse(raw)
+	fmt.Println(faults.CodeOf(g.CheckURL(u)))
+}
+
+_, err = g.DialContext(context.Background(), "tcp", "169.254.169.254:80")
+fmt.Println(faults.CodeOf(err))
+
+// Even an explicit rule with a prefix covering it cannot allow it.
+_, err = netguard.New(netguard.Policy{
+	Allow:           []string{"http://169.254.169.254"},
+	AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("169.254.0.0/16")},
+})
+fmt.Println(faults.CodeOf(err))
 ```
+
+Output:
+
+```text
+netguard.address_blocked
+netguard.address_blocked
+netguard.address_blocked
+netguard.address_blocked
+netguard.address_blocked
+netguard.address_blocked
+netguard.policy_invalid
+```
+
+An IP-literal URL is address-checked before the allow list, so a request to a blocked address gets `netguard.address_blocked` whether or not a rule names it, and a rule naming a fixed-block address such as `169.254.169.254` makes `New` fail with `netguard.policy_invalid`. A host name on the allow list that resolves to a blocked address is refused when dialing, also with `netguard.address_blocked`. A redirect to one fails with `netguard.redirect_denied`, whose cause is the `netguard.address_blocked` error.
 
 ## Non-goals
 
