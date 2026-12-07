@@ -158,21 +158,24 @@ func (l *KeyedLimiter) Allow(key string) error {
 // they did not depend on is given back, so a cancelled wait can make the
 // limit stricter for a moment but never looser. The hint of that error is
 // the wait a new caller sees for the key at that moment (zero if the key
-// was forgotten). If ctx is already done, or ends while Wait waits for the
-// limiter's lock, Wait returns ctx.Err() without taking a token. Wait never
+// was forgotten). If ctx is already done, or ends before a token is taken
+// (while Wait waits for the limiter's lock, reads the clock or looks up the
+// key), Wait returns ctx.Err() without taking a token. Wait never
 // returns nil with a done context.
 func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	l.mu.Lock()
+	now := l.clock.Now()
+	lim := l.limiter(key, now)
+	// ctx may have ended while waiting for the lock, reading the clock or
+	// looking up the key. Check immediately before any token is taken
+	// (AllowN or ReserveN below); nothing between here and there blocks.
 	if err := ctx.Err(); err != nil {
-		// ctx ended while waiting for the lock: take no token.
 		l.mu.Unlock()
 		return err
 	}
-	now := l.clock.Now()
-	lim := l.limiter(key, now)
 	if lim.AllowN(now, 1) {
 		l.mu.Unlock()
 		return nil

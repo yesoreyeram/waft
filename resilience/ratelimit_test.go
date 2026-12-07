@@ -296,6 +296,48 @@ func TestKeyedLimiterWaitContextCheckedAfterLock(t *testing.T) {
 	}
 }
 
+// cancelOnNow is a clock whose next Now call runs cancel, simulating a
+// context that ends in the middle of a call.
+type cancelOnNow struct {
+	stillClock
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnNow) Now() time.Time {
+	c.mu.Lock()
+	f := c.cancel
+	c.cancel = nil
+	c.mu.Unlock()
+	if f != nil {
+		f()
+	}
+	return c.now
+}
+
+func (c *cancelOnNow) arm(cancel context.CancelFunc) {
+	c.mu.Lock()
+	c.cancel = cancel
+	c.mu.Unlock()
+}
+
+func TestKeyedLimiterWaitContextCheckedBeforeToken(t *testing.T) {
+	clock := &cancelOnNow{stillClock: stillClock{now: time.Unix(1000, 0)}}
+	l, err := NewKeyedLimiter(KeyedLimiterConfig{Rate: 1, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock.arm(cancel) // ctx ends while Wait reads the clock, after its lock
+	if err := l.Wait(ctx, "k"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrRateLimited) {
+		t.Fatalf("Wait = %v, want context.Canceled", err)
+	}
+	if err := l.Allow("k"); err != nil {
+		t.Fatalf("cancelled Wait took the token: %v", err)
+	}
+}
+
 // cancelOnSleep is a clock whose Sleep cancels the context but reports a
 // full wait, as when both happen at the same moment.
 type cancelOnSleep struct {

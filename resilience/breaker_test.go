@@ -235,6 +235,29 @@ func TestBreakerContextCheckedAfterLock(t *testing.T) {
 	}
 }
 
+// A context that ends during admission (here, while the breaker reads its
+// clock) must not let fn run, and the half-open probe must be released.
+func TestBreakerContextCheckedAfterAdmission(t *testing.T) {
+	clock := &cancelOnNow{stillClock: stillClock{now: time.Unix(1000, 0)}}
+	b, err := NewCircuitBreaker(CircuitBreakerConfig{ConsecutiveFailures: 1, OpenDuration: time.Second, Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Execute(context.Background(), returning(errUnavailable))
+	clock.now = clock.now.Add(time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock.arm(cancel)
+	called := false
+	err = b.Execute(ctx, func(context.Context) error { called = true; return nil })
+	if called || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute = %v, fn called %v", err, called)
+	}
+	if err := b.Execute(context.Background(), returning(nil)); err != nil || b.State() != StateClosed {
+		t.Fatalf("probe not released: %v, state %v", err, b.State())
+	}
+}
+
 func TestBreakerIgnoresRejections(t *testing.T) {
 	b, fc, _ := newTestBreaker(t, CircuitBreakerConfig{ConsecutiveFailures: 1, OpenDuration: time.Second})
 	ctx := context.Background()
