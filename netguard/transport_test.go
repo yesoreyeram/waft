@@ -640,3 +640,19 @@ func TestTransportRejectsTLSNextProto(t *testing.T) {
 	_, err = g.Transport(&http.Transport{DialTLS: func(string, string) (net.Conn, error) { return nil, nil }})
 	wantCode(t, err, CodeTransportInvalid)
 }
+
+func TestRoundTripRequestTargetLimit(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+	g := mustNew(t, Policy{Allow: []string{srv.URL}, AllowedPrefixes: loopback})
+	c := client(t, g, nil)
+	_, err := get(t, c, srv.URL+"/"+strings.Repeat("a", MaxRequestTargetLen))
+	wantCode(t, err, CodeURLInvalid)
+	// Under the limit before escaping, over it after.
+	_, err = get(t, c, srv.URL+"/"+strings.Repeat("%20", MaxRequestTargetLen/3))
+	wantCode(t, err, CodeURLInvalid)
+	if hits != 0 {
+		t.Fatal("oversized request reached the server")
+	}
+}

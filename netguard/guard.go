@@ -247,14 +247,25 @@ func (g *Guard) parseProxy(s string) (*url.URL, error) {
 // [CodeSchemeDenied], [CodeUserinfoDenied], [CodeHostDenied],
 // [CodePortDenied], or [CodeAddressBlocked] for IP-literal hosts).
 //
-// CheckURL also refuses opaque URLs and paths that do not start with "/",
-// which could change the authority a proxy reads from the request target.
+// CheckURL also refuses opaque URLs, paths that do not start with "/",
+// which could change the authority a proxy reads from the request target,
+// and URLs whose request target is longer than [MaxRequestTargetLen]. The
+// length is bounded before anything is serialized.
 //
 // CheckURL does not resolve host names: for DNS names, the addresses are
 // checked when connecting (see [Guard.DialContext]). Error details name
 // the scheme, host and port only, never user information, path, query or
 // fragment.
 func (g *Guard) CheckURL(u *url.URL) error {
+	return g.checkURL(u, true)
+}
+
+// checkURL is [Guard.CheckURL]. With serialize false it skips the final
+// re-parse of the serialized request target (see checkRequestTarget), the
+// only step whose cost grows with the path and query; every other check,
+// including the size bound, still runs. Each request is serialized and
+// re-parsed once, by the round tripper.
+func (g *Guard) checkURL(u *url.URL, serialize bool) error {
 	if u == nil {
 		return newError(CodeURLInvalid, "nil URL")
 	}
@@ -282,26 +293,72 @@ func (g *Guard) CheckURL(u *url.URL) error {
 			return newError(CodeURLInvalid, "invalid port")
 		}
 	}
-	if err := checkRequestTarget(u, scheme); err != nil {
+	if err := checkTargetShape(u, scheme); err != nil {
 		return err
 	}
-	return g.checkDestination(scheme, parsed, port)
+	if err := g.checkDestination(scheme, parsed, port); err != nil {
+		return err
+	}
+	if serialize {
+		return checkRequestTarget(u, scheme)
+	}
+	return nil
+}
+
+// checkTargetShape runs the request-target checks that need no
+// allocation: the path must be empty or start with "/", in both Path and
+// RawPath, and a lower bound of the serialized target's length must not
+// exceed [MaxRequestTargetLen]. Escaping never shortens a path, and
+// RawPath is used only when it decodes to Path, so the escaped path is at
+// least len(Path) bytes. RawPath is bounded on its own because net/http
+// scans it to decide whether to use it.
+func checkTargetShape(u *url.URL, scheme string) error {
+	if (u.Path != "" && u.Path[0] != '/') || (u.RawPath != "" && u.RawPath[0] != '/') {
+		return newError(CodeURLInvalid, "path must be empty or start with /")
+	}
+	if len(u.Path) > MaxRequestTargetLen || len(u.RawPath) > MaxRequestTargetLen ||
+		len(u.RawQuery) > MaxRequestTargetLen ||
+		targetLen(scheme, u.Host, len(u.Path), u) > MaxRequestTargetLen {
+		return newError(CodeURLInvalid, "request target longer than MaxRequestTargetLen")
+	}
+	return nil
+}
+
+// targetLen returns the length of scheme://host + RequestURI for an
+// escaped path of pathLen bytes.
+func targetLen(scheme, host string, pathLen int, u *url.URL) int {
+	n := len(scheme) + len("://") + len(host) + max(pathLen, 1)
+	if u.ForceQuery || u.RawQuery != "" {
+		n += 1 + len(u.RawQuery)
+	}
+	return n
 }
 
 // checkRequestTarget makes sure the request target net/http writes for u
-// cannot name another authority. Through a proxy, net/http writes
-// scheme + "://" + host + u.RequestURI(); a path such as
-// "@169.254.169.254/" would turn that into a URL whose host is the
-// metadata address. So the escaped path must be empty or start with "/",
-// and the absolute form, re-parsed, must have the same scheme and host and
-// no user information. The same form is checked for direct requests,
-// whose origin-form target is its suffix.
+// cannot name another authority and is at most [MaxRequestTargetLen]
+// bytes. Through a proxy, net/http writes scheme + "://" + host +
+// u.RequestURI(); a path such as "@169.254.169.254/" would turn that into
+// a URL whose host is the metadata address. The absolute form, re-parsed,
+// must have the same scheme and host and no user information. The same
+// form is checked for direct requests, whose origin-form target is its
+// suffix. Callers run checkTargetShape first, which bounds the work here.
 func checkRequestTarget(u *url.URL, scheme string) error {
-	if p := u.EscapedPath(); p != "" && p[0] != '/' {
+	ep := u.EscapedPath() // at most 3*len(Path) bytes, already bounded
+	if ep != "" && ep[0] != '/' {
 		return newError(CodeURLInvalid, "path must be empty or start with /")
 	}
-	abs := scheme + "://" + u.Host + u.RequestURI()
-	v, err := url.Parse(abs)
+	if targetLen(scheme, u.Host, len(ep), u) > MaxRequestTargetLen {
+		return newError(CodeURLInvalid, "request target longer than MaxRequestTargetLen")
+	}
+	// The same string u.RequestURI() returns, without escaping twice.
+	ruri := ep
+	if ruri == "" {
+		ruri = "/"
+	}
+	if u.ForceQuery || u.RawQuery != "" {
+		ruri += "?" + u.RawQuery
+	}
+	v, err := url.Parse(scheme + "://" + u.Host + ruri)
 	if err != nil || v.Scheme != scheme || v.Host != u.Host || v.User != nil || v.Opaque != "" {
 		return newError(CodeURLInvalid, "request target would change the destination")
 	}

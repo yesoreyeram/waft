@@ -25,3 +25,4 @@ All notable changes to this module are documented here. The format follows [Keep
 - URLs that are opaque, or whose escaped path is not empty and does not start with `/`, are refused, and the request target `net/http` writes must parse back to the checked scheme and host: a hand-built path such as `@169.254.169.254/` could otherwise move the authority a proxy reads.
 - `Guard.Transport` refuses a base transport with non-empty `TLSNextProto`, whose handlers could open connections without the guarded dialer.
 - `Policy.Proxy` is limited to `MaxProxyLen` (2048) bytes, checked before parsing.
+- Request targets are limited to `MaxRequestTargetLen` (64 KiB), bounded from the raw path, query and host lengths before any escaping or copying, also for denied hosts. Each request is serialized and re-parsed once, by the round tripper; the Proxy hook no longer repeats the check, and `CheckRedirect` skips the serialization.

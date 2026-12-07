@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -498,5 +499,69 @@ func TestProxyLengthLimit(t *testing.T) {
 	ok := "http://user:" + strings.Repeat("s", MaxProxyLen-len("http://user:@proxy.example:3128")) + "@proxy.example:3128"
 	if _, err := New(Policy{Allow: []string{"http://proxy.example:3128"}, Proxy: ok}); err != nil {
 		t.Fatalf("proxy of exactly MaxProxyLen bytes: %v", err)
+	}
+}
+
+func TestRequestTargetLimit(t *testing.T) {
+	g := mustNew(t, Policy{Allow: []string{"https://api.example.com"}})
+	const origin = "https://api.example.com"
+	at := MaxRequestTargetLen - len(origin)
+	for _, tt := range []struct {
+		name string
+		u    *url.URL
+		code string
+	}{
+		{"path at limit", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/" + strings.Repeat("a", at-1)}, ""},
+		{"path and query at limit", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/p", RawQuery: strings.Repeat("q", at-3)}, ""},
+		{"path over limit", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/" + strings.Repeat("a", at)}, CodeURLInvalid},
+		{"query over limit", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/p", RawQuery: strings.Repeat("q", at-2)}, CodeURLInvalid},
+		// Only the serialized form is too long: CheckURL and the round
+		// tripper refuse it, CheckRedirect leaves it to the round tripper.
+		{"escaped path over limit", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/" + strings.Repeat(" ", at/3+1)}, CodeURLInvalid},
+		{"raw path over limit", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/a", RawPath: "/" + strings.Repeat("a", MaxRequestTargetLen)}, CodeURLInvalid},
+		{"huge path, allowed host", &url.URL{Scheme: "https", Host: "api.example.com", Path: "/" + strings.Repeat("a", 1<<20)}, CodeURLInvalid},
+		{"huge path, denied host", &url.URL{Scheme: "https", Host: "evil.example", Path: "/" + strings.Repeat("a", 1<<20)}, CodeURLInvalid},
+		{"huge query, denied host", &url.URL{Scheme: "https", Host: "evil.example", RawQuery: strings.Repeat("a", 1<<20)}, CodeURLInvalid},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := g.CheckURL(tt.u)
+			wantCode(t, err, tt.code)
+			if err != nil && strings.Contains(err.Error(), "aaaa") {
+				t.Fatal("error echoes the path")
+			}
+			req := newRequest(t, tt.u)
+			prev := newRequest(t, mustParse(t, origin+"/"))
+			err = g.CheckRedirect(req, []*http.Request{prev})
+			if tt.code == "" || strings.HasPrefix(tt.name, "escaped") {
+				wantCode(t, err, "")
+			} else {
+				wantCode(t, err, CodeRedirectDenied)
+			}
+		})
+	}
+}
+
+// TestRequestTargetLimitAllocations checks that refusing an oversized URL
+// does work independent of its size: nothing is escaped or copied.
+func TestRequestTargetLimitAllocations(t *testing.T) {
+	g := mustNew(t, Policy{Allow: []string{"https://api.example.com"}})
+	huge := "/" + strings.Repeat("a", 4<<20)
+	for _, host := range []string{"api.example.com", "evil.example"} {
+		u := &url.URL{Scheme: "https", Host: host, Path: huge, RawQuery: huge[1:]}
+		req := newRequest(t, u)
+		prev := newRequest(t, mustParse(t, "https://api.example.com/"))
+		const runs = 20
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		for range runs {
+			if g.CheckURL(u) == nil || g.CheckRedirect(req, []*http.Request{prev}) == nil {
+				t.Fatal("oversized URL accepted")
+			}
+		}
+		runtime.ReadMemStats(&after)
+		if perCall := (after.TotalAlloc - before.TotalAlloc) / (2 * runs); perCall > 16<<10 {
+			t.Fatalf("host %s: %d bytes allocated per check of a %d-byte URL", host, perCall, 2*len(huge))
+		}
 	}
 }

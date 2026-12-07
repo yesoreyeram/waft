@@ -113,8 +113,9 @@ func (g *Guard) Transport(base *http.Transport) (http.RoundTripper, error) {
 }
 
 // guardedTransport checks each request before the wrapped transport sees
-// it. The check cannot live only in the transport's Proxy hook: net/http
-// sends a request over a cached HTTP/2 connection without calling Proxy.
+// it. The check cannot live in the transport's Proxy hook: net/http sends
+// a request over a cached HTTP/2 connection without calling Proxy. It is
+// the only place a request is serialized and re-parsed for checking.
 type guardedTransport struct {
 	g *Guard
 	t *http.Transport
@@ -126,7 +127,7 @@ func (gt *guardedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if req == nil {
 		return nil, newError(CodeURLInvalid, "nil request")
 	}
-	if err := gt.g.checkRequest(req); err != nil {
+	if err := gt.g.checkRequest(req, true); err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}
@@ -143,25 +144,25 @@ func (gt *guardedTransport) CloseIdleConnections() { gt.t.CloseIdleConnections()
 // header and, through a proxy, as the host of the absolute request URI the
 // proxy connects to. Both must be allowed, so a Host override can neither
 // steer a proxy nor name a host the policy denies.
-func (g *Guard) checkRequest(req *http.Request) error {
-	if err := g.CheckURL(req.URL); err != nil {
+func (g *Guard) checkRequest(req *http.Request, serialize bool) error {
+	if req.URL == nil || req.Host == "" || req.Host == req.URL.Host {
+		return g.checkURL(req.URL, serialize)
+	}
+	// net/http serializes the request with req.Host, so that form gets
+	// the full check; the URL's own host, which is dialed directly, gets
+	// every check but the serialization.
+	if err := g.checkURL(req.URL, false); err != nil {
 		return err
 	}
-	if req.Host == "" || req.Host == req.URL.Host {
-		return nil
-	}
-	u := *req.URL
+	u := *req.URL // a shallow copy; the request is not modified
 	u.Host = req.Host
-	return g.CheckURL(&u)
+	return g.checkURL(&u, serialize)
 }
 
-// proxyFor is the wrapped transport's Proxy hook. net/http calls it before
-// opening a new connection; it checks the URL again, as defence in depth,
-// and returns the policy's proxy.
-func (g *Guard) proxyFor(req *http.Request) (*url.URL, error) {
-	if err := g.checkRequest(req); err != nil {
-		return nil, err
-	}
+// proxyFor is the wrapped transport's Proxy hook. It returns the policy's
+// proxy. It does not check the request again: the wrapped transport is
+// never exposed, so every request reaching it has passed RoundTrip.
+func (g *Guard) proxyFor(*http.Request) (*url.URL, error) {
 	if g.proxy == nil {
 		return nil, nil
 	}
@@ -172,13 +173,16 @@ func (g *Guard) proxyFor(req *http.Request) (*url.URL, error) {
 // CheckRedirect is an [http.Client] CheckRedirect function. It refuses a
 // redirect when it would exceed [Policy.MaxRedirects] (a limit of N
 // follows exactly N redirects), when it would go from https to http (unless
-// [Policy.AllowHTTPSDowngrade]), or when [Guard.CheckURL] denies the
-// target. Errors have code [CodeRedirectDenied]; for a denied target the
-// cause holds the [Guard.CheckURL] error.
+// [Policy.AllowHTTPSDowngrade]), or when the target fails the
+// [Guard.CheckURL] checks. Errors have code [CodeRedirectDenied]; for a
+// denied target the cause holds the underlying error.
 //
 // The round tripper from [Guard.Transport] checks every request URL anyway;
 // CheckRedirect adds the redirect limit and the downgrade rule, and fails
-// before any connection is attempted.
+// before any connection is attempted. To do no size-dependent work twice
+// per hop, CheckRedirect bounds the request target's length from the raw
+// URL fields but leaves serializing and re-parsing it, including the exact
+// length after escaping, to the round tripper.
 func (g *Guard) CheckRedirect(req *http.Request, via []*http.Request) error {
 	if g.maxRedirects == NoRedirects {
 		return newError(CodeRedirectDenied, "redirects are not allowed")
@@ -202,7 +206,9 @@ func (g *Guard) CheckRedirect(req *http.Request, via []*http.Request) error {
 			}
 		}
 	}
-	if err := g.checkRequest(req); err != nil {
+	// The round tripper serializes and re-parses the request target of
+	// this hop once; CheckRedirect runs every other check.
+	if err := g.checkRequest(req, false); err != nil {
 		return newError(CodeRedirectDenied, "redirect target is not allowed").WithCause(err)
 	}
 	return nil
