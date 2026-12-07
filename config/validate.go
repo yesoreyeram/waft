@@ -69,14 +69,36 @@ func (e *Errors) Addf(path, format string, args ...any) {
 // errors an error exposes through its own As method are recorded with
 // their paths too, alongside those its Unwrap reaches (each once), but As
 // can expose only one value of each type, so multi-error types should
-// implement Unwrap() []error. A non-nil err always records at least one
-// problem: if nothing else is found, its text under prefix. Any
+// implement Unwrap() []error. Each error of a join is its own problem,
+// whether or not it holds field errors. A non-nil err always records at
+// least one problem: if nothing else is found, its text under prefix. A
+// nil *Errors or *FieldError passed as a non-nil error is recorded as a
+// problem too, since err != nil reports a failure to other callers. Any
 // other error is recorded with path prefix. A nil err records nothing, so
 // the result of a part's Validate can be passed directly:
 //
 //	errs.Nest("http", c.HTTP.Validate())
 func (e *Errors) Nest(prefix string, err error) {
-	if err == nil || isNilFieldError(err) {
+	if err == nil {
+		return
+	}
+	if isNilFieldError(err) {
+		// A nil *Errors or *FieldError in a non-nil error is almost
+		// always a bug in a Validate method, and err != nil reports a
+		// failure to its other callers, so it is a problem here too.
+		e.Add(prefix, fmt.Sprintf("validation returned a nil %T as its error", err))
+		return
+	}
+	if j, ok := err.(interface{ Unwrap() []error }); ok && !hasFieldErrors(err) {
+		// Each error of a join is its own problem, even without field
+		// errors.
+		before := len(e.list)
+		for _, inner := range j.Unwrap() {
+			e.Nest(prefix, inner)
+		}
+		if len(e.list) == before {
+			e.Add(prefix, err.Error())
+		}
 		return
 	}
 	if !hasFieldErrors(err) {
@@ -161,8 +183,7 @@ func (e *Errors) dropRepeats(from, mid int) {
 	e.list = kept
 }
 
-// isNilFieldError reports whether err is a nil *Errors or *FieldError,
-// which hold no problems.
+// isNilFieldError reports whether err is a nil *Errors or *FieldError.
 func isNilFieldError(err error) bool {
 	switch x := err.(type) {
 	case *Errors:
@@ -200,6 +221,9 @@ func (e *Errors) Err() error {
 
 // Error lists every problem, one per line.
 func (e *Errors) Error() string {
+	if e == nil {
+		return ""
+	}
 	lines := make([]string, len(e.list))
 	for i, fe := range e.list {
 		lines[i] = fe.Error()

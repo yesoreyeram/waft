@@ -112,7 +112,7 @@ func TestErrorsNestJoined(t *testing.T) {
 		{"nested join", errors.Join(addr, errors.Join(port, inner.Err())), []string{"http.addr: must not be empty", "http.port: out of range", "http[0]: first"}},
 		{"join with plain error", errors.Join(addr, errors.New("boom")), []string{"http.addr: must not be empty", "http: boom"}},
 		{"wrapped plain error", fmt.Errorf("ctx: %w", errors.New("boom")), []string{"http: ctx: boom"}},
-		{"typed nil", (*Errors)(nil), nil},
+		{"typed nil", (*Errors)(nil), []string{"http: validation returned a nil *config.Errors as its error"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -263,5 +263,35 @@ func TestErrorsNestAsAndUnwrap(t *testing.T) {
 				t.Error("a non-nil validation error left Err() nil")
 			}
 		})
+	}
+}
+
+func TestErrorsNestNeverDropsOrCollapses(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"join of plain errors", errors.Join(errors.New("a"), errors.New("b")), []string{"http: a", "http: b"}},
+		{"nested join of plain errors", errors.Join(errors.New("a"), errors.Join(errors.New("b"), errors.New("c"))), []string{"http: a", "http: b", "http: c"}},
+		{"several %w", fmt.Errorf("%w; %w", errors.New("a"), errors.New("b")), []string{"http: a", "http: b"}},
+		{"nil *FieldError", (*FieldError)(nil), []string{"http: validation returned a nil *config.FieldError as its error"}},
+		{"nil *Errors in a join", errors.Join((*Errors)(nil), errors.New("b")), []string{"http: validation returned a nil *config.Errors as its error", "http: b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs Errors
+			errs.Nest("http", tt.err)
+			var got []string
+			for _, fe := range errs.Fields() {
+				got = append(got, fe.Error())
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+	if s := (*Errors)(nil).Error(); s != "" {
+		t.Errorf("nil Errors.Error() = %q", s)
 	}
 }
