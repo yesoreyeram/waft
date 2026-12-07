@@ -244,9 +244,10 @@ func (b *CircuitBreaker) State() State {
 // While the breaker is open the error carries a retry-after hint (see
 // [RetryAfterOf]) equal to the time left before probes are let through.
 // If ctx is already done, or a hook called before fn (OnStateChange for the
-// move to half-open) ends it, Execute returns ctx.Err() without calling fn
-// and without counting the call; if
-// fn is nil it returns an [ErrInvalidConfig] error. Otherwise it returns fn's error unchanged.
+// move to half-open) ends it, or ctx's deadline has passed by the breaker's
+// Clock, Execute returns ctx.Err() (or [context.DeadlineExceeded]) without
+// calling fn and without counting the call; if fn is nil it returns an
+// [ErrInvalidConfig] error. Otherwise it returns fn's error unchanged.
 //
 // The result of fn is classified as follows: nil is a success. An error
 // that matches [context.Canceled], or any error once ctx was canceled, is
@@ -286,9 +287,10 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 		b.emit(b.record(gen, o))
 	}()
 	b.emit(events)
-	if cerr := ctx.Err(); cerr != nil {
-		// A hook cancelled ctx or ran past its deadline. Do not call fn
-		// with a done context; the deferred release frees the probe.
+	if cerr := contextStopNow(ctx, b.clock, 0); cerr != nil {
+		// A hook cancelled ctx, or ctx's deadline passed (by ctx or by the
+		// breaker's Clock) during admission or a hook. Do not call fn; the
+		// deferred release frees the probe.
 		return cerr
 	}
 	ran = true

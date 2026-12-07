@@ -229,7 +229,7 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 		// 1. The context may have ended, or the clock passed the deadline,
 		// during the attempt: this decides every exit, whatever fn
 		// returned (retryable or not, final attempt or not).
-		if cause := p.contextStop(ctx, 0); cause != nil {
+		if cause := contextStopNow(ctx, p.clock, 0); cause != nil {
 			if !ok {
 				return withContextErr(err, cause)
 			}
@@ -245,14 +245,14 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 		}
 		// 2. The next wait must end before the deadline. Checked before
 		// the budget, so no retry is spent on a wait that cannot finish.
-		if cause := p.contextStop(ctx, delay); cause != nil {
+		if cause := contextStopNow(ctx, p.clock, delay); cause != nil {
 			return giveUp(ErrRetriesExhausted, err,
 				fmt.Sprintf("stopped by the context after %d attempts; next delay %v", attempt, delay), cause)
 		}
 		allowed := p.budget == nil || p.budget.AllowRetry()
 		// 3. The allowance may block on the shared budget and reads its
 		// clock: check again before acting on it or firing a hook.
-		if cause := p.contextStop(ctx, delay); cause != nil {
+		if cause := contextStopNow(ctx, p.clock, delay); cause != nil {
 			return giveUp(ErrRetriesExhausted, err,
 				fmt.Sprintf("stopped by the context after %d attempts; next delay %v", attempt, delay), cause)
 		}
@@ -289,30 +289,8 @@ func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error
 	}
 	// Never start an attempt after the deadline, read with the policy's
 	// clock, even if ctx is not done yet; contextStop checks ctx last.
-	if cause := p.contextStop(ctx, 0); cause != nil {
+	if cause := contextStopNow(ctx, p.clock, 0); cause != nil {
 		return stop("stopped by the context", cause)
-	}
-	return nil
-}
-
-// contextStop reports whether Retry must stop because of ctx, and returns
-// the context error to put in the result: ctx.Err() if ctx is done,
-// otherwise [context.DeadlineExceeded] if ctx's deadline, read with the
-// policy's Clock, is no later than now + wait (wait 0: the deadline has
-// passed). That can happen before ctx is done: a clock ahead of the
-// context's timer, or a wait that would end past the deadline. ctx.Err()
-// is read last, after the Clock call, so a context that ends during that
-// call is seen. It returns nil if Retry may go on.
-func (p *RetryPolicy) contextStop(ctx context.Context, wait time.Duration) error {
-	deadlineReached := false
-	if dl, has := ctx.Deadline(); has {
-		deadlineReached = dl.Sub(p.clock.Now()) <= wait
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if deadlineReached {
-		return context.DeadlineExceeded
 	}
 	return nil
 }

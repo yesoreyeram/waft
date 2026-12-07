@@ -41,10 +41,14 @@ type KeyedLimiterConfig struct {
 	// [MaxLimiterBurst]. Default [DefaultLimiterBurst].
 	Burst int
 	// MaxKeys is the most keys tracked at once, from 1 to
-	// [MaxLimiterKeys]. When it is reached, the least recently used key is
-	// forgotten to make room, which gives that key a fresh, full bucket the
-	// next time it is seen; size MaxKeys above the number of keys active
-	// within IdleTimeout. Default [DefaultLimiterMaxKeys].
+	// [MaxLimiterKeys]. When it is reached, a new key takes the place of
+	// the least recently used key whose bucket is full (among the 32 least
+	// recently used), which loses nothing, since a forgotten key comes back
+	// with a full bucket. If no such key exists, eviction fails closed: the
+	// new key is refused with a [CodeRateLimited] error until one does, and
+	// no tracked key's limit is ever reset early. Size MaxKeys above the
+	// number of keys active within IdleTimeout. Default
+	// [DefaultLimiterMaxKeys].
 	MaxKeys int
 	// IdleTimeout is how long a key must go unused before it is forgotten.
 	// A key is forgotten only once its bucket has also refilled, so
@@ -134,48 +138,74 @@ func NewKeyedLimiter(cfg KeyedLimiterConfig) (*KeyedLimiter, error) {
 // Allow takes a token for key if one is available now. Otherwise it
 // returns an error with code [CodeRateLimited] whose retry-after hint (see
 // [RetryAfterOf]) is the time until a token is available, and calls
-// [Hooks.OnReject]. A refused call changes no state. The key never appears
-// in the error.
+// [Hooks.OnReject]. A refused call changes no token state. If key is new
+// and MaxKeys keys are tracked, a key is forgotten only if its bucket is
+// full, so forgetting it loses nothing; if there is none, Allow refuses key
+// with a [CodeRateLimited] error instead (see [KeyedLimiterConfig.MaxKeys]).
+// The key never appears in the error.
 func (l *KeyedLimiter) Allow(key string) error {
 	l.mu.Lock()
 	now := l.clock.Now()
-	lim := l.limiter(key, now)
-	if lim.AllowN(now, 1) {
+	e, wait := l.lookup(key, now)
+	if e == nil {
+		l.mu.Unlock()
+		return l.rejectFull(key, wait)
+	}
+	if e.limiter.AllowN(now, 1) {
 		l.mu.Unlock()
 		return nil
 	}
-	d := l.delay(lim, now)
+	d := l.delay(e.limiter, now)
 	l.mu.Unlock()
 	return l.reject(key, d, nil)
 }
 
 // Wait takes a token for key, waiting for one if needed. It returns an
 // error with code [CodeRateLimited], and calls [Hooks.OnReject], without
-// waiting and without changing any state if the wait would be longer than
-// MaxWait or would reach ctx's deadline. If ctx ends while it waits, it
-// returns a [CodeRateLimited] error that wraps ctx.Err() and gives the
-// token back; when other callers reserved tokens after it, only the part
-// they did not depend on is given back, so a cancelled wait can make the
-// limit stricter for a moment but never looser. The hint of that error is
-// the wait a new caller sees for the key at that moment (zero if the key
-// was forgotten). If ctx is already done, or ends before a token is taken
-// (while Wait waits for the limiter's lock, reads the clock or looks up the
-// key), Wait returns ctx.Err() without taking a token. Wait never
-// returns nil with a done context.
+// waiting and without changing any token state if the wait would be longer
+// than MaxWait or would reach ctx's deadline, or if key is new and cannot
+// be tracked (see [KeyedLimiter.Allow]).
+//
+// If ctx ends while Wait waits, or the limiter's Clock has reached ctx's
+// deadline when the wait ends, Wait returns a [CodeRateLimited] error that
+// wraps ctx.Err() (or [context.DeadlineExceeded]) and gives the token
+// back; when other callers used the key after the token was due, or
+// reserved tokens after it, only the part they did not depend on is given
+// back, so a cancelled wait can make the limit stricter for a moment but
+// never looser. The hint of that error is the wait a new caller sees for
+// the key at that moment (zero if the key was forgotten).
+//
+// If ctx is already done, or ends or reaches its deadline (by ctx or by the
+// Clock) before a token is taken, Wait returns ctx.Err() or
+// [context.DeadlineExceeded] without taking a token; if that happens
+// before the key lookup, no key is created or forgotten. Wait never
+// returns nil with a done context, or once the Clock has reached ctx's
+// deadline.
 func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	l.mu.Lock()
 	now := l.clock.Now()
-	lim := l.limiter(key, now)
-	// ctx may have ended while waiting for the lock, reading the clock or
-	// looking up the key. Check immediately before any token is taken
-	// (AllowN or ReserveN below); nothing between here and there blocks.
+	// ctx may have ended, or the Clock may have passed its deadline, while
+	// Wait waited for the lock or read the clock. Check before the lookup,
+	// which changes state (it may create or forget keys).
+	if err := contextStop(ctx, now, 0); err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	e, wait := l.lookup(key, now)
+	if e == nil {
+		l.mu.Unlock()
+		return l.rejectFull(key, wait)
+	}
+	// Check again immediately before any token is taken (AllowN or
+	// ReserveN below); nothing between here and there blocks.
 	if err := ctx.Err(); err != nil {
 		l.mu.Unlock()
 		return err
 	}
+	lim := e.limiter
 	if lim.AllowN(now, 1) {
 		l.mu.Unlock()
 		return nil
@@ -189,34 +219,54 @@ func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	// so no other caller can change the bucket in between.
 	r := lim.ReserveN(now, 1)
 	d = r.DelayFrom(now)
+	due := now.Add(d)
 	l.mu.Unlock()
 	err := l.clock.Sleep(ctx, d)
+	l.mu.Lock()
+	now = l.clock.Now()
 	if err == nil {
-		// The wait finished, but ctx may have ended at the same moment:
-		// never report success with a done context.
-		err = ctx.Err()
+		// The wait finished, but ctx may have ended at the same moment, or
+		// the Clock may be past ctx's deadline: never grant the token then.
+		err = contextStop(ctx, now, 0)
 	}
-	if err != nil {
-		l.mu.Lock()
-		now = l.clock.Now()
-		r.CancelAt(now)
-		// The hint is the wait a new caller would see now: that of the
-		// key's current bucket (the reservation's own slot is stale once
-		// cancelled), or none if the key was forgotten meanwhile.
-		d = 0
-		if el, ok := l.keys[key]; ok {
-			d = l.delay(el.Value.(*limiterEntry).limiter, now)
-		}
+	if err == nil {
 		l.mu.Unlock()
-		return l.reject(key, d, err)
+		return nil
 	}
-	return nil
+	// Give the token back. CancelAt gives nothing back once its time is
+	// past the token's due time, so cancel as of the due time when that is
+	// safe: the key is still tracked by this entry and no one used it after
+	// the due time, so its bucket has not seen a later time.
+	at := now
+	cur, tracked := l.keys[key]
+	if tracked && cur.Value.(*limiterEntry) == e && !due.After(now) && !e.lastUsed.After(due) {
+		at = due
+	}
+	r.CancelAt(at)
+	if at.After(e.lastUsed) {
+		e.lastUsed = at
+	}
+	// The hint is the wait a new caller would see now: that of the key's
+	// current bucket (the reservation's own slot is stale once cancelled),
+	// or none if the key was forgotten meanwhile.
+	d = 0
+	if tracked {
+		d = l.delay(cur.Value.(*limiterEntry).limiter, now)
+	}
+	l.mu.Unlock()
+	return l.reject(key, d, err)
 }
 
 // delay returns how long until lim has a whole token at now, without
-// changing lim. It saturates instead of overflowing. The caller holds l.mu.
+// changing lim. The caller holds l.mu.
 func (l *KeyedLimiter) delay(lim *rate.Limiter, now time.Time) time.Duration {
-	missing := 1 - lim.TokensAt(now)
+	return l.until(lim, now, 1)
+}
+
+// until returns how long until lim has want tokens at now, without
+// changing lim. It saturates instead of overflowing. The caller holds l.mu.
+func (l *KeyedLimiter) until(lim *rate.Limiter, now time.Time, want float64) time.Duration {
+	missing := want - lim.TokensAt(now)
 	if missing <= 0 {
 		return 0
 	}
@@ -228,7 +278,18 @@ func (l *KeyedLimiter) delay(lim *rate.Limiter, now time.Time) time.Duration {
 }
 
 func (l *KeyedLimiter) reject(key string, d time.Duration, cause error) error {
-	e := ErrRateLimited.WithDetail(fmt.Sprintf("limiter %q: next token in %v", l.name, d))
+	return l.rejectWith(key, d, fmt.Sprintf("limiter %q: next token in %v", l.name, d), cause)
+}
+
+// rejectFull refuses a new key because MaxKeys keys are tracked and none
+// can be forgotten yet; d is the time until one can.
+func (l *KeyedLimiter) rejectFull(key string, d time.Duration) error {
+	detail := fmt.Sprintf("limiter %q: key capacity %d reached, a key can be forgotten in %v", l.name, l.maxKeys, d)
+	return l.rejectWith(key, d, detail, nil)
+}
+
+func (l *KeyedLimiter) rejectWith(key string, d time.Duration, detail string, cause error) error {
+	e := ErrRateLimited.WithDetail(detail)
 	if cause != nil {
 		e = e.WithCause(cause)
 	}
@@ -237,25 +298,57 @@ func (l *KeyedLimiter) reject(key string, d time.Duration, cause error) error {
 	return err
 }
 
-// limiter returns the limiter of key, creating it if needed, and forgets
-// idle keys and, when MaxKeys is reached, the least recently used one. The
-// caller holds l.mu and uses the limiter before releasing it, so eviction
-// can never orphan a limiter that a caller is about to take a token from.
-func (l *KeyedLimiter) limiter(key string, now time.Time) *rate.Limiter {
+// maxEvictScan bounds how many keys, least recently used first, lookup
+// examines for one it can forget when MaxKeys is reached.
+const maxEvictScan = 32
+
+// lookup returns the entry of key, creating it if needed, and forgets idle
+// keys. When key is new and MaxKeys keys are tracked, it forgets the least
+// recently used key, among the maxEvictScan least recently used, whose
+// bucket is full: such a key behaves exactly like a new one, so forgetting
+// it never resets a limit. If there is none, eviction fails closed: lookup
+// returns nil and the time until one of those buckets is full, and creates
+// nothing. The caller holds l.mu and uses the entry before releasing it, so
+// eviction can never orphan a limiter that a caller is about to take a
+// token from.
+func (l *KeyedLimiter) lookup(key string, now time.Time) (*limiterEntry, time.Duration) {
 	if el, ok := l.keys[key]; ok {
 		e := el.Value.(*limiterEntry)
-		e.lastUsed = now
+		if now.After(e.lastUsed) {
+			e.lastUsed = now
+		}
 		l.lru.MoveToFront(el)
 		l.evictIdle(now)
-		return e.limiter
+		return e, 0
 	}
 	l.evictIdle(now)
-	for len(l.keys) >= l.maxKeys {
-		l.remove(l.lru.Back())
+	if len(l.keys) >= l.maxKeys {
+		victim, wait := l.evictable(now)
+		if victim == nil {
+			return nil, wait
+		}
+		l.remove(victim)
 	}
 	e := &limiterEntry{key: key, limiter: rate.NewLimiter(l.limit, l.burst), lastUsed: now}
 	l.keys[key] = l.lru.PushFront(e)
-	return e.limiter
+	return e, 0
+}
+
+// evictable returns the least recently used key, among the maxEvictScan
+// least recently used, whose bucket is full at now, or nil and the
+// shortest time until one of them is full. The caller holds l.mu.
+func (l *KeyedLimiter) evictable(now time.Time) (*list.Element, time.Duration) {
+	wait := time.Duration(math.MaxInt64)
+	el := l.lru.Back()
+	for n := 0; el != nil && n < maxEvictScan; n++ {
+		d := l.until(el.Value.(*limiterEntry).limiter, now, float64(l.burst))
+		if d == 0 {
+			return el, 0
+		}
+		wait = min(wait, d)
+		el = el.Prev()
+	}
+	return nil, wait
 }
 
 // evictIdle removes, least recently used first, keys unused for

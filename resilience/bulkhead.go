@@ -62,7 +62,8 @@ func NewBulkhead(cfg BulkheadConfig) (*Bulkhead, error) {
 // already done, or is done once the slot is acquired, Execute returns
 // ctx.Err() without calling fn; if fn is nil
 // it returns an [ErrInvalidConfig] error. Otherwise it returns fn's error
-// unchanged.
+// unchanged. A Bulkhead has no Clock, so it checks only ctx itself, not
+// its deadline against a clock.
 func (b *Bulkhead) Execute(ctx context.Context, fn func(ctx context.Context) error) error {
 	if fn == nil {
 		return invalidConfig("bulkhead: fn must not be nil")

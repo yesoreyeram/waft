@@ -62,20 +62,28 @@ func TestKeyedLimiterAllow(t *testing.T) {
 }
 
 func TestKeyedLimiterEviction(t *testing.T) {
-	t.Run("max keys evicts least recently used", func(t *testing.T) {
-		l, _ := newTestLimiter(t, KeyedLimiterConfig{Rate: 1, MaxKeys: 2})
+	t.Run("max keys evicts the least recently used full bucket", func(t *testing.T) {
+		l, fc := newTestLimiter(t, KeyedLimiterConfig{Rate: 1, MaxKeys: 2})
 		_ = l.Allow("a")
 		_ = l.Allow("b")
-		_ = l.Allow("a") // a is now most recently used (and limited)
-		_ = l.Allow("c") // evicts b
+		fc.Advance(time.Second) // both buckets refill
+		_ = l.Allow("a")        // a is most recently used, and empty
+		if err := l.Allow("c"); err != nil {
+			t.Fatalf("c (evicting the full b): %v", err)
+		}
 		if l.Len() != 2 {
 			t.Fatalf("Len = %d", l.Len())
 		}
 		if err := l.Allow("a"); err == nil {
 			t.Fatal("a was evicted; want it kept")
 		}
-		if err := l.Allow("b"); err != nil {
-			t.Fatalf("b should have a fresh bucket: %v", err)
+		// a and c are both empty: b cannot take a place yet.
+		err := l.Allow("b")
+		if !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("b = %v, want refused for capacity", err)
+		}
+		if d, _ := RetryAfterOf(err); d != time.Second {
+			t.Errorf("hint = %v, want 1s", d)
 		}
 	})
 	t.Run("idle key kept until its bucket refills", func(t *testing.T) {
