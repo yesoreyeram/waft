@@ -131,15 +131,31 @@ func TestSameRuleNested(t *testing.T) {
 	if got, want := r.String(long), strings.Repeat("password=[redacted] token='[redacted]' Bearer [redacted] ", values)+"tail"; got != want {
 		t.Errorf("long text redacted to %.80q", got)
 	}
-	// A pathological chain of nested values fails closed, quickly.
-	in := strings.Repeat("password=", 50_000) + `"a b`
-	start := time.Now()
-	if got := r.String(in); got != Mask {
-		t.Errorf("nested chain = %.40q, want the mask", got)
+	// A pathological chain of nested values fails closed, having read
+	// no more than each rule's allowance: work linear in the text, not
+	// quadratic, as searching again inside each value would be. It is
+	// counted, not timed.
+	chain := func(n int) (string, int64) {
+		in := strings.Repeat("password=", n) + `"a b`
+		var got string
+		w := measure(func() { got = r.String(in) })
+		// Each rule reads the text once to prefilter it and at most
+		// its allowance (see Redactor.matches), and a search may read a
+		// short text whole past it.
+		if bound := int64(len(r.patterns) * (9*len(in) + 4096 + shortSearch + 1)); w > bound {
+			t.Fatalf("nested chain of %d: %d bytes of work, over %d", n, w, bound)
+		}
+		if got != Mask {
+			t.Errorf("nested chain of %d = %.40q, want the mask", n, got)
+		}
+		return in, w
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("nested chain took %v", d)
+	_, w1 := chain(5_000)
+	_, w2 := chain(10_000)
+	if w2 > 5*w1/2 {
+		t.Errorf("nested chain: work grows from %d to %d when the text doubles", w1, w2)
 	}
+	chain(50_000)
 }
 
 // TestMasksChangeContext checks that the result stays idempotent when a
@@ -256,11 +272,7 @@ func TestTraversalBudget(t *testing.T) {
 				done := make(chan slog.Attr, 1)
 				go func() { done <- r.Attr(tt.attr) }()
 				var got slog.Attr
-				select {
-				case got = <-done:
-				case <-time.After(10 * time.Second):
-					t.Fatal("Attr did not finish")
-				}
+				runBounded(t, func() { got = <-done })
 				if got.Value.Kind() == slog.KindGroup {
 					// Only check the start of a group, without walking it
 					// all: the masked tail of a deep group is shallow.
@@ -291,11 +303,7 @@ func TestTraversalBudget(t *testing.T) {
 					l.WithGroup("password").Info("m", tt.attr, tt.attr)
 					l.WithGroup("password").With(tt.attr).Info("m")
 				}()
-				select {
-				case <-done2:
-				case <-time.After(10 * time.Second):
-					t.Fatal("handler did not finish")
-				}
+				runBounded(t, func() { <-done2 })
 				if strings.Contains(buf.String(), "hunter2") {
 					t.Errorf("secret survived in handler output: %.200s", buf.String())
 				}

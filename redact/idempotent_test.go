@@ -293,11 +293,18 @@ func TestInterfaceKeyTypeNamesCharged(t *testing.T) {
 		shared[i] = m
 	}
 	r := newDefault(t)
+	var w int64
 	runBounded(t, func() {
-		for range 4 {
-			r.Attr(slog.Any("m", shared))
-		}
+		w = measure(func() {
+			for range 4 {
+				r.Attr(slog.Any("m", shared))
+			}
+		})
 	})
+	// One comparison of two keys' type names would read 4 MiB.
+	if w > 1<<20 {
+		t.Errorf("Attr did %d bytes of work", w)
+	}
 }
 
 // sharedString is a Stringer that returns the same long string each time,
@@ -323,15 +330,22 @@ func TestMethodResultCheckedBeforeScan(t *testing.T) {
 	r := newDefault(t)
 	var buf bytes.Buffer
 	h := NewHandler(slog.NewTextHandler(&buf, nil), r)
+	var w int64
 	runBounded(t, func() {
-		for range 4 {
-			rec := slog.NewRecord(time.Time{}, slog.LevelInfo, "m", 0)
-			rec.AddAttrs(attrs...)
-			if err := h.Handle(context.Background(), rec); err != nil {
-				t.Error(err)
+		w = measure(func() {
+			for range 4 {
+				rec := slog.NewRecord(time.Time{}, slog.LevelInfo, "m", 0)
+				rec.AddAttrs(attrs...)
+				if err := h.Handle(context.Background(), rec); err != nil {
+					t.Error(err)
+				}
 			}
-		}
+		})
 	})
+	// One scan of the result would read 8 MiB.
+	if w > 1<<20 {
+		t.Errorf("Handle did %d bytes of work", w)
+	}
 	if strings.Contains(buf.String(), "(PANIC(PANIC") {
 		t.Fatalf("long method result passed on")
 	}

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // maxFormatLen is the length of text that one formatted value may reach. A
@@ -32,6 +33,8 @@ var (
 	bigIntType    = reflect.TypeFor[*big.Int]()
 	bigRatType    = reflect.TypeFor[*big.Rat]()
 	netIPType     = reflect.TypeFor[net.IP]()
+	timeType      = reflect.TypeFor[time.Time]()
+	timePtrType   = reflect.TypeFor[*time.Time]()
 	// joinErrorType is the type of the errors made by [errors.Join], whose
 	// Error method calls Error on every error it holds.
 	joinErrorType = reflect.TypeOf(errors.Join(errors.New("")))
@@ -458,6 +461,15 @@ func (f *formatter) special(v reflect.Value, depth int) bool {
 		if f.fits(bits * 3 / 10) {
 			f.method(v.Interface().(fmt.Stringer).String)
 		}
+	case timeType:
+		f.time(v.Interface().(time.Time))
+	case timePtrType:
+		// Written as the time, by the pointer's String method.
+		if v.IsNil() {
+			f.write("<nil>")
+			return true
+		}
+		f.time(*v.Interface().(*time.Time))
 	case netIPType:
 		// An IP of unusual length is written as "?" and its bytes in hex.
 		if v.Len() <= net.IPv6len || f.fits(2*v.Len()+1) {
@@ -667,6 +679,15 @@ func (f *formatter) textBound(v reflect.Value, depth int) (int, bool) {
 				bits = x.Num().BitLen() + x.Denom().BitLen()
 			}
 			n := bits*3/10 + scalar
+			return n, n <= maxFormatLen && f.b.takeN(textCost(n))
+		case t == timeType:
+			n := 4*timeLen(v.Interface().(time.Time)) + 2
+			return n, n <= maxFormatLen && f.b.takeN(textCost(n))
+		case t == timePtrType:
+			if v.IsNil() {
+				return len("<nil>"), true
+			}
+			n := 4*timeLen(*v.Interface().(*time.Time)) + 2
 			return n, n <= maxFormatLen && f.b.takeN(textCost(n))
 		case t.Implements(errorType):
 			if t.Kind() == reflect.Pointer && v.IsNil() && !t.Elem().Implements(errorType) {
@@ -974,6 +995,7 @@ func staticCost(t reflect.Type) typeInfo {
 	if c, ok := typeInfos.Load(t); ok {
 		return c.(typeInfo)
 	}
+	meter(1)
 	c := typeInfo{cost: 1}
 	switch t.Kind() {
 	case reflect.Interface, reflect.String:
@@ -1010,6 +1032,7 @@ func keyCost(k reflect.Value, limit int) int {
 }
 
 func keyCostAt(k reflect.Value, limit, depth int) int {
+	meter(1)
 	if depth > maxDepth {
 		return 1
 	}
@@ -1073,6 +1096,7 @@ func compareKeys(a, b reflect.Value, depth int) int {
 		ac, bc := a.Complex(), b.Complex()
 		return cmp.Or(cmp.Compare(real(ac), real(bc)), cmp.Compare(imag(ac), imag(bc)))
 	case reflect.String:
+		meter(1 + min(a.Len(), b.Len()))
 		return strings.Compare(a.String(), b.String())
 	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
 		return cmp.Compare(a.Pointer(), b.Pointer())
@@ -1085,7 +1109,9 @@ func compareKeys(a, b reflect.Value, depth int) int {
 		case b.IsNil():
 			return 1
 		case a.Elem().Type() != b.Elem().Type():
-			return strings.Compare(a.Elem().Type().String(), b.Elem().Type().String())
+			an, bn := a.Elem().Type().String(), b.Elem().Type().String()
+			meter(1 + min(len(an), len(bn)))
+			return strings.Compare(an, bn)
 		}
 		return compareKeys(a.Elem(), b.Elem(), depth+1)
 	case reflect.Struct:
@@ -1144,11 +1170,36 @@ func (f *formatter) slogValue(v slog.Value, depth int) {
 		if f.enter(depth) {
 			f.write(v.String()) // not copied unless it fits
 		}
+	case slog.KindTime:
+		if f.enter(depth) {
+			f.time(v.Time())
+		}
 	default:
-		// Numbers, booleans, times and durations: no user code, no
-		// recursion, and short text (a time's location name aside).
+		// Numbers, booleans and durations: no user code, no recursion,
+		// and short text.
 		if f.enter(depth) {
 			f.write(v.String())
 		}
+	}
+}
+
+// maxTimeLen bounds the text of a time.Time besides its zone name: the
+// date, with a year of up to 12 digits and a sign, the clock to the
+// nanosecond, the offset and a monotonic clock reading.
+const maxTimeLen = 96
+
+// timeLen returns a bound on the length of t.String(), found without
+// making it: the zone name, which time.FixedZone takes from the caller,
+// may be of any length.
+func timeLen(t time.Time) int {
+	name, _ := t.Zone() // not copied
+	return len(name) + maxTimeLen
+}
+
+// time writes t as its String method does, checked against the text
+// limit and charged before that text is made.
+func (f *formatter) time(t time.Time) {
+	if f.fits(timeLen(t)) {
+		f.write(t.String())
 	}
 }

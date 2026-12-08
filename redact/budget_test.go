@@ -70,19 +70,19 @@ func TestMapKeyTypeWalkIsLinear(t *testing.T) {
 			t.Run(kt.Field(0).Name+"/"+reflect.TypeOf(in).Key().Kind().String(), func(t *testing.T) {
 				var got string
 				var attr slog.Attr
-				// Walking 2^20 leaves takes about 40ms: 500 calls would
-				// take 20s (100 under the race detector, which makes
-				// the 50µs each takes now some ten times slower).
-				calls := 500
-				if raceEnabled {
-					calls = 100
-				}
+				// Counted, not timed: a walk over the leaves would
+				// take 2^20 steps for each call.
+				var w int64
 				runBounded(t, func() {
-					for range calls {
+					w = measure(func() {
 						got = formatTest(in)
 						attr = r.Attr(slog.Any("v", in))
-					}
+					})
 				})
+				// The distinct types once, then a few steps a call.
+				if w > 1_000 {
+					t.Errorf("finding the cost of the key took %d steps", w)
+				}
 				if got != Mask || attr.Value.String() != Mask {
 					t.Errorf("format = %.200q, Attr = %.200q; want %q", got, attr.Value, Mask)
 				}
@@ -474,7 +474,13 @@ func TestLongMapKeysCharged(t *testing.T) {
 				attrs[i] = slog.Any("m", m)
 			}
 			g := slog.Attr{Key: "g", Value: slog.GroupValue(attrs...)}
-			runBounded(t, func() { r.Attr(g) })
+			var w int64
+			runBounded(t, func() { w = measure(func() { r.Attr(g) }) })
+			// Sorting the keys once would compare their 4 MiB
+			// prefixes; masking the map compares none.
+			if w > 1<<20 {
+				t.Errorf("Attr did %d bytes of work", w)
+			}
 			if got := formatTest(m); got != Mask {
 				t.Errorf("format = %.100q", got)
 			}
@@ -627,7 +633,12 @@ func TestHeaderSortCharged(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var got http.Header
-			runBounded(t, func() { got = r.Header(h) })
+			var w int64
+			runBounded(t, func() { w = measure(func() { got = r.Header(h) }) })
+			// The names are not sorted at all, nor the values read.
+			if w > 4<<10 {
+				t.Errorf("Header did %d bytes of work", w)
+			}
 			if len(got) != len(h) {
 				t.Fatalf("got %d names, want %d", len(got), len(h))
 			}
@@ -916,5 +927,61 @@ func TestWrappedStdErrorFieldsCounted(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTimeZoneNameBounded checks that a time is bounded by the length of
+// its zone name before its text is made: time.FixedZone takes any name,
+// and the String method of a time writes it. A sensitive slog.Time,
+// hashed, and a time.Time inside a value or a pointer to one were each
+// formatted in full, then found too long and masked without the budget
+// being charged, so a record of a few hundred such attributes made
+// gigabytes of text.
+func TestTimeZoneNameBounded(t *testing.T) {
+	zone := time.FixedZone(strings.Repeat("z", 2*maxFormatLen), 3600)
+	tm := time.Date(2026, 1, 2, 3, 4, 5, 6, zone)
+	type holder struct{ T time.Time }
+	hashed := newDefault(t, WithHashKey([]byte("k")))
+	plain := newDefault(t)
+	const n = 200
+	for name, tt := range map[string]struct {
+		r *Redactor
+		a slog.Attr
+	}{
+		"sensitive time":    {hashed, slog.Time("password", tm)},
+		"sensitive any":     {hashed, slog.Any("password", tm)},
+		"sensitive field":   {hashed, slog.Any("password", holder{tm})},
+		"sensitive pointer": {hashed, slog.Any("password", &tm)},
+		"field":             {plain, slog.Any("v", holder{tm})},
+		"pointer":           {plain, slog.Any("v", &tm)},
+		"slice":             {plain, slog.Any("v", []time.Time{tm})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			attrs := make([]any, n)
+			for i := range attrs {
+				attrs[i] = tt.a
+			}
+			var got slog.Attr
+			bytes := allocBytes(func() { got = tt.r.Attr(slog.Group("g", attrs...)) })
+			if s := got.Value.String(); strings.Contains(s, "zzzz") {
+				t.Errorf("zone name passed on: %.80q", s)
+			}
+			// The name is never copied: the attributes cost little.
+			if bytes > 16*maxFormatLen {
+				t.Errorf("%d attributes allocated %d MiB", n, bytes>>20)
+			}
+		})
+	}
+	// A time with a short zone name is written as its String method
+	// writes it, in a value or hashed.
+	short := time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("ABC", 3600))
+	if got, want := formatTest(holder{short}), "{T:"+short.String()+"}"; got != want {
+		t.Errorf("format = %q, want %q", got, want)
+	}
+	if got, want := formatTest(&short), short.String(); got != want {
+		t.Errorf("format = %q, want %q", got, want)
+	}
+	if got := hashed.Attr(slog.Time("password", short)).Value.String(); got != hashed.mask(short.String()) {
+		t.Errorf("hashed time = %q", got)
 	}
 }

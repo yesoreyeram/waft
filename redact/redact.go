@@ -461,7 +461,7 @@ func (r *Redactor) matches(t string) ([][2]int, bool) {
 	limit := 8*len(t) + 4096
 	for k := range r.patterns {
 		p := &r.patterns[k]
-		if p.Prefilter != nil && !p.Prefilter(t) {
+		if p.Prefilter != nil && !prefilter(p.Prefilter, t) {
 			continue
 		}
 		rs := ruleSearch{r: r, k: k, t: t, limit: limit}
@@ -521,6 +521,7 @@ func (rs *ruleSearch) search(from int, resume bool) ([]int, bool) {
 	if n := len(rs.t) - from; n <= shortSearch {
 		// Short enough to charge whole before it runs, and search
 		// faster than through a reader.
+		meter(n + 1)
 		if rs.work += n + 1; rs.work > rs.limit {
 			return nil, false
 		}
@@ -537,6 +538,7 @@ func (rs *ruleSearch) search(from int, resume bool) ([]int, bool) {
 		m = shift(re.FindReaderSubmatchIndex(in), from)
 	}
 	rs.work += in.read + 1
+	meter(in.read + 1)
 	return m, !in.cut
 }
 
@@ -785,7 +787,15 @@ func guard[T any](f func() T, fallback T) (out T) {
 // masked, so the panic message is never passed on. Callers check s
 // against the budget and the text limit first: this reads all of it.
 func panicked(s string) bool {
+	meter(len(s))
 	return strings.Contains(s, "(PANIC=")
+}
+
+// prefilter calls f, a rule's Prefilter, on t: work that reads t, as
+// far as the meter knows (see [workMeter]).
+func prefilter(f func(string) bool, t string) bool {
+	meter(len(t))
+	return f(t)
 }
 
 // SensitiveKey reports whether key matches one of the key rules.

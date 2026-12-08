@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -55,9 +56,17 @@ func sharedJoin(n int) error {
 	return err
 }
 
-// runBounded runs f, failing the test if it does not finish in time.
+// runBounded runs f, failing the test if it does not finish in time. The
+// deadline is only a backstop against a hang, some hundred times what f
+// should take; the tests assert their bounds on the work done (see
+// [measure]), counted, not timed. Under the race detector, on a loaded
+// machine, it has none: the test binary's own timeout stops a hang.
 func runBounded(t *testing.T, f func()) {
 	t.Helper()
+	if raceEnabled {
+		f()
+		return
+	}
 	done := make(chan struct{})
 	go func() { defer close(done); f() }()
 	select {
@@ -65,6 +74,17 @@ func runBounded(t *testing.T, f func()) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("did not finish")
 	}
+}
+
+// measure returns the work, as [workMeter] counts it, that f does. A test
+// that calls it must not run in parallel, so that no other test's work is
+// counted.
+func measure(f func()) int64 {
+	var m atomic.Int64
+	workMeter = &m
+	defer func() { workMeter = nil }()
+	f()
+	return m.Load()
 }
 
 type formatCase struct {

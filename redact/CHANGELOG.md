@@ -320,6 +320,16 @@ All notable changes to this module are documented here. The format follows
   the value was reached through a pointer, field or element (`Interface`
   copies an addressable value). `TestLargeErrorReceiversCharged` counts
   the calls through `Error`, `Attr` and the handler.
+- A time is bounded by its zone name before its text is made. The zone
+  name of `time.FixedZone` is the caller's, of any length, and a time's
+  `String` method writes it: a sensitive `slog.Time` hashed with
+  `WithHashKey`, and a `time.Time` or `*time.Time` inside a value, were
+  formatted in full, then found past the text limit and masked without
+  the budget being charged, so 200 attributes with a 2 MiB zone name made
+  800 MiB of text. The length is now checked and charged first, from
+  `Time.Zone`, which does not copy the name; a `time.Time` field of a
+  standard library error is bounded the same way.
+  `TestTimeZoneNameBounded` covers each path.
 - Errors from `New` hold no text of the rules. A rejected pattern rule was
   reported as `pattern rule 3 ("name"): ` and the error of the regexp
   package, which quotes the pattern: a rule for a literal credential, such

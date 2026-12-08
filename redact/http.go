@@ -92,7 +92,10 @@ func sortNames(h http.Header, b *budget) (names []string, ok bool) {
 		return nil, false
 	}
 	names = slices.Collect(maps.Keys(h))
-	slices.Sort(names)
+	slices.SortFunc(names, func(a, b string) int {
+		meter(1 + min(len(a), len(b)))
+		return strings.Compare(a, b)
+	})
 	return names, true
 }
 
