@@ -320,4 +320,23 @@ All notable changes to this module are documented here. The format follows
   the value was reached through a pointer, field or element (`Interface`
   copies an addressable value). `TestLargeErrorReceiversCharged` counts
   the calls through `Error`, `Attr` and the handler.
+- The text of a standard library error that wraps others is counted from
+  all of its fields, not from a list kept by hand. Before the `Error`
+  method of a wrapper from outside the standard library is called, the
+  errors it wraps are counted, and the own text of a `*net.OpError` was
+  its `Op` and `Net` only: a `Source` or `Addr` whose `String` method
+  returns 2 MiB, on many paths of a shared `errors.Join` tree, was
+  written once per path (gigabytes) before the result was masked; the
+  fields of a `*net.DNSError`, `*strconv.NumError` or `*exec.Error`,
+  among others, were not counted at all. Now every field of such an
+  error that is not itself an error is bounded by reflection: strings
+  and bytes by their quoted length, numbers by 64 bytes, and any value
+  with a `String` or `Error` method (a `net.Addr` is user code) by its
+  result, the call guarded and charged under the shared budget like
+  every other method call; a panic, or a bound past 1 MiB or past the
+  budget, masks the error. `TestWrappedStdErrorFieldsCounted` puts an
+  oversized value in each rendered field of `*fs.PathError`,
+  `*os.LinkError`, `*os.SyscallError`, `*url.Error`, `*net.OpError`,
+  `*net.DNSError`, `*net.AddrError`, `*net.ParseError`,
+  `*strconv.NumError` and `*exec.Error`.
 

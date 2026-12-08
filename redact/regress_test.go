@@ -120,9 +120,15 @@ func TestSameRuleNested(t *testing.T) {
 		}
 	}
 	r := newDefault(t)
-	// Many ordinary values stay within the search budget.
-	long := strings.Repeat("password=abc token='x y' Bearer abcdefgh12345678 ", 20_000) + "tail"
-	if got, want := r.String(long), strings.Repeat("password=[redacted] token='[redacted]' Bearer [redacted] ", 20_000)+"tail"; got != want {
+	// Many ordinary values stay within the search budget, which grows
+	// with the text: fewer of them show it as well under the race
+	// detector.
+	values := 20_000
+	if raceEnabled {
+		values = 2_000
+	}
+	long := strings.Repeat("password=abc token='x y' Bearer abcdefgh12345678 ", values) + "tail"
+	if got, want := r.String(long), strings.Repeat("password=[redacted] token='[redacted]' Bearer [redacted] ", values)+"tail"; got != want {
 		t.Errorf("long text redacted to %.80q", got)
 	}
 	// A pathological chain of nested values fails closed, quickly.
@@ -264,7 +270,13 @@ func TestTraversalBudget(t *testing.T) {
 				} else if strings.Contains(got.Value.String(), "hunter2") {
 					t.Errorf("secret survived: %.200s", got.Value.String())
 				}
-				if allocs := testing.AllocsPerRun(3, func() { r.Attr(tt.attr) }); allocs > tt.maxAllocs {
+				// Each run spends the budget: one under the race
+				// detector, which makes that some ten times slower.
+				runs := 3
+				if raceEnabled {
+					runs = 1
+				}
+				if allocs := testing.AllocsPerRun(runs, func() { r.Attr(tt.attr) }); allocs > tt.maxAllocs {
 					t.Errorf("Attr made %v allocations, want at most %v", allocs, tt.maxAllocs)
 				}
 				// The handler shares one budget across a record or a
@@ -387,9 +399,10 @@ func TestFormattedSecretsMasked(t *testing.T) {
 		User string
 		Conn *string
 	}
+	isolated := isolatedSecrets(t, fuzzSamples()) // compiles every rule
 	for _, rd := range []*Redactor{newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
 		for i, sample := range fuzzSamples() {
-			secrets := isolatedSecrets(t, fuzzSamples())[i]
+			secrets := isolated[i]
 			for _, v := range []any{
 				creds{User: "bob", Conn: &sample},
 				map[string]any{"a": []any{1, sample}},

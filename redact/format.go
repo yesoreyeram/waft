@@ -567,40 +567,193 @@ func isWrapper(t reflect.Type) bool {
 	return t.Implements(unwrapType) || t.Implements(unwrapAllType)
 }
 
-// ownTextLen returns the length of the text of e's own fields, if e is
-// one of the standard library wrappers that the formatter writes itself,
-// or 0. It reports false for a nil pointer of one of those types, whose
-// Error and Unwrap methods would panic (a nil *net.OpError's Error does
-// not, but its Unwrap does): every field read is nil-checked first.
-func ownTextLen(e error) (int, bool) {
-	switch x := e.(type) {
-	case *fs.PathError:
-		if x == nil {
-			return 0, false
-		}
-		return len(x.Op) + len(x.Path), true
-	case *os.LinkError:
-		if x == nil {
-			return 0, false
-		}
-		return len(x.Op) + len(x.Old) + len(x.New), true
-	case *os.SyscallError:
-		if x == nil {
-			return 0, false
-		}
-		return len(x.Syscall), true
-	case *url.Error:
-		if x == nil {
-			return 0, false
-		}
-		return len(x.Op) + 4*len(x.URL), true
-	case *net.OpError:
-		if x == nil {
-			return 0, false
-		}
-		return len(x.Op) + len(x.Net), true
+// isStd reports whether t, or the type t points to, is defined in the
+// standard library: in a package whose import path has no dot in its
+// first element.
+func isStd(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer && t.Name() == "" {
+		t = t.Elem()
 	}
-	return 0, true
+	pkg := t.PkgPath()
+	if pkg == "" {
+		return false
+	}
+	first, _, _ := strings.Cut(pkg, "/")
+	return !strings.Contains(first, ".")
+}
+
+// ownText returns a bound on the length of the text that the Error method
+// of e, a standard library error that wraps others, writes besides the
+// messages of the errors it wraps (which are counted on their own): a
+// bound on the text of every field of e that is not an error, whatever
+// the type of e. Fields are not listed by hand, so none is missed: the
+// net.Addr of a *net.OpError, the Name and Server of a *net.DNSError,
+// the Num of a *strconv.NumError are all counted. The Error method of a
+// wrapper from outside the standard library is user code, whose text is
+// not known before it returns: its own text counts as none. It reports
+// false if the bound does not fit in the text limit or the budget, or if
+// a String or Error method it calls panics.
+func (f *formatter) ownText(e error) (int, bool) {
+	v := reflect.ValueOf(e)
+	if !isStd(v.Type()) {
+		return 0, true
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			// Its Error or Unwrap method panics: Unwrap, called
+			// next, finds out.
+			return len("<nil>"), true
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return f.textBound(v, 0)
+	}
+	n := 0
+	for i := range v.NumField() {
+		m, ok := f.textBound(v.Field(i), 1)
+		n += m
+		if !ok || n > maxFormatLen {
+			return n, false
+		}
+	}
+	return n, true
+}
+
+// textBound returns a bound on the length of the text of v, a field of a
+// standard library error or a value it holds, as any verb of fmt, or the
+// error's own Error method, may write it, found at depth below the error.
+// Each value looked at costs a visit. A value that has an Error or String
+// method is written by it: that method is user code (a net.Addr), so it
+// is called here, guarded and charged as the formatter charges its own
+// calls (see [copyCost]), and its result counted. An error held in an
+// interface is a wrapped error, counted on its own. A string or a byte is
+// bounded by its quoted length; a number by 64 bytes. It reports false
+// past maxDepth, past the text limit or the budget, or on a panic.
+func (f *formatter) textBound(v reflect.Value, depth int) (int, bool) {
+	if depth > maxDepth || !f.b.take() {
+		return 0, false
+	}
+	const scalar = 64 // the longest number, pointer or bool, with room
+	if !v.IsValid() {
+		return len("<nil>"), true
+	}
+	t := v.Type()
+	if v.Kind() == reflect.Interface {
+		switch {
+		case v.IsNil():
+			return len("<nil>"), true
+		case t.Implements(errorType):
+			return 0, true // a wrapped error, counted on its own
+		}
+		return f.textBound(v.Elem(), depth+1)
+	}
+	if v.CanInterface() {
+		var m func() string
+		iface := errorType
+		switch {
+		case t == bigIntType || t == bigRatType:
+			// Written in decimal by String, at a cost that grows
+			// faster than its length: bounded without the call, as
+			// [formatter.special] does.
+			if v.IsNil() {
+				return len("<nil>"), true
+			}
+			bits := 0
+			if x, ok := v.Interface().(*big.Int); ok {
+				bits = x.BitLen()
+			} else {
+				x := v.Interface().(*big.Rat)
+				bits = x.Num().BitLen() + x.Denom().BitLen()
+			}
+			n := bits*3/10 + scalar
+			return n, n <= maxFormatLen && f.b.takeN(textCost(n))
+		case t.Implements(errorType):
+			if t.Kind() == reflect.Pointer && v.IsNil() && !t.Elem().Implements(errorType) {
+				return len("<nil>"), true // fmt writes a nil receiver so
+			}
+		case t.Implements(stringerType):
+			iface = stringerType
+			if t.Kind() == reflect.Pointer && v.IsNil() && !t.Elem().Implements(stringerType) {
+				return len("<nil>"), true
+			}
+		default:
+			iface = nil
+		}
+		if iface != nil {
+			cost := copyCost(t, iface)
+			if v.CanAddr() {
+				cost += valueCopyCost(t)
+			}
+			if !f.b.takeN(cost) {
+				return 0, false
+			}
+			if x, ok := v.Interface().(error); ok && iface == errorType {
+				m = x.Error
+			} else {
+				m = v.Interface().(fmt.Stringer).String
+			}
+			s := guard(m, Mask)
+			if s == Mask {
+				return 0, false
+			}
+			n := 4*len(s) + 2 // quoted, by %q
+			return n, n <= maxFormatLen && f.b.takeN(textCost(len(s)))
+		}
+	}
+	bytes := func(n int) (int, bool) {
+		n = 4*n + 2
+		return n, n <= maxFormatLen && f.b.takeN(textCost(n))
+	}
+	switch v.Kind() {
+	case reflect.String:
+		return bytes(v.Len())
+	case reflect.Slice, reflect.Array:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return bytes(v.Len())
+		}
+		n := len("[]")
+		for i := range v.Len() {
+			m, ok := f.textBound(v.Index(i), depth+1)
+			n += m + 1
+			if !ok || n > maxFormatLen {
+				return n, false
+			}
+		}
+		return n, true
+	case reflect.Map:
+		n := len("map[]")
+		for it := v.MapRange(); it.Next(); {
+			k, ok := f.textBound(it.Key(), depth+1)
+			if !ok {
+				return n, false
+			}
+			e, ok := f.textBound(it.Value(), depth+1)
+			n += k + e + 2
+			if !ok || n > maxFormatLen {
+				return n, false
+			}
+		}
+		return n, true
+	case reflect.Struct:
+		n := len("{}")
+		for i := range v.NumField() {
+			m, ok := f.textBound(v.Field(i), depth+1)
+			n += len(t.Field(i).Name) + 2 + m
+			if !ok || n > maxFormatLen {
+				return n, false
+			}
+		}
+		return n, true
+	case reflect.Pointer:
+		if v.IsNil() {
+			return len("<nil>"), true
+		}
+		// &{...} at the top, an address below it.
+		n, ok := f.textBound(v.Elem(), depth+1)
+		return n + scalar, ok
+	}
+	return scalar, true // booleans, numbers, channels, functions
 }
 
 // wraps reports whether the Error method of err, found at depth, an error
@@ -613,9 +766,11 @@ func ownTextLen(e error) (int, bool) {
 // maxFormatLen. Each error counted uses one visit, and each KiB of its
 // text one more, whether the whole fits or not. The text of an error that
 // wraps none is that of its Error method, called here; the text of a
-// standard library wrapper is that of its own fields; the text of any
-// other wrapper is user code, not known before its Error method returns.
-// A panic in an Unwrap or Error method counts as not fitting.
+// standard library wrapper is bounded by that of all its fields that are
+// not errors (see [formatter.ownText]), String methods included; the
+// text of any other wrapper is user code, not known before its Error
+// method returns. A panic in an Unwrap, Error or String method counts as
+// not fitting.
 func (f *formatter) wraps(err error, depth int) bool {
 	total := 0
 	var walk func(e error, d int) bool
@@ -624,12 +779,7 @@ func (f *formatter) wraps(err error, depth int) bool {
 			return false
 		}
 		t := reflect.TypeOf(e)
-		wrapper := isWrapper(t)
-		n, ok := ownTextLen(e)
-		if !ok {
-			return false // a nil standard library wrapper
-		}
-		if !wrapper {
+		if !isWrapper(t) {
 			if !f.b.takeN(copyCost(t, errorType)) {
 				return false
 			}
@@ -642,8 +792,9 @@ func (f *formatter) wraps(err error, depth int) bool {
 			total += len(s)
 			return total <= maxFormatLen && f.b.takeN(textCost(len(s))) && !panicked(s)
 		}
+		n, ok := f.ownText(e)
 		total += n
-		if total > maxFormatLen || !f.b.takeN(textCost(n)) {
+		if !ok || total > maxFormatLen {
 			return false
 		}
 		type wrapped struct {

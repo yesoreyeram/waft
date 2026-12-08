@@ -104,7 +104,9 @@ error messages before anything leaves the process. Standard library only.
   are `*fs.PathError`, `*os.LinkError`, `*os.SyscallError`, `*url.Error`
   and `*net.OpError`, whose `Error` methods write the error they wrap; the
   `Error` method of any other error that wraps errors is called only once
-  the errors it wraps, counted once per path, fit in the budget, and the
+  the errors it wraps, counted once per path, fit in the budget (with the
+  text of every field of a standard library wrapper, such as the
+  `net.Addr` of a `*net.OpError`, whose `String` method is charged), and the
   error is masked otherwise (`fmt.Errorf` `%w` errors, whose message is made
   with them, are called as usual); any string, key or method result that
   would pass 1 MiB of text is masked before it is copied; and a map whose

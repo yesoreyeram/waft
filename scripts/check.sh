@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Runs every CI check locally, across all modules in the workspace.
-# Usage: scripts/check.sh [fmt|vet|staticcheck|test|vuln|layers|tidy|all]
+# Usage: scripts/check.sh [fmt|vet|staticcheck|test|test-full|vuln|layers|tidy|all]
+#
+# test runs the tests under the race detector, which some tests scale down
+# for (see raceEnabled in their packages); test-full runs them without it,
+# at full size.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -42,9 +46,10 @@ case "$step" in
   vet) each go vet ./... ;;
   staticcheck) each staticcheck ./... ;;
   test) each go test -race -count=1 -coverprofile=coverage.out ./... ;;
+  test-full) each go test -count=1 ./... ;;
   vuln) each govulncheck ./... ;;
   layers) go run ./tools/layercheck ;;
   tidy) run_tidy ;;
-  all) run_fmt; each go vet ./...; go run ./tools/layercheck; each go test -race -count=1 ./... ;;
+  all) run_fmt; each go vet ./...; go run ./tools/layercheck; each go test -race -count=1 ./...; each go test -count=1 ./... ;;
   *) echo "unknown step: $step"; exit 2 ;;
 esac

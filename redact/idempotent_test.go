@@ -67,6 +67,9 @@ func longFieldsValue(n int) any {
 // than to write, LogValuers, nested groups, masks and sensitive keys, with
 // and without a hash key, near the budget limit and past it.
 func TestAttrIdempotent(t *testing.T) {
+	// Parallel: it measures no allocations or time, and only CPU-bound
+	// tests that do not run alongside the tests that do.
+	t.Parallel()
 	group := func(n int, v func(i int) slog.Value) slog.Attr {
 		attrs := make([]any, n)
 		for i := range attrs {
@@ -74,12 +77,21 @@ func TestAttrIdempotent(t *testing.T) {
 		}
 		return slog.Group("g", attrs...)
 	}
+	// Twelve values of these sizes, each near the text limit once
+	// redacted, are past the budget. The race detector makes the
+	// searches some ten times slower: under it, two smaller values show
+	// the growth, and the job without it runs the full size (and
+	// TestErrorIdempotent the text limit).
+	members, kib, fields := 12, 150, 500
+	if raceEnabled {
+		members, kib, fields = 2, 40, 130
+	}
 	cases := map[string]slog.Attr{
-		"growing strings": group(12, func(int) slog.Value { return slog.StringValue(growing(150)) }),
-		"growing errors": group(12, func(int) slog.Value {
-			return slog.AnyValue(errors.New(growing(150)))
+		"growing strings": group(members, func(int) slog.Value { return slog.StringValue(growing(kib)) }),
+		"growing errors": group(members, func(int) slog.Value {
+			return slog.AnyValue(errors.New(growing(kib)))
 		}),
-		"long field names": group(12, func(int) slog.Value { return slog.AnyValue(longFieldsValue(500)) }),
+		"long field names": group(members, func(int) slog.Value { return slog.AnyValue(longFieldsValue(fields)) }),
 		"nested": slog.Group("g",
 			slog.String("a", "x"),
 			slog.Group("h", slog.Any("m", map[string]any{"password": "x", "k": []string{"x", Mask}})),
@@ -93,6 +105,7 @@ func TestAttrIdempotent(t *testing.T) {
 		r := growRedactor(t, opts...)
 		for name, a := range cases {
 			t.Run(fmt.Sprintf("%s/hash=%v", name, opts != nil), func(t *testing.T) {
+				t.Parallel()
 				once := r.Attr(a)
 				if twice := r.Attr(once); !twice.Equal(once) {
 					t.Fatalf("not idempotent:\n once %.200s\ntwice %.200s", once, twice)
@@ -142,6 +155,9 @@ func (c *capture) WithGroup(string) slog.Handler      { return c }
 // gives itself again: a message that grows past the text limit of the
 // formatter when redacted is masked the first time, not the second.
 func TestErrorIdempotent(t *testing.T) {
+	// Parallel: it measures no allocations or time, and only CPU-bound
+	// tests that do not run alongside the tests that do.
+	t.Parallel()
 	r := growRedactor(t)
 	for _, n := range []int{1, 100, 200, 600} {
 		once := r.Error(errors.New(growing(n)))
@@ -159,10 +175,19 @@ func TestErrorIdempotent(t *testing.T) {
 // shrink: the second call must not reach a name the first could not
 // afford, and then run out before a later one the first kept.
 func TestHeaderIdempotent(t *testing.T) {
+	// Parallel: it measures no allocations or time, and only CPU-bound
+	// tests that do not run alongside the tests that do.
+	t.Parallel()
 	r := growRedactor(t)
 	h := http.Header{}
-	for i := range 12 {
-		h["X-"+strconv.Itoa(i)] = []string{growing(150)}
+	// Past the budget; under the race detector, two values that grow
+	// (see TestAttrIdempotent).
+	values, kib := 12, 150
+	if raceEnabled {
+		values, kib = 2, 40
+	}
+	for i := range values {
+		h["X-"+strconv.Itoa(i)] = []string{growing(kib)}
 	}
 	once := r.Header(h)
 	if twice := r.Header(once); !reflect.DeepEqual(twice, once) {
@@ -173,7 +198,13 @@ func TestHeaderIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for l := 150; l <= 300; l++ {
+	// Every length from 150 to 300 KiB; every tenth under the race
+	// detector.
+	step := 1
+	if raceEnabled {
+		step = 10
+	}
+	for l := 150; l <= 300; l += step {
 		h := http.Header{"C": {"z"}, "B" + strings.Repeat("n", l<<10): slicesRepeat("v", 100)}
 		for i := range 9 {
 			h["A"+strconv.Itoa(i)] = []string{strings.Repeat("y", 4<<10)}
@@ -342,6 +373,9 @@ func FuzzAttrIdempotent(f *testing.F) {
 	def := newDefault(f)
 	f.Fuzz(func(t *testing.T, s string, count uint16, shape uint8) {
 		n := int(count % 3_000)
+		if raceEnabled {
+			n %= 100 // the seeds past the budget run in the job without it
+		}
 		if len(s) > 1<<10 {
 			s = s[:1<<10] // keep each run short; long text is tested above
 		}

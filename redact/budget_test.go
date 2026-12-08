@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"reflect"
 	"runtime"
 	"slices"
@@ -70,9 +71,14 @@ func TestMapKeyTypeWalkIsLinear(t *testing.T) {
 				var got string
 				var attr slog.Attr
 				// Walking 2^20 leaves takes about 40ms: 500 calls would
-				// take 20s.
+				// take 20s (100 under the race detector, which makes
+				// the 50µs each takes now some ten times slower).
+				calls := 500
+				if raceEnabled {
+					calls = 100
+				}
 				runBounded(t, func() {
-					for range 500 {
+					for range calls {
 						got = formatTest(in)
 						attr = r.Attr(slog.Any("v", in))
 					}
@@ -647,6 +653,9 @@ func TestHeaderSortCharged(t *testing.T) {
 // each search was passed only when q's search came last, so one order
 // masked the whole text and the other did not.
 func TestRuleOrderIndependent(t *testing.T) {
+	// Parallel: it measures no allocations or time, and only CPU-bound
+	// tests that do not run alongside the tests that do.
+	t.Parallel()
 	k := PatternRule{Name: "k", Pattern: `k=(\S+)`}
 	q := PatternRule{Name: "q", Pattern: `q=(\S+)`}
 	kq, err := New(Rules{Patterns: []PatternRule{k, q}})
@@ -687,6 +696,9 @@ func headerOf(perm []int) http.Header {
 // names alone, not counted comparison by comparison in whatever order the
 // sort meets them.
 func TestHeaderDeterministicNearLimit(t *testing.T) {
+	// Parallel: it measures no allocations or time, and only CPU-bound
+	// tests that do not run alongside the tests that do.
+	t.Parallel()
 	r := newDefault(t)
 	rng := rand.New(rand.NewPCG(1, 2))
 	for n := 600; n <= 1_100; n += 20 {
@@ -828,6 +840,80 @@ func TestLargeErrorReceiversCharged(t *testing.T) {
 			runBounded(t, run)
 			if n := calls.Load(); n > most {
 				t.Errorf("%d calls copied a 1 MiB receiver, want at most %d", n, most)
+			}
+		})
+	}
+}
+
+// panicAddr is a net.Addr whose String method panics.
+type panicAddr struct{}
+
+func (panicAddr) Network() string { return "tcp" }
+func (panicAddr) String() string  { panic("addr") }
+
+// TestWrappedStdErrorFieldsCounted checks that the text of every field
+// that the Error method of a standard library error writes is counted
+// before a wrapper from outside the standard library is asked for its
+// message: an oversized value in any one of them, reached on many paths
+// of a shared errors.Join tree, must give the mask without the message
+// being made once per path. The fields of a *net.OpError were listed by
+// hand and its Source and Addr, a net.Addr whose String method is user
+// code, were left out; a *net.DNSError, *strconv.NumError and
+// *exec.Error were not counted at all.
+func TestWrappedStdErrorFieldsCounted(t *testing.T) {
+	big := strings.Repeat("x", 2*maxFormatLen)
+	addr := &net.UnixAddr{Name: big, Net: "unix"}
+	small := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	inner := errors.New("inner")
+	cases := map[string]error{
+		"PathError.Op":        &fs.PathError{Op: big, Path: "p", Err: inner},
+		"PathError.Path":      &fs.PathError{Op: "open", Path: big, Err: inner},
+		"LinkError.Op":        &os.LinkError{Op: big, Old: "a", New: "b", Err: inner},
+		"LinkError.Old":       &os.LinkError{Op: "link", Old: big, New: "b", Err: inner},
+		"LinkError.New":       &os.LinkError{Op: "link", Old: "a", New: big, Err: inner},
+		"SyscallError":        &os.SyscallError{Syscall: big, Err: inner},
+		"url.Error.Op":        &url.Error{Op: big, URL: "u", Err: inner},
+		"url.Error.URL":       &url.Error{Op: "Get", URL: big, Err: inner},
+		"OpError.Op":          &net.OpError{Op: big, Err: inner},
+		"OpError.Net":         &net.OpError{Op: "dial", Net: big, Err: inner},
+		"OpError.Source":      &net.OpError{Op: "dial", Source: addr, Addr: small, Err: inner},
+		"OpError.Addr":        &net.OpError{Op: "dial", Addr: addr, Err: inner},
+		"OpError.Addr panics": &net.OpError{Op: "dial", Addr: panicAddr{}, Err: inner},
+		"DNSError.Err":        &net.DNSError{Err: big, Name: "n", UnwrapErr: inner},
+		"DNSError.Name":       &net.DNSError{Err: "e", Name: big, UnwrapErr: inner},
+		"DNSError.Server":     &net.DNSError{Err: "e", Name: "n", Server: big, UnwrapErr: inner},
+		"AddrError.Err":       &net.AddrError{Err: big, Addr: "a"},
+		"AddrError.Addr":      &net.AddrError{Err: "e", Addr: big},
+		"ParseError.Type":     &net.ParseError{Type: big, Text: "t"},
+		"ParseError.Text":     &net.ParseError{Type: "IP address", Text: big},
+		"NumError.Func":       &strconv.NumError{Func: big, Num: "1", Err: inner},
+		"NumError.Num":        &strconv.NumError{Func: "Atoi", Num: big, Err: inner},
+		"exec.Error.Name":     &exec.Error{Name: big, Err: inner},
+	}
+	r := newDefault(t)
+	for name, e := range cases {
+		t.Run(name, func(t *testing.T) {
+			shared := e
+			for range 6 { // 64 paths
+				shared = errors.Join(shared, shared)
+			}
+			in := userWrapper{err: shared}
+			for kind, run := range map[string]func() string{
+				"Error": func() string { return r.Error(in) },
+				"Attr":  func() string { return r.Attr(slog.Any("e", in)).Value.String() },
+				"top":   func() string { return r.Error(userWrapper{err: e}) },
+				"slice": func() string { return r.Attr(slog.Any("e", []error{in})).Value.String() },
+			} {
+				var got string
+				n := allocBytes(func() { got = run() })
+				if !strings.Contains(got, Mask) {
+					t.Errorf("%s: got %.40q..., want the mask", kind, got)
+				}
+				// The oversized value is read, and may be copied,
+				// a few times; the message is not made per path.
+				if n > 16*maxFormatLen {
+					t.Errorf("%s: allocated %d MiB", kind, n>>20)
+				}
 			}
 		})
 	}
