@@ -1,0 +1,45 @@
+name: mise
+
+# Keeps mise.toml working: installs the pinned toolchain with mise and runs
+# the lint tasks through it. The main ci workflow stays independent of mise,
+# so a mise outage cannot block merges.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - mise.toml
+      - scripts/**
+      - .github/workflows/mise.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mise-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tasks:
+    name: mise install and lint
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch. Clone the branch directly instead.
+      - name: checkout
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
+      - uses: jdx/mise-action@v3
+        with:
+          install: true
+          cache: true
+      - run: go version && staticcheck -version && govulncheck -version
+      - run: mise tasks
+      - run: mise run lint
+      - name: go.work is in sync
+        run: |
+          mise run work:sync
+          git diff --exit-code go.work
