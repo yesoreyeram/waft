@@ -1,0 +1,309 @@
+package transform
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+	"time"
+	"unicode/utf8"
+
+	"github.com/yesoreyeram/waft/frame"
+)
+
+// Cast returns f with the named field converted to type to. Other fields
+// are unchanged.
+//
+// Nulls stay null; a non-nullable target type requires a field without
+// nulls. A value that cannot be converted (the string "abc" to int64, the
+// float 1.5 to int64, bytes that are not UTF-8 to string, ...) becomes null
+// when to is nullable, and the result gets one [ReasonCastNull] reason that
+// counts them; when to is not nullable it is an error ([CodeCastFailed])
+// that names the row, never the value.
+//
+// Supported conversions, besides any kind to itself:
+//
+//   - to String: from bool ("true"), int64, float64 (shortest form that
+//     round-trips, "NaN", "+Inf"), time (RFC 3339 with nanoseconds),
+//     duration ("1h2m"), bytes (must be UTF-8) and JSON (its stored text:
+//     compacted, with <, > and & escaped as \u003c, \u003e and \u0026).
+//   - from String: to bool ([strconv.ParseBool]), int64 (base 10), float64
+//     ([strconv.ParseFloat]), time (RFC 3339, years 0 to 9999), duration
+//     ([time.ParseDuration]), bytes and JSON (must be a valid JSON value).
+//   - between Int64 and Float64: a float converts only when it is a whole
+//     number in the int64 range.
+//   - Bool to Int64 (0 or 1) and Int64 to Bool (0 is false, anything else
+//     true).
+//   - between Int64 and Duration, as nanoseconds.
+//
+// Any other pair is an error ([CodeTypeMismatch]).
+func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts ...Option) (*frame.Frame, error) {
+	if err := checkFrame(f); err != nil {
+		return nil, err
+	}
+	fd, err := lookup(f, field)
+	if err != nil {
+		return nil, err
+	}
+	if !to.Kind.Valid() {
+		return nil, errorf(CodeInvalidArgument, "Cast: invalid target kind")
+	}
+	from := fd.Type().Kind
+	conv := converter(from, to.Kind)
+	if conv == nil {
+		return nil, errorf(CodeTypeMismatch, "Cast: field %q cannot be converted from %s to %s", field, from, to.Kind)
+	}
+	if !to.Nullable && fd.NullCount() > 0 {
+		return nil, errorf(CodeCastFailed, "Cast: field %q holds nulls, target type %s is not nullable", field, to)
+	}
+	c := newConfig(opts)
+
+	srcs := sources(f)
+	idx := 0
+	defs := make([]frame.FieldDef, len(srcs))
+	for i, s := range srcs {
+		defs[i] = s.def
+		if s.def.Name == field {
+			idx = i
+			defs[i].Type = to
+		}
+	}
+	meta := f.Meta()
+	// Count the failures first: the reason is part of the metadata, which
+	// the builder takes before the first row.
+	// Rows past MaxRows+1 would be cut anyway: the extra one lets the
+	// builder mark the result truncated.
+	col := newColumn(fd)
+	vals := make([]any, min(f.Len(), c.limits.MaxRows+1))
+	failed := 0
+	for r := range vals {
+		if err := checkCtx(ctx, r); err != nil {
+			return nil, err
+		}
+		if col.null(r) {
+			vals[r] = cell(fd, r)
+			continue
+		}
+		v, ok := conv(col, r)
+		if !ok {
+			if !to.Nullable {
+				return nil, errorf(CodeCastFailed, "Cast: field %q row %d cannot be converted from %s to %s", field, r, from, to.Kind)
+			}
+			failed++
+			v = nil
+		}
+		vals[r] = v
+	}
+	if failed > 0 {
+		meta.Reasons = append(meta.Reasons, frame.Reason{
+			Code:    ReasonCastNull,
+			Message: fmt.Sprintf("%d values of field %q could not be converted to %s", failed, field, to.Kind),
+			Count:   failed,
+		})
+	}
+	out, err := newOutput(f.Name(), defs, meta, c.limits, len(vals))
+	if err != nil {
+		return nil, err
+	}
+	row := make([]any, len(srcs))
+	for r, v := range vals {
+		if err := checkCtx(ctx, r); err != nil {
+			return nil, err
+		}
+		for i, s := range srcs {
+			if i == idx {
+				row[i] = v
+			} else {
+				row[i] = cell(s.fd, r)
+			}
+		}
+		if ok, err := out.add(row...); err != nil {
+			return nil, err
+		} else if !ok {
+			break
+		}
+	}
+	return out.build()
+}
+
+// conversion converts the non-null value at row r. It reports false when
+// the value cannot be converted.
+type conversion func(c *column, r int) (any, bool)
+
+// converter returns the conversion from kind from to kind to, or nil when
+// there is none.
+func converter(from, to frame.Kind) conversion {
+	if from == to {
+		return func(c *column, r int) (any, bool) { return c.fd.Value(r), true }
+	}
+	switch to {
+	case frame.String:
+		return toString(from)
+	case frame.Int64:
+		switch from {
+		case frame.String:
+			return func(c *column, r int) (any, bool) {
+				v, err := strconv.ParseInt(c.s[r], 10, 64)
+				return v, err == nil
+			}
+		case frame.Float64:
+			return func(c *column, r int) (any, bool) {
+				x := c.f[r]
+				if x != math.Trunc(x) || x < -0x1p63 || x >= 0x1p63 { // NaN fails the first test
+					return nil, false
+				}
+				return int64(x), true
+			}
+		case frame.Bool:
+			return func(c *column, r int) (any, bool) {
+				if c.b[r] {
+					return int64(1), true
+				}
+				return int64(0), true
+			}
+		case frame.Duration:
+			return func(c *column, r int) (any, bool) { return int64(c.d[r]), true }
+		}
+	case frame.Float64:
+		switch from {
+		case frame.String:
+			return func(c *column, r int) (any, bool) {
+				v, err := strconv.ParseFloat(c.s[r], 64)
+				return v, err == nil
+			}
+		case frame.Int64:
+			return func(c *column, r int) (any, bool) { return float64(c.i[r]), true }
+		}
+	case frame.Bool:
+		switch from {
+		case frame.String:
+			return func(c *column, r int) (any, bool) {
+				v, err := strconv.ParseBool(c.s[r])
+				return v, err == nil
+			}
+		case frame.Int64:
+			return func(c *column, r int) (any, bool) { return c.i[r] != 0, true }
+		}
+	case frame.Duration:
+		switch from {
+		case frame.String:
+			return func(c *column, r int) (any, bool) {
+				v, err := time.ParseDuration(c.s[r])
+				return v, err == nil
+			}
+		case frame.Int64:
+			return func(c *column, r int) (any, bool) { return time.Duration(c.i[r]), true }
+		}
+	case frame.Time:
+		if from == frame.String {
+			return func(c *column, r int) (any, bool) {
+				v, err := time.Parse(time.RFC3339Nano, c.s[r])
+				if err != nil || !encodable(v) {
+					return nil, false
+				}
+				return v, true
+			}
+		}
+	case frame.Bytes:
+		if from == frame.String {
+			return func(c *column, r int) (any, bool) { return []byte(c.s[r]), true }
+		}
+	case frame.JSON:
+		if from == frame.String {
+			return func(c *column, r int) (any, bool) {
+				raw := []byte(c.s[r])
+				if !json.Valid(raw) || !pairedSurrogates(raw) || isNullLiteral(raw) {
+					return nil, false
+				}
+				return json.RawMessage(raw), true
+			}
+		}
+	}
+	return nil
+}
+
+// toString returns the conversion from kind from to String.
+func toString(from frame.Kind) conversion {
+	switch from {
+	case frame.Bool:
+		return func(c *column, r int) (any, bool) { return strconv.FormatBool(c.b[r]), true }
+	case frame.Int64:
+		return func(c *column, r int) (any, bool) { return strconv.FormatInt(c.i[r], 10), true }
+	case frame.Float64:
+		return func(c *column, r int) (any, bool) { return strconv.FormatFloat(c.f[r], 'g', -1, 64), true }
+	case frame.Time:
+		return func(c *column, r int) (any, bool) { return c.t[r].Format(time.RFC3339Nano), true }
+	case frame.Duration:
+		return func(c *column, r int) (any, bool) { return c.d[r].String(), true }
+	case frame.Bytes:
+		return func(c *column, r int) (any, bool) {
+			if !utf8.Valid(c.by[r]) {
+				return nil, false
+			}
+			return string(c.by[r]), true
+		}
+	case frame.JSON:
+		return func(c *column, r int) (any, bool) { return string(c.by[r]), true }
+	}
+	return nil
+}
+
+// encodable reports whether a frame can hold t: the wire format needs a
+// four-digit year, in t's own offset and in UTC.
+func encodable(t time.Time) bool {
+	for _, y := range []int{t.Year(), t.UTC().Year()} {
+		if y < 0 || y > 9999 {
+			return false
+		}
+	}
+	return true
+}
+
+// isNullLiteral reports whether the valid JSON value raw is null: a frame
+// stores it as a null, so a cast from a string would turn a value into a
+// null silently.
+func isNullLiteral(raw []byte) bool {
+	var v any
+	return json.Unmarshal(raw, &v) == nil && v == nil
+}
+
+// pairedSurrogates reports whether every \u escape of a UTF-16 surrogate in
+// the valid JSON data is a high surrogate directly followed by a low one,
+// as frames require (a lone surrogate would decode as U+FFFD).
+func pairedSurrogates(data []byte) bool {
+	hex := func(i int) rune { // the 4 hex digits at data[i:], or -1
+		if i+4 > len(data) {
+			return -1
+		}
+		r, err := strconv.ParseUint(string(data[i:i+4]), 16, 32)
+		if err != nil {
+			return -1
+		}
+		return rune(r)
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++ // the escaped character
+		if i >= len(data) || data[i] != 'u' {
+			continue
+		}
+		r := hex(i + 1)
+		i += 4
+		switch {
+		case r >= 0xd800 && r < 0xdc00: // high: a low one must follow
+			if i+2 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+				return false
+			}
+			if lo := hex(i + 3); lo < 0xdc00 || lo > 0xdfff {
+				return false
+			}
+			i += 6
+		case r >= 0xdc00 && r <= 0xdfff: // low without a high one
+			return false
+		}
+	}
+	return true
+}

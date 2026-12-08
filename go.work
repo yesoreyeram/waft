@@ -8,4 +8,5 @@ use (
 	./obs
 	./testkit
 	./tools/layercheck
+	./transform
 )

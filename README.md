@@ -67,7 +67,7 @@ waft/
 │   ├── jq/             jq extractor
 │   ├── jsonata/        JSONata extractor
 │   └── xml/            XPath and CSS selectors
-├── transform/          pure operations on frames
+├── transform/          ✅ pure operations on frames
 ├── join/               cross-source joins
 ├── sqlsource/          read-only SQL into frames
 ├── manifest/           connector manifest in Go
