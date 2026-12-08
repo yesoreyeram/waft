@@ -24,8 +24,8 @@
     "join": 2,
     "sqlsource": 2,
     "frame/arrow": 2,
+    "manifest": 2,
 
-    "manifest": 3,
     "discover": 3,
     "connector": 3,
     "connector/sql": 3,
