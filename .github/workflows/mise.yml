@@ -7,11 +7,9 @@ name: mise
 on:
   push:
     branches: [main]
+  # No path filter: the go.work sync check must see every change that can
+  # add or remove a module (go.work, any go.mod), and the job is quick.
   pull_request:
-    paths:
-      - mise.toml
-      - scripts/**
-      - .github/workflows/mise.yml
 
 permissions:
   contents: read
@@ -30,7 +28,8 @@ jobs:
       - name: checkout
         env:
           REF: ${{ github.head_ref || github.ref_name }}
-          REPO: ${{ github.repository }}
+          # A fork PR's branch lives in the contributor's repository.
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
       - uses: jdx/mise-action@v3
         with:
