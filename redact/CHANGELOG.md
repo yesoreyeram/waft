@@ -308,3 +308,16 @@ All notable changes to this module are documented here. The format follows
   `FindAll` in both syntaxes and both matching modes, with `^`, `$`, `(?m)`,
   `(?s)`, `\A`, `\z`, `\b`, `\B`, multi-line text, empty matches and invalid
   UTF-8, and `FuzzSearchInTurn` does on patterns from a small grammar.
+- Every copy of an error or `Stringer` receiver is charged before it is
+  made, one visit per KiB. The check that counts the errors a wrapper wraps
+  called `Unwrap` without charging it, and an `Unwrap` method with a value
+  receiver copies the whole value. A 1 MiB value-receiver wrapper shared on
+  8,192 paths of an `errors.Join` tree was copied about 3,000 times
+  (3 GB) in one `Error`, `Attr` or `Handle` call while each path cost one
+  visit; it is now copied at most about ten times, the visits a budget of
+  10,000 has for 1 MiB copies. The formatter also takes a value out of
+  `reflect` once, not up to three times, and charges that copy too when
+  the value was reached through a pointer, field or element (`Interface`
+  copies an addressable value). `TestLargeErrorReceiversCharged` counts
+  the calls through `Error`, `Attr` and the handler.
+

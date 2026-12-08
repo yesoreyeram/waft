@@ -2,6 +2,7 @@ package redact
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The tests in this file check that work and memory that grow with the
@@ -776,4 +778,57 @@ func FuzzHeader(f *testing.F) {
 			t.Fatalf("redacting again changed the result")
 		}
 	})
+}
+
+// bigWrapper is an error with value receivers and a 1 MiB value: each call
+// of Error or Unwrap through the error interface copies 1 MiB.
+type bigWrapper struct {
+	pad   [1 << 20]byte
+	err   error
+	calls *atomic.Int64
+}
+
+func (w bigWrapper) Error() string { w.calls.Add(1); return "big" + string(w.pad[:1]) }
+func (w bigWrapper) Unwrap() error { w.calls.Add(1); return w.err }
+
+// TestLargeErrorReceiversCharged checks that every call of Error or Unwrap
+// on a large value-receiver error is charged for the copy of its
+// receiver, one visit per KiB, before the call: a 1 MiB wrapper reached on
+// thousands of paths of a shared errors.Join tree was unwrapped once per
+// path, gigabytes of copying, while each path cost one visit. The tree
+// is reached at the top, through a pointer (whose value Interface copies
+// too), and inside a slice, through Error, Attr and the handler.
+func TestLargeErrorReceiversCharged(t *testing.T) {
+	var calls atomic.Int64
+	var shared error = bigWrapper{err: errors.New("leaf"), calls: &calls}
+	for range 13 { // 8,192 paths to the wrapper
+		shared = errors.Join(shared, shared)
+	}
+	top := bigWrapper{err: shared, calls: &calls}
+	r := newDefault(t)
+	// Each call copies 1 MiB, so costs about 1,024 visits: about ten
+	// fit in the budget of one top-level call.
+	const most = maxVisits/1024 + 2
+	for name, run := range map[string]func(){
+		"Error":        func() { r.Error(top) },
+		"Error joined": func() { r.Error(shared) },
+		"Attr pointer": func() { r.Attr(slog.Any("e", &top)) },
+		"Attr slice":   func() { r.Attr(slog.Any("e", []error{top, top, top})) },
+		"handler": func() {
+			h := NewHandler(slog.NewTextHandler(io.Discard, nil), r)
+			rec := slog.NewRecord(time.Time{}, slog.LevelInfo, "m", 0)
+			rec.AddAttrs(slog.Any("e", top), slog.Any("f", shared))
+			if err := h.Handle(context.Background(), rec); err != nil {
+				t.Error(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls.Store(0)
+			runBounded(t, run)
+			if n := calls.Load(); n > most {
+				t.Errorf("%d calls copied a 1 MiB receiver, want at most %d", n, most)
+			}
+		})
+	}
 }

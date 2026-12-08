@@ -264,14 +264,19 @@ func (f *formatter) method(m func() string) {
 // call copies. That is the value itself, or, for a pointer whose target
 // type has the method (a value receiver), what it points to.
 func copyCost(t, iface reflect.Type) int {
-	size := t.Size()
-	if t.Kind() == reflect.Pointer {
-		size = 0
-		if t.Elem().Implements(iface) {
-			size = t.Elem().Size()
-		}
+	switch {
+	case t.Kind() != reflect.Pointer:
+		return valueCopyCost(t)
+	case t.Elem().Implements(iface):
+		return valueCopyCost(t.Elem())
 	}
-	return int(min(size>>10, maxVisits+1))
+	return 0
+}
+
+// valueCopyCost is the number of extra visits that copying a value of type
+// t costs: one for each KiB.
+func valueCopyCost(t reflect.Type) int {
+	return int(min(t.Size()>>10, maxVisits+1))
 }
 
 func (f *formatter) any(x any, depth int) {
@@ -301,22 +306,32 @@ func (f *formatter) value(v reflect.Value, depth int) {
 			iface = stringerType
 		}
 		if isErr || t.Implements(stringerType) {
-			if !f.b.takeN(copyCost(t, iface)) {
+			// Calling the method copies its receiver (see [copyCost]),
+			// and so does Interface, once, for a value reached through
+			// a pointer, a field or an element (an addressable one):
+			// charge both before either is made. The value is taken
+			// out once, and only its interface is passed on.
+			cost := copyCost(t, iface)
+			if v.CanAddr() {
+				cost += valueCopyCost(t)
+			}
+			if !f.b.takeN(cost) {
 				f.mask()
 				return
 			}
+			x := v.Interface()
 			// An error that wraps others may write their messages too,
 			// and a wrapped error may be shared many times over: call
 			// its Error method only if the errors it wraps, counted
 			// once per path, fit in the budget (see [formatter.wraps]).
-			if isErr && isWrapper(t) && !f.wraps(v.Interface().(error), depth) {
+			if isErr && isWrapper(t) && !f.wraps(x.(error), depth) {
 				f.mask()
 				return
 			}
 			if isErr {
-				f.method(v.Interface().(error).Error)
+				f.method(x.(error).Error)
 			} else {
-				f.method(v.Interface().(fmt.Stringer).String)
+				f.method(x.(fmt.Stringer).String)
 			}
 			return
 		}
@@ -634,6 +649,16 @@ func (f *formatter) wraps(err error, depth int) bool {
 		type wrapped struct {
 			errs []error
 			ok   bool // false if Unwrap panicked
+		}
+		// Unwrap, like Error, copies a value receiver: a large error
+		// value reached on many paths is copied once per path. Charge
+		// it before the call.
+		unwrapIface := unwrapType
+		if t.Implements(unwrapAllType) {
+			unwrapIface = unwrapAllType
+		}
+		if !f.b.takeN(copyCost(t, unwrapIface)) {
+			return false
 		}
 		w := guard(func() wrapped {
 			switch u := e.(type) {
