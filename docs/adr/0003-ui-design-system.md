@@ -30,7 +30,8 @@ Constraints:
    - **React** (current stable) with **TypeScript** in strict mode.
    - **shadcn/ui** as the source of component code. Components are copied into `@waft/ui` and owned by us; we do not depend on the shadcn package at runtime. Radix primitives come in through shadcn.
    - **Tailwind CSS v4**, with the tokens exposed as Tailwind theme variables. No other styling system.
-   - **Vercel AI SDK UI** (`ai` and `@ai-sdk/react`) for streaming chat and agent output (for example the MCP and workflow assistant panels). It is used only in `apps/web` and in `@waft/patterns`, never in `@waft/tokens` or `@waft/ui`, so the primitives stay free of AI-specific code.
+   - **Vercel UI SDK** (`@ui-sdk/core` and `@ui-sdk/react`) for the headless interaction behaviour: keyboard navigation, focus management, selection, dismissal, popups, drag and drop, and the ARIA they need. It ships behaviour, not styled components, so shadcn supplies the look. It is used only in `@waft/ui`; `@waft/patterns` and `apps/web` use our primitives, never the UI SDK directly. It is in beta (`0.1.0-beta.1`, Apache-2.0), so versions are pinned exactly and upgrades go through their own pull request.
+   - It is not the Vercel AI SDK. Streaming output from agents and workflows is handled by the `api` client, and no AI-specific package is part of the design system.
    - **Storybook** for every `@waft/ui` and `@waft/patterns` component, with the theme switcher as a toolbar control.
    - **Vitest** for unit tests and **Playwright** for end-to-end tests and screenshots.
 
@@ -64,6 +65,8 @@ Constraints:
 
 ## Alternatives considered
 
+- **shadcn and Radix alone, without the UI SDK.** Simpler and stable, but we would write the keyboard and focus behaviour for every composite component ourselves. Kept as the fallback described in the consequences.
+- **Waiting for a stable UI SDK release before starting.** Phase 1 (tokens) does not depend on it, so the decision can be revisited before phase 2 without blocking foundations.
 - **A component library such as Mantine or MUI.** Faster to start, but its theming and density model would fight the token rules above, and we would not own the code.
 - **Using the Grafana plugin UI kit for the web app.** It ties the product to Grafana's design and to its plugin runtime.
 - **Putting the UI in its own repository.** It would separate the UI from the API changes it depends on; the monorepo keeps them in one review.
@@ -72,6 +75,6 @@ Constraints:
 
 - Visual consistency and accessibility are checked by tooling (lint, axe, snapshots), not only by review.
 - Every component carries three artefacts (story, test, token usage), so adding one costs more up front.
-- The Vercel AI SDK coupling is limited to two packages, so replacing it later is contained.
+- The UI SDK is beta. Pinned versions and a Storybook and Playwright run on every upgrade limit the risk. If it stalls or changes its API, its behaviour can be replaced by Radix primitives, which shadcn already builds on, without changing the public component APIs.
 - CI gains a `web` job (install, lint, typecheck, test, Storybook build, Playwright smoke) and a layer check for `web/`.
 - The design principles and page specs are living documents; changing a principle needs a new ADR that supersedes this one.

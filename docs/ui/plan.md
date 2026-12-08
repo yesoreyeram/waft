@@ -5,7 +5,7 @@ Decisions: [ADR 0003](../adr/0003-ui-design-system.md). Each phase is a set of p
 ## Phase 0: foundations (this ADR)
 
 - ADR 0003 accepted; `docs/ui/` created with this plan.
-- Pick the exact versions of React, Tailwind, Storybook, Playwright and the AI SDK, and record them in `web/README.md`.
+- Pick the exact versions of React, Tailwind, Storybook, Playwright and `@ui-sdk/react` / `@ui-sdk/core` (beta, pinned), and record them in `web/README.md`.
 
 ## Phase 1: tokens and theme
 
@@ -17,7 +17,7 @@ Decisions: [ADR 0003](../adr/0003-ui-design-system.md). Each phase is a set of p
 
 ## Phase 2: primitives
 
-- `@waft/ui`: button, input, select, checkbox, switch, tabs, dialog, popover, tooltip, menu, toast, badge, card, separator, skeleton, from shadcn.
+- `@waft/ui`: button, input, select, checkbox, switch, tabs, dialog, popover, tooltip, menu, toast, badge, card, separator, skeleton. Styling from shadcn; keyboard and focus behaviour from `@ui-sdk/react` for the composite components (select, menu, tabs, popover, dialog).
 - Each with stories (all states, both themes), axe tests, keyboard tests, visual snapshots.
 - Screenshots: each primitive's story grid in both themes.
 
@@ -35,7 +35,7 @@ Decisions: [ADR 0003](../adr/0003-ui-design-system.md). Each phase is a set of p
 
 ## Phase 5: application
 
-- `apps/web` shell, routing, the `api` client (#44) and streaming panels using the Vercel AI SDK.
+- `apps/web` shell, routing, the `api` client (#44) and streaming panels fed by the `api` client's streams.
 - Page specs in `docs/ui/pages/` before each page is built.
 - Playwright end-to-end tests with screenshots attached to the pull request.
 
