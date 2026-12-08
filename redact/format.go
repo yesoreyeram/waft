@@ -254,6 +254,13 @@ func (f *formatter) pop() { f.path = f.path[:len(f.path)-1] }
 // panics or does not fit. The result is checked against the text limit
 // and the budget before it is read at all: a method may return the same
 // long string each time it is called, at no cost to itself.
+//
+// The password of every URL in the result, "scheme://user:pass@host", is
+// replaced by the mask before it is written (see [maskURLPasswords]): the
+// method is user code that may write a URL itself (an error that wraps a
+// *url.Error and writes its message, or a Stringer that writes a URL), so
+// its password is masked as the formatter masks that of a url.URL value,
+// whatever the rules.
 func (f *formatter) method(m func() string) {
 	s := guard(m, Mask)
 	switch {
@@ -264,8 +271,50 @@ func (f *formatter) method(m func() string) {
 		f.b.left -= textCost(len(s)) // it was read
 		f.mask()
 	default:
-		f.write(s)
+		// Checked against the limit again as it is written: a
+		// password shorter than the mask makes the text longer.
+		f.write(maskURLPasswords(s))
 	}
+}
+
+// maskURLPasswords returns s with the password of every URL userinfo in
+// it replaced by [Mask]: in each authority, the text after "://" up to
+// the next '/', '?', '#', space, quote or angle bracket, that holds an
+// '@', the text between the first ':' and the last '@'. A password that
+// is a mask already is kept, so the result is a fixed point. It reads s
+// once: an authority ends at the '/' of the next "://".
+func maskURLPasswords(s string) string {
+	meter(len(s))
+	var b strings.Builder
+	rest, done := s, 0
+	for {
+		i := strings.Index(rest, "://")
+		if i < 0 {
+			break
+		}
+		start := len(s) - len(rest) + i + 3 // the authority
+		auth := s[start:]
+		if end := strings.IndexAny(auth, "/?#\" \t\r\n'<>`"); end >= 0 {
+			auth = auth[:end]
+		}
+		rest = s[start+len(auth):]
+		at := strings.LastIndexByte(auth, '@')
+		if at < 0 {
+			continue
+		}
+		colon := strings.IndexByte(auth[:at], ':')
+		if colon < 0 || isMask(auth[colon+1:at]) {
+			continue
+		}
+		b.WriteString(s[done : start+colon+1])
+		b.WriteString(Mask)
+		done = start + at
+	}
+	if done == 0 {
+		return s
+	}
+	b.WriteString(s[done:])
+	return b.String()
 }
 
 // copyCost is the number of extra visits that calling a method of

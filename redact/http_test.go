@@ -522,3 +522,55 @@ func FuzzURLFields(f *testing.F) {
 		}
 	})
 }
+
+// urlStringer is a Stringer that writes a URL with its password.
+type urlStringer struct{}
+
+func (urlStringer) String() string { return "conn https://u:hunter2@example.com/db" }
+
+// TestMethodURLPasswordMasked checks that the password of a URL in the
+// text of an Error or String method is masked whatever the rules: an
+// error from outside the standard library that wraps a *url.Error writes
+// its message, URL and password, itself, where the formatter cannot mask
+// the url.URL it came from. Only the password is replaced; the rest of
+// the message, and the error, are kept.
+func TestMethodURLPasswordMasked(t *testing.T) {
+	ue := &url.Error{Op: "Get", URL: "https://u:hunter2@example.com/p", Err: errors.New("timeout")}
+	cases := map[string]struct {
+		v    any
+		want string
+	}{
+		"wrapped url error": {userWrapper{ue}, `user: Get "https://u:[redacted]@example.com/p": timeout`},
+		"wrapped twice":     {userWrapper{userWrapper{ue}}, `user: user: Get "https://u:[redacted]@example.com/p": timeout`},
+		"joined":            {userWrapper{errors.Join(ue, errors.New("x"))}, "user: Get \"https://u:[redacted]@example.com/p\": timeout\nx"},
+		"message":           {errors.New("dial postgres://app:hunter2@db:5432/app and ftp://a:b%40c@h/"), "dial postgres://app:[redacted]@db:5432/app and ftp://a:[redacted]@h/"},
+		"stringer":          {urlStringer{}, "conn https://u:[redacted]@example.com/db"},
+		"at in path":        {errors.New("see https://example.com/u:hunter2@x"), "see https://example.com/u:hunter2@x"},
+		"no password":       {errors.New("https://u@example.com/"), "https://u@example.com/"},
+	}
+	// Rules of ClassPII only: none of them matches a URL password.
+	for _, r := range []*Redactor{newDefault(t, WithClasses(ClassPII)), newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		for name, tt := range cases {
+			got := formatTest(tt.v)
+			if got != tt.want {
+				t.Errorf("%s: format = %q, want %q", name, got, tt.want)
+			}
+			a := r.Attr(slog.Any("e", tt.v)).Value.String()
+			if name != "at in path" && strings.Contains(a, "hunter2") {
+				t.Errorf("%s: Attr = %q", name, a)
+			}
+			if err, ok := tt.v.(error); ok {
+				once := r.Error(err)
+				if name != "at in path" && strings.Contains(once, "hunter2") {
+					t.Errorf("%s: Error = %q", name, once)
+				}
+				if twice := r.Error(errors.New(once)); twice != once {
+					t.Errorf("%s: Error not idempotent: %q, then %q", name, once, twice)
+				}
+			}
+		}
+	}
+	if got := maskURLPasswords("a://u:" + Mask + "@h b://v:[redacted:0123abcd]@h"); got != "a://u:"+Mask+"@h b://v:[redacted:0123abcd]@h" {
+		t.Errorf("masks masked again: %q", got)
+	}
+}

@@ -337,6 +337,20 @@ All notable changes to this module are documented here. The format follows
   replaced by the mask whatever the rules; the URL of a `*url.Error` too.
   `TestURLHandBuilt`, `TestFormattedURLPasswordMasked` and `FuzzURLFields`
   cover these paths.
+- The password of every URL in the text of an `Error` or `String` method
+  is masked by the formatter, whatever the rules. An error from outside
+  the standard library that wraps a `*url.Error` writes its message, URL
+  and password included, itself, so the formatter cannot mask the
+  `url.URL` it came from; with rules that match no URL password (only
+  `ClassPII`, say) the password was logged. Each authority after `://`
+  that holds an `@` now has the text between its first `:` and its last
+  `@` replaced by the plain mask (a mask already there is kept); the rest
+  of the message stays, so `dial postgres://app:[redacted]@db/app:
+  timeout` reads as before. Masking the whole message instead would have
+  changed that documented output. A password in such a message is now the
+  plain mask even with `WithHashKey`. `TestMethodURLPasswordMasked` pins
+  this: wrapped and doubly wrapped `*url.Error`, a join, plain messages,
+  a Stringer, an `@` in a path (kept) and a user with no password (kept).
 - A time is bounded by its zone name before its text is made. The zone
   name of `time.FixedZone` is the caller's, of any length, and a time's
   `String` method writes it: a sensitive `slog.Time` hashed with
