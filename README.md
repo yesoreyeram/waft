@@ -25,6 +25,79 @@ Modules are arranged in layers. A module may import only modules in lower layers
 | 4 Workflow engine | `workflow`, `engine`, `nodes`, `policy`, `actions`, `semantic` |
 | 5 State and interfaces | `store`, `api`, `mcp`, `sdk-go`, `cli`, `server`, `clients/grafana` |
 
+### End state
+
+Every folder has a `README.md`. A folder whose module is not built yet holds a short placeholder README with its purpose, scope, dependencies and tracking issue. The module's own README replaces it when the module lands. ✅ marks merged modules.
+
+```text
+waft/
+├── .github/            CI, issue and PR templates, Dependabot
+├── docs/               architecture, threat model, runbooks
+│   └── adr/            architecture decision records
+├── licenses/           Apache-2.0 and AGPL-3.0 texts
+├── scripts/            check.sh, modules.sh
+├── spec/               language-neutral formats
+│   ├── frame/          frame JSON wire format
+│   ├── manifest/       connector manifest schema
+│   └── workflow/       workflow schema and node catalogue
+├── tools/
+│   └── layercheck/     ✅ enforces layers.json
+│
+│   Layer 0: Foundation
+├── frame/              ✅ tabular data with nullable types and status
+│   └── arrow/          (layer 2) Apache Arrow conversion
+├── faults/             ✅ shared error model
+├── obs/                ✅ logs, traces and metrics
+├── redact/             secrets and PII removal
+├── config/             ✅ typed configuration
+├── testkit/            ✅ shared test helpers
+│
+│   Layer 1: Platform services
+├── secrets/            secret references, never values
+│   └── vault/          HashiCorp Vault backend
+├── netguard/           ✅ outbound network safety (SSRF)
+├── resilience/         retry, breaker, rate limit, bulkhead
+├── audit/              tamper-evident audit trail
+│
+│   Layer 2: Data access and processing
+├── httpx/              safe, observable HTTP client
+├── auth/               apply credentials to requests
+├── paginate/           safe pagination
+├── extract/            payloads to frames
+│   ├── jq/             jq extractor
+│   ├── jsonata/        JSONata extractor
+│   └── xml/            XPath and CSS selectors
+├── transform/          pure operations on frames
+├── join/               cross-source joins
+├── sqlsource/          read-only SQL into frames
+│
+│   Layer 3: Connector runtime
+├── manifest/           connector manifest in Go
+├── discover/           draft manifests from specs
+├── connector/          run a manifest operation into frames
+├── registry/           versioned, signed manifests
+│
+│   Layer 4: Workflow engine
+├── workflow/           workflow definitions
+├── engine/             execute plans
+├── nodes/              standard node library
+├── policy/             authorization and data policy
+├── actions/            safe writes with approvals
+├── semantic/           shared meaning across sources
+│
+│   Layer 5: State and interfaces
+├── store/              persistence interfaces
+│   ├── sqlite/         SQLite backend
+│   └── postgres/       PostgreSQL backend
+├── api/                HTTP/JSON API
+├── mcp/                MCP server for agents
+├── sdk-go/             typed Go client (Apache-2.0)
+├── cli/                the waft command
+├── server/             the deployable server
+└── clients/
+    └── grafana/        Grafana data source plugin
+```
+
 ## Development
 
 ```sh
