@@ -52,18 +52,15 @@ jobs:
     name: test (full size, no race)
     runs-on: ubuntu-latest
     steps:
-      # This repository uses SHA-256 object IDs, which actions/checkout cannot
-      # fetch. Clone the branch directly instead.
       - name: checkout
         env:
           REF: ${{ github.head_ref || github.ref_name }}
-          REPO: ${{ github.repository }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
-      - uses: actions/setup-go@v7
+      - uses: jdx/mise-action@v3
         with:
-          go-version: "1.27.x"
-          cache-dependency-path: "**/go.sum"
-      - run: scripts/check.sh test-full
+          cache: true
+      - run: mise run test:full   # the inputs that -race scales down
 
   vuln:
     name: govulncheck
