@@ -12,10 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GOTOOLCHAIN: local
-  STATICCHECK_VERSION: v0.8.2   # staticcheck 2026.2.2
-  GOVULNCHECK_VERSION: v1.10.0
+# Every job installs the toolchain from mise.toml (Go, staticcheck,
+# govulncheck at pinned versions) and runs the same mise tasks a developer
+# runs locally, so local and CI checks cannot drift.
 
 jobs:
   lint:
@@ -23,54 +22,46 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout cannot
-      # fetch. Clone the branch directly instead.
+      # fetch. Clone the branch directly instead; a fork PR's branch lives in
+      # the contributor's repository.
       - name: checkout
         env:
           REF: ${{ github.head_ref || github.ref_name }}
-          REPO: ${{ github.repository }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
-      - uses: actions/setup-go@v7
+      - uses: jdx/mise-action@v3
         with:
-          go-version: "1.27.x"
-          cache-dependency-path: "**/go.sum"
-      - run: go install honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}
-      - run: scripts/check.sh fmt
-      - run: scripts/check.sh vet
-      - run: scripts/check.sh staticcheck
-      - run: scripts/check.sh tidy
-      - run: scripts/check.sh layers
+          cache: true
+      - run: mise run lint
+      - name: go.work lists every module
+        run: |
+          mise run work:sync
+          git diff --exit-code go.work
 
   test:
     name: test (race)
     runs-on: ubuntu-latest
     steps:
-      # This repository uses SHA-256 object IDs, which actions/checkout cannot
-      # fetch. Clone the branch directly instead.
       - name: checkout
         env:
           REF: ${{ github.head_ref || github.ref_name }}
-          REPO: ${{ github.repository }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
-      - uses: actions/setup-go@v7
+      - uses: jdx/mise-action@v3
         with:
-          go-version: "1.27.x"
-          cache-dependency-path: "**/go.sum"
-      - run: scripts/check.sh test
+          cache: true
+      - run: mise run test
 
   vuln:
     name: govulncheck
     runs-on: ubuntu-latest
     steps:
-      # This repository uses SHA-256 object IDs, which actions/checkout cannot
-      # fetch. Clone the branch directly instead.
       - name: checkout
         env:
           REF: ${{ github.head_ref || github.ref_name }}
-          REPO: ${{ github.repository }}
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" .
-      - uses: actions/setup-go@v7
+      - uses: jdx/mise-action@v3
         with:
-          go-version: "1.27.x"
-          cache-dependency-path: "**/go.sum"
-      - run: go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
-      - run: scripts/check.sh vuln
+          cache: true
+      - run: mise run vuln

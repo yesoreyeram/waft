@@ -4,9 +4,9 @@
 #   mise tasks            # list the tasks
 #   mise run check        # what a pull request must pass
 #
-# The tasks are thin wrappers around scripts/, which CI also calls, so the
-# local and CI checks cannot drift apart. Keep versions here and in
-# .github/workflows/ci.yml in step.
+# CI (.github/workflows/ci.yml) installs this toolchain and runs these
+# tasks, so this file is the single place that pins tool versions. The tasks
+# wrap scripts/, which also work without mise.
 
 min_version = "2025.1.0"
 
