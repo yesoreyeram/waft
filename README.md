@@ -100,6 +100,19 @@ waft/
 
 ## Development
 
+The toolchain (Go and the lint tools, at pinned versions) and the common tasks are defined in [`mise.toml`](mise.toml):
+
+```sh
+mise install                  # Go 1.27.4, staticcheck, govulncheck
+mise run check                # lint, tests with -race, govulncheck: what a PR must pass
+mise run lint                 # fmt, vet, staticcheck, tidy, layers
+mise run fuzz redact 60s      # every fuzz target of one module
+mise run work:sync            # regenerate go.work after adding a module
+mise tasks                    # list every task
+```
+
+The tasks wrap [`scripts/`](scripts), which CI runs too, so the scripts also work without mise:
+
 ```sh
 scripts/check.sh all          # gofmt, vet, layer check, tests with -race
 scripts/check.sh staticcheck  # needs staticcheck on PATH
