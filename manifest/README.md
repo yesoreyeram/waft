@@ -1,6 +1,6 @@
 # `manifest`
 
-> **Status: planned, not implemented yet.** Layer 3 (Connector runtime). Tracked in [#33](https://github.com/yesoreyeram/waft/issues/33). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned, not implemented yet.** Layer 2 (Data access and processing); moved from layer 3 by [ADR 0002](../docs/adr/0002-sql-connectors.md). Tracked in [#33](https://github.com/yesoreyeram/waft/issues/33). This placeholder is replaced by the module's own README when it is implemented.
 
 Connector manifest spec in Go.
 
@@ -15,4 +15,4 @@ Connector manifest spec in Go.
 
 - **Module path:** `github.com/yesoreyeram/waft/manifest`
 - **Depends on:** `faults`, `config`, `go.yaml.in/yaml/v3`
-- **License:** AGPL-3.0
+- **License:** Apache-2.0

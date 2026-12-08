@@ -12,3 +12,4 @@ Architecture Decision Records. Each file records one decision: its context, the 
 ## Index
 
 - [0001](0001-workspace-modules-and-layers.md): Go workspace, one module per library, layers and licensing.
+- [0002](0002-sql-connectors.md): SQL connectors: `connector/sql`, named queries, secrets, `netguard` dialing and driver modules.

@@ -20,8 +20,8 @@ Modules are arranged in layers. A module may import only modules in lower layers
 | --- | --- |
 | 0 Foundation | `frame`, `faults`, `obs`, `redact`, `config`, `testkit` |
 | 1 Platform services | `secrets`, `netguard`, `resilience`, `audit` |
-| 2 Data access and processing | `httpx`, `auth`, `paginate`, `extract` (+ `jq`, `jsonata`, `xml`), `transform`, `join`, `sqlsource`, `frame/arrow` |
-| 3 Connector runtime | `manifest`, `discover`, `connector`, `registry` |
+| 2 Data access and processing | `httpx`, `auth`, `paginate`, `extract` (+ `jq`, `jsonata`, `xml`), `transform`, `join`, `sqlsource`, `frame/arrow`, `manifest` |
+| 3 Connector runtime | `discover`, `connector` (+ `sql` and its drivers), `registry` |
 | 4 Workflow engine | `workflow`, `engine`, `nodes`, `policy`, `actions`, `semantic` |
 | 5 State and interfaces | `store`, `api`, `mcp`, `sdk-go`, `cli`, `server`, `clients/grafana` |
 
@@ -70,11 +70,12 @@ waft/
 ├── transform/          pure operations on frames
 ├── join/               cross-source joins
 ├── sqlsource/          read-only SQL into frames
+├── manifest/           connector manifest in Go
 │
 │   Layer 3: Connector runtime
-├── manifest/           connector manifest in Go
 ├── discover/           draft manifests from specs
 ├── connector/          run a manifest operation into frames
+│   └── sql/            SQL connections from manifests (ADR 0002)
 ├── registry/           versioned, signed manifests
 │
 │   Layer 4: Workflow engine
