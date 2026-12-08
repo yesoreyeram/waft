@@ -4,4 +4,4 @@ Design documentation for the Waft web interface. Decisions are in [ADR 0003](../
 
 - [`plan.md`](plan.md): phased delivery plan and issues.
 - `design-principles.md`: the rules every component and page follows (added with phase 1).
-- `pages/`: one specification per route (added with each page).
+- [`pages/`](pages): one specification per route (added with each page).

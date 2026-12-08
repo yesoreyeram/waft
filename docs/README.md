@@ -5,6 +5,7 @@ Project documentation that is not tied to a single module. Each module documents
 ## Contents
 
 - [`adr/`](adr): Architecture Decision Records, one per significant decision.
+- [`ui/`](ui): web UI design-system plans and route specs.
 
 ## Planned ([#11](https://github.com/yesoreyeram/waft/issues/11))
 
