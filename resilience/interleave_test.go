@@ -227,8 +227,8 @@ func TestBudgetAdmissionFailsClosedUnderContention(t *testing.T) {
 	if err := budget.admitRequest(ctx, clock); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("admitRequest = %v", err)
 	}
-	if clock.reads != maxAdmitRounds {
-		t.Errorf("%d rounds, want %d", clock.reads, maxAdmitRounds)
+	if clock.reads != maxFreshRounds {
+		t.Errorf("%d rounds, want %d", clock.reads, maxFreshRounds)
 	}
 	if n := budget.Available(); n != 0 {
 		t.Errorf("Available = %d", n)

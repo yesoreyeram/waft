@@ -83,7 +83,11 @@ type RetryConfig struct {
 	// Rand is the jitter source. Default: the math/rand/v2 top-level
 	// functions. Pass rand.New(rand.NewPCG(seed1, seed2)) for reproducible
 	// delays. The policy serialises access to it, so it may be shared by
-	// concurrent calls; do not use it elsewhere at the same time.
+	// concurrent calls; do not use it elsewhere at the same time. As
+	// *rand.Rand is not safe for concurrent use, its Source runs under the
+	// policy's jitter lock (the only caller code this package runs under
+	// a lock, and that lock guards nothing else), so the Source must not
+	// call Retry with the same policy.
 	Rand *rand.Rand
 	// Hooks receive [Hooks.OnRetry] before each wait and [Hooks.OnReject]
 	// when the budget denies a retry.

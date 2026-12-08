@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -69,10 +68,13 @@ type KeyedLimiterConfig struct {
 // connector. Memory is bounded: at most MaxKeys keys are tracked, and keys
 // unused for IdleTimeout, with a full bucket, are forgotten.
 //
-// It is safe for concurrent use. Every clock read, key lookup, eviction and
-// token decision happen under one mutex, so the token buckets always see
-// time in order. The mutex is held only for a few map and token
-// bucket operations; waits and hooks run outside it.
+// It is safe for concurrent use. Every key lookup, eviction and token
+// decision happens under one mutex, and every Clock reading is clamped to
+// the newest time already used before it reaches a bucket, so the token
+// buckets always see time in order. The mutex is held only for a few map
+// and token bucket operations; no caller code (Clock, Context methods,
+// hooks) runs under it, so a Clock or Context that calls back into the
+// limiter cannot deadlock it.
 type KeyedLimiter struct {
 	name    string
 	limit   rate.Limit
@@ -83,7 +85,7 @@ type KeyedLimiter struct {
 	clock   Clock
 	hooks   Hooks
 
-	mu sync.Mutex
+	guard
 	// latest is the newest time the limiter has used. Every Clock reading
 	// is clamped to it (see observe) before it reaches a token bucket, so
 	// the buckets never see time go backwards (rate.Limiter would rewind
@@ -160,14 +162,17 @@ func (l *KeyedLimiter) Allow(key string) error {
 }
 
 // allow is the decision of Allow, made under l.mu: whether a token was
-// taken, or why not and the hint. The Clock is read first, before any
-// change, and the unlock is deferred, so a panicking Clock leaves the
-// limiter unchanged and unlocked. Hooks run in the caller, outside the
+// taken, or why not and the hint. The Clock is read before the lock, so a
+// panicking Clock leaves the limiter unchanged and unlocked. A reading
+// made stale by waiting for the lock is older than the true time, so it
+// can only refill a bucket less (stricter, never looser), and observe
+// clamps it to the newest time used. Hooks run in the caller, outside the
 // lock.
 func (l *KeyedLimiter) allow(key string) (d time.Duration, full, ok bool) {
+	t := l.clock.Now()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.observe(l.clock.Now())
+	defer l.unlock()
+	now := l.observe(t)
 	e, wait := l.lookup(key, now)
 	if e == nil {
 		return wait, true, false
@@ -200,18 +205,24 @@ func (l *KeyedLimiter) allow(key string) (d time.Duration, full, ok bool) {
 // returns nil with a done context, or once the Clock has reached ctx's
 // deadline.
 //
+// If ctx is found done by the check made together with the decision, Wait
+// returns the context error, never a [CodeRateLimited] rejection. No
+// Context method and no Clock call runs under the limiter's lock: ctx's
+// Done channel and deadline are read before it, ctx.Err() after it.
+//
 // If the Clock panics, the panic propagates; the limiter is left unlocked
 // and a token reserved for the wait is given back.
 func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dec, d, res, err := l.startWait(ctx, key)
+	v := viewOf(ctx)
+	dec, d, res, stop := l.startWait(v, key)
 	switch dec {
 	case waitGranted:
 		return nil
 	case waitStopped:
-		return err
+		return stop.err(ctx)
 	case waitFull:
 		return l.rejectFull(key, d)
 	case waitTooLong:
@@ -221,8 +232,8 @@ func (l *KeyedLimiter) Wait(ctx context.Context, key string) error {
 	// gives it back on every exit that neither granted nor cancelled it:
 	// a panic in the Clock.
 	defer res.release()
-	err = l.clock.Sleep(ctx, d)
-	granted, hint, err := res.finish(ctx, err)
+	err := l.clock.Sleep(ctx, d)
+	granted, hint, err := res.finish(ctx, v, err)
 	if granted {
 		return nil
 	}
@@ -240,42 +251,56 @@ const (
 	waitReserved                     // a token is reserved; wait d for it
 )
 
-// startWait is the first critical section of Wait, under l.mu with a
-// deferred unlock. The Clock is read first, before any change, so a
-// panicking Clock leaves the limiter unchanged and unlocked.
-func (l *KeyedLimiter) startWait(ctx context.Context, key string) (waitDecision, time.Duration, *waitReservation, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.observe(l.clock.Now())
+// startWait is the first critical section of Wait. ctx is known only
+// through v, taken before the lock; the Clock is read before the lock too,
+// by lockFresh when ctx has a deadline, so the reading compared with it is
+// never stale from waiting for the lock (if no fresh reading can be had,
+// Wait stops with the deadline: it fails closed). A panicking Clock leaves
+// the limiter unchanged and unlocked. The stop reason is turned into an
+// error by the caller, after unlocking.
+func (l *KeyedLimiter) startWait(v ctxView, key string) (waitDecision, time.Duration, *waitReservation, stopReason) {
+	var t time.Time
+	if v.hasDL {
+		var ok bool
+		if t, ok = l.lockFresh(l.clock.Now); !ok {
+			return waitStopped, 0, nil, stoppedDeadline
+		}
+	} else {
+		t = l.clock.Now()
+		l.mu.Lock()
+	}
+	defer l.unlock()
+	now := l.observe(t)
 	// ctx may have ended, or the Clock may have passed its deadline, while
 	// Wait waited for the lock or read the clock. Check before the lookup,
 	// which changes state (it may create or forget keys).
-	if err := contextStop(ctx, now, 0); err != nil {
-		return waitStopped, 0, nil, err
+	if r := v.stop(now, 0); r != notStopped {
+		return waitStopped, 0, nil, r
 	}
 	e, wait := l.lookup(key, now)
 	if e == nil {
-		return waitFull, wait, nil, nil
+		return waitFull, wait, nil, notStopped
 	}
 	// Check again immediately before any token is taken (AllowN or
-	// ReserveN below); nothing between here and there blocks.
-	if err := ctx.Err(); err != nil {
-		return waitStopped, 0, nil, err
+	// ReserveN below); nothing between here and there blocks or runs
+	// caller code, so ctx cannot be canceled by this call in between.
+	if v.closed() {
+		return waitStopped, 0, nil, stoppedDone
 	}
 	lim := e.limiter
 	if lim.AllowN(now, 1) {
-		return waitGranted, 0, nil, nil
+		return waitGranted, 0, nil, notStopped
 	}
 	d := l.delay(lim, now)
-	if dl, ok := ctx.Deadline(); d > l.maxWait || ok && dl.Sub(now) <= d {
-		return waitTooLong, d, nil, nil
+	if d > l.maxWait || v.hasDL && v.dl.Sub(now) <= d {
+		return waitTooLong, d, nil, notStopped
 	}
 	// The wait fits: reserve, in the same critical section as the check,
 	// so no other caller can change the bucket in between.
 	res := &waitReservation{l: l, key: key, e: e, r: lim.ReserveN(now, 1)}
 	d = res.r.DelayFrom(now)
 	res.due = now.Add(d)
-	return waitReserved, d, res, nil
+	return waitReserved, d, res, notStopped
 }
 
 // waitReservation is a token reserved by [KeyedLimiter.Wait] while it
@@ -291,25 +316,53 @@ type waitReservation struct {
 }
 
 // finish ends the wait, whose Sleep returned err: it grants the token, or
-// gives it back and returns the hint and the error to report. It locks
-// l.mu with a deferred unlock and reads the Clock before any change; if
-// the Clock panics, done stays false and the caller's deferred release
-// gives the token back.
-func (w *waitReservation) finish(ctx context.Context, err error) (bool, time.Duration, error) {
-	l := w.l
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.observe(l.clock.Now())
-	if err == nil {
-		// The wait finished, but ctx may have ended at the same moment, or
-		// the Clock may be past ctx's deadline: never grant the token then.
-		err = contextStop(ctx, now, 0)
-	}
-	if err == nil {
-		w.done = true
+// gives it back and returns the hint and the error to report. ctx is known
+// only through v under the lock; the Clock is read before the lock (by
+// lockFresh when ctx has a deadline: if no fresh reading can be had, the
+// token is not granted), and ctx.Err() is called after it. If the Clock
+// panics, done stays false and the caller's deferred release gives the
+// token back.
+func (w *waitReservation) finish(ctx context.Context, v ctxView, err error) (bool, time.Duration, error) {
+	granted, hint, stop := w.settle(v, err == nil)
+	if granted {
 		return true, 0, nil
 	}
-	return false, w.cancel(now), err
+	if err == nil {
+		err = stop.err(ctx)
+	}
+	return false, hint, err
+}
+
+// settle is the critical section of finish. slept reports whether the
+// wait ran its full length; if so, the token is granted unless ctx is
+// done or the Clock has reached its deadline.
+func (w *waitReservation) settle(v ctxView, slept bool) (bool, time.Duration, stopReason) {
+	l := w.l
+	var t time.Time
+	stop := stoppedDeadline
+	if slept && v.hasDL {
+		var ok bool
+		if t, ok = l.lockFresh(l.clock.Now); !ok {
+			// Fail closed: give the token back. release takes the lock and
+			// needs no clock.
+			w.release()
+			return false, 0, stoppedDeadline
+		}
+	} else {
+		t = l.clock.Now()
+		l.mu.Lock()
+	}
+	defer l.unlock()
+	now := l.observe(t)
+	if slept {
+		// The wait finished, but ctx may have ended at the same moment, or
+		// the Clock may be past ctx's deadline: never grant the token then.
+		if stop = v.stop(now, 0); stop == notStopped {
+			w.done = true
+			return true, 0, notStopped
+		}
+	}
+	return false, w.cancel(now), stop
 }
 
 // cancel gives the token back at now and returns the wait a new caller
@@ -350,7 +403,7 @@ func (w *waitReservation) release() {
 		return
 	}
 	w.l.mu.Lock()
-	defer w.l.mu.Unlock()
+	defer w.l.unlock()
 	w.cancel(w.e.lastUsed)
 }
 
@@ -481,6 +534,6 @@ func (l *KeyedLimiter) remove(el *list.Element) {
 // Len returns the number of keys tracked now.
 func (l *KeyedLimiter) Len() int {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	defer l.unlock()
 	return len(l.keys)
 }

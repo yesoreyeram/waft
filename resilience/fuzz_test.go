@@ -85,7 +85,7 @@ func FuzzBreaker(f *testing.F) {
 				b.mu.Lock()
 				wasOpen := b.state == StateOpen && fc.Now().Before(b.openUntil)
 				b.mu.Unlock()
-				p, _, err := b.admit(context.Background())
+				p, _, _, err := b.admit(context.Background())
 				if err == nil {
 					if wasOpen {
 						t.Fatalf("op %d: open breaker admitted a call", i)

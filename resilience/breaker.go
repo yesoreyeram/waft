@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"time"
 
 	"github.com/yesoreyeram/waft/faults"
@@ -158,7 +157,9 @@ type CircuitBreaker struct {
 	clock        Clock
 	hooks        Hooks
 
-	mu sync.Mutex
+	// guard is the breaker's lock. No caller code (Context methods, the
+	// Clock, hooks, IsFailure, methods of caller errors) runs under it.
+	guard
 	// latest is the newest time the breaker has used. Every time read from
 	// the Clock is clamped to it (see observe), so state changes and window
 	// updates never go back in time, whatever order the readings arrive in
@@ -240,7 +241,7 @@ func NewCircuitBreaker(cfg CircuitBreakerConfig) (*CircuitBreaker, error) {
 // [StateHalfOpen].
 func (b *CircuitBreaker) State() State {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	defer b.unlock()
 	return b.state
 }
 
@@ -250,10 +251,12 @@ func (b *CircuitBreaker) State() State {
 // While the breaker is open the error carries a retry-after hint (see
 // [RetryAfterOf]) equal to the time left before probes are let through.
 // Admission checks the context (its deadline by the breaker's Clock, then
-// ctx.Err()) under the breaker's lock, after reading the clock and before
-// any state change or probe reservation, so a stopped call takes no probe
-// slot, changes no state and fires no hook, even if ctx ended while it
-// waited for the lock. If ctx is done or past its deadline at admission,
+// its Done channel) under the breaker's lock, before any state change or
+// probe reservation, so a stopped call takes no probe slot, changes no
+// state and fires no hook, even if ctx ended while it waited for the lock.
+// No caller code runs under the lock: ctx's Done channel and deadline and
+// the Clock are read before it, ctx.Err() after it, so a Context or Clock
+// that calls back into the breaker (State) cannot deadlock it. If ctx is done or past its deadline at admission,
 // or after a hook called before fn (OnStateChange for the move to
 // half-open, which may also take time), Execute returns ctx.Err() (or
 // [context.DeadlineExceeded]) without calling fn and without counting the
@@ -283,14 +286,13 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 	if fn == nil {
 		return invalidConfig("circuit breaker: fn must not be nil")
 	}
-	p, events, err := b.admit(ctx)
+	p, events, stop, err := b.admit(ctx)
+	if stop != notStopped {
+		return stop.err(ctx)
+	}
 	if err != nil {
-		// A rejection (or a stop by ctx, which moved no state and leaves
-		// events empty). Report the state changes admission made first.
+		// A rejection. Report the state changes admission made first.
 		b.emit(events)
-		if !errors.Is(err, ErrCircuitOpen) {
-			return err
-		}
 		b.hooks.reject(Rejection{Name: b.name, Err: err})
 		return err
 	}
@@ -325,8 +327,8 @@ type admission struct {
 
 // finish records outcome o, reading the breaker's clock, and returns the
 // state changes to report. settled is set only once record has returned:
-// if the Clock panics in record (which reads it before any change, under a
-// deferred unlock), the call is still unsettled and release frees it.
+// if the Clock panics in record (which reads it before taking the lock),
+// the call is still unsettled and release frees it.
 func (p *admission) finish(o outcome) []StateChange {
 	events := p.b.record(p.ctx, p.gen, o, p.b.clock.Now)
 	p.settled = true
@@ -389,59 +391,98 @@ func (b *CircuitBreaker) classify(ctx context.Context, err error) outcome {
 }
 
 // admit decides whether a call may go through. It checks ctx (deadline by
-// the breaker's clock, read under the lock, then ctx.Err()) under the same
-// lock as the decision, before any state change or probe reservation, so
-// a call whose context ended while it waited for the lock or read the
-// clock changes nothing and returns the context error. Otherwise it
-// returns the admission, or a rejection, and the state changes to report.
-func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := b.observe(b.clock.Now())
-	if cerr := contextStop(ctx, now, 0); cerr != nil {
-		return nil, nil, cerr
+// the breaker's clock, then the Done channel) under the same lock as the
+// decision, before any state change or probe reservation, so a call whose
+// context ended while it waited for the lock or read the clock changes
+// nothing and gets a stop reason, which Execute turns into the context
+// error after unlocking. ctx's Done channel and deadline are read before
+// the lock, and so is the Clock: by lockFresh when ctx has a deadline, so
+// the reading compared with it is not stale from waiting for the lock (if
+// no fresh reading can be had, the call stops with the deadline: it fails
+// closed). Otherwise it returns the admission, or a rejection, and the
+// state changes to report.
+func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, stopReason, error) {
+	v := viewOf(ctx)
+	var t time.Time
+	if v.hasDL {
+		var ok bool
+		if t, ok = b.lockFresh(b.clock.Now); !ok {
+			return nil, nil, stoppedDeadline, nil
+		}
+	} else {
+		t = b.clock.Now()
+		b.mu.Lock()
+	}
+	defer b.unlock()
+	now := b.observe(t)
+	if r := v.stop(now, 0); r != notStopped {
+		return nil, nil, r, nil
 	}
 	var events []StateChange
 	if b.state == StateOpen {
 		if left := b.openUntil.Sub(now); left > 0 {
-			return nil, nil, WithRetryAfter(ErrCircuitOpen.WithDetail(
+			return nil, nil, notStopped, WithRetryAfter(ErrCircuitOpen.WithDetail(
 				fmt.Sprintf("circuit %q open for another %v", b.name, left)), left)
 		}
 		events = append(events, b.setState(StateHalfOpen, now))
 	}
 	if b.state == StateHalfOpen {
 		if b.admitted >= b.probes {
-			return nil, events, ErrCircuitOpen.WithDetail(
+			return nil, events, notStopped, ErrCircuitOpen.WithDetail(
 				fmt.Sprintf("circuit %q half-open, all %d probes in flight", b.name, b.probes))
 		}
 		b.admitted++
 	}
-	return &admission{b: b, ctx: ctx, gen: b.gen}, events, nil
+	return &admission{b: b, ctx: ctx, gen: b.gen}, events, notStopped, nil
 }
 
 // record applies the outcome of a call admitted in generation gen and
-// returns the state changes to report. It reads the time with clock only
-// for a counted outcome, before any change, under a deferred unlock, so a
-// panicking clock leaves the breaker unchanged and unlocked. An ignored
-// outcome needs no time.
+// returns the state changes to report. For a counted outcome it reads the
+// time with clock, and the context, before taking the lock; a panicking
+// clock leaves the breaker unchanged and unlocked. An ignored outcome
+// needs no time.
 //
-// record is the commit point of the outcome, so it re-checks cancellation
-// under the lock, after the clock read and every other user callback
-// (IsFailure, hooks) that ran since fn returned: a call whose context was
+// record is the commit point of the outcome: a call whose context was
 // canceled at any point before its outcome is committed is ignored, which
 // only frees its probe slot. A passed deadline is not a cancellation and
-// does not change the outcome.
+// does not change the outcome. Telling the two apart takes ctx.Err(),
+// which is caller code and so is never called under the lock. It is read
+// before the lock, after the clock and every other callback (IsFailure,
+// hooks) that ran since fn returned; under the lock, the Done channel
+// (read before, as for admission) is checked again, which catches a
+// context that ended in the short window after ctx.Err() was read, in
+// which no caller code runs. Such a late end is classified without
+// ctx.Err(): it is the deadline if the deadline has passed by the clock
+// reading, and a cancellation otherwise, so it is ignored. The only
+// ambiguity left is in that window: a deadline whose timer fires after the
+// clock was read (or by a clock behind real time) is taken for a
+// cancellation, which ignores one outcome that would have counted; it
+// never counts a cancellation.
 func (b *CircuitBreaker) record(ctx context.Context, gen uint64, o outcome, clock func() time.Time) []StateChange {
+	var (
+		t     time.Time
+		v     ctxView
+		ended bool // ctx.Err() was non-nil before the lock
+	)
+	if o != outcomeIgnore {
+		v = viewOf(ctx)
+		t = clock()
+		cerr := ctx.Err()
+		ended = cerr != nil
+		if errors.Is(cerr, context.Canceled) {
+			o = outcomeIgnore
+		}
+	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	defer b.unlock()
 	if gen != b.gen {
 		return nil
 	}
 	var now time.Time
 	if o != outcomeIgnore {
-		now = b.observe(clock())
-		if errors.Is(ctx.Err(), context.Canceled) {
-			o = outcomeIgnore
+		now = b.observe(t)
+		if !ended && v.closed() && !(v.hasDL && !v.dl.After(now)) {
+			o = outcomeIgnore // ended after ctx.Err() was read, before its deadline
 		}
 	}
 	if o == outcomeIgnore {
