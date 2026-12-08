@@ -340,13 +340,17 @@ func (w *waitReservation) settle(v ctxView, slept bool) (bool, time.Duration, st
 	l := w.l
 	var t time.Time
 	stop := stoppedDeadline
+	fresh := true
 	if slept && v.hasDL {
-		var ok bool
-		if t, ok = l.lockFresh(l.clock.Now); !ok {
-			// Fail closed: give the token back. release takes the lock and
-			// needs no clock.
-			w.release()
-			return false, 0, stoppedDeadline
+		if t, fresh = l.lockFresh(l.clock.Now); !fresh {
+			// No fresh reading: fail closed, never granting the token. It
+			// is given back below as of the last reading, like any other
+			// cancelled wait, and the hint is the bucket's delay after
+			// that, which may be non-zero: later reservations can keep the
+			// token from being refunded. A reading made stale by the
+			// contention is older than the true time, so the hint can only
+			// be longer than the true one, never shorter.
+			l.mu.Lock()
 		}
 	} else {
 		t = l.clock.Now()
@@ -354,7 +358,7 @@ func (w *waitReservation) settle(v ctxView, slept bool) (bool, time.Duration, st
 	}
 	defer l.unlock()
 	now := l.observe(t)
-	if slept {
+	if slept && fresh {
 		// The wait finished, but ctx may have ended at the same moment, or
 		// the Clock may be past ctx's deadline: never grant the token then.
 		if stop = v.stop(now, 0); stop == notStopped {

@@ -218,3 +218,53 @@ func TestLimiterDeadlineCallCancelsGivesContextError(t *testing.T) {
 		}
 	}
 }
+
+// When every freshness round of a wait's settlement is overtaken, Wait
+// fails closed, and the token is given back like any other cancelled
+// wait: the retry-after hint is the bucket's delay after that, not zero.
+// Rate 1, Burst 1: the burst token is taken at t0, then reservations are
+// due at +1s (A) and +2s (B). Settling A at +1s refunds nothing (B's
+// reservation depends on it), so a new caller waits 2s.
+func TestLimiterFailClosedSettleHintIsBucketDelay(t *testing.T) {
+	fc := newFakeClock()
+	c := &reentrantClock{fakeClock: fc}
+	l, err := NewKeyedLimiter(KeyedLimiterConfig{Rate: 1, Burst: 1, MaxWait: time.Minute, Clock: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Allow("k"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withDeadline(t)
+	v := viewOf(ctx)
+	decA, dA, resA, _ := l.startWait(v, "k")
+	decB, dB, _, _ := l.startWait(v, "k")
+	if decA != waitReserved || dA != time.Second || decB != waitReserved || dB != 2*time.Second {
+		t.Fatalf("reservations: A %v %v, B %v %v; want due at +1s and +2s", decA, dA, decB, dB)
+	}
+	fc.Advance(time.Second)
+	// Every clock reading is followed by another critical section, so no
+	// reading is fresh.
+	reads := 0
+	c.onCall = func() { reads++; l.Len() }
+	granted, hint, err := resA.finish(ctx, v, nil)
+	c.onCall = nil
+	if reads != maxFreshRounds {
+		t.Fatalf("%d clock reads, want %d overtaken rounds", reads, maxFreshRounds)
+	}
+	if granted || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("finish = %v, %v; want fail closed with DeadlineExceeded", granted, err)
+	}
+	l.mu.Lock()
+	want := l.delay(l.keys["k"].Value.(*limiterEntry).limiter, fc.Now())
+	l.unlock()
+	if want != 2*time.Second {
+		t.Fatalf("test bug: bucket delay %v, want 2s", want)
+	}
+	if hint != want {
+		t.Errorf("retry-after = %v, want the bucket delay %v", hint, want)
+	}
+	if err := l.Allow("k"); func() time.Duration { d, _ := RetryAfterOf(err); return d }() != want {
+		t.Errorf("Allow = %v, want a rejection with hint %v", err, want)
+	}
+}

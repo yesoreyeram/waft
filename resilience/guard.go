@@ -45,9 +45,10 @@ const maxFreshRounds = 64
 // reading and the decision is inherent to any check), without running the
 // Clock under the lock. A round that was overtaken ends its section and
 // starts again. If all maxFreshRounds rounds are overtaken, lockFresh
-// returns ok false without the lock: the caller must then fail closed, as
-// it cannot show that a deadline has not passed. If read panics, nothing
-// is locked.
+// returns the last reading with ok false and without the lock: the caller
+// must then fail closed, as it cannot show that a deadline has not
+// passed, but may use the reading for anything a stale (older) time is
+// safe for. If read panics, nothing is locked.
 func (g *guard) lockFresh(read func() time.Time) (now time.Time, ok bool) {
 	for range maxFreshRounds {
 		seq := g.seq.Load()
@@ -58,7 +59,7 @@ func (g *guard) lockFresh(read func() time.Time) (now time.Time, ok bool) {
 		}
 		g.unlock()
 	}
-	return time.Time{}, false
+	return now, false
 }
 
 // ctxView is what a critical section needs to know about a context, taken
