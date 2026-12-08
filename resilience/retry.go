@@ -200,9 +200,10 @@ func NewRetryPolicy(cfg RetryConfig) (*RetryPolicy, error) {
 // With a Budget, Retry records one request per call, before the first
 // attempt, and takes one token per retry. A call stopped by the context
 // (done, or its deadline passed by the policy's Clock) neither earns nor
-// spends budget: a request is deposited only if the context is live once
-// the budget's lock is held, and taken back if the context stops the call
-// before its first attempt; a retry token is given back if the context
+// spends budget: the request is deposited atomically with the final
+// context check before the first attempt, under the budget's lock, so the
+// deposit is never visible (or spendable) before the call has passed that
+// check; a retry token is given back if the context
 // stops the retry after the token was taken (during the budget decision,
 // the [Hooks.OnRetry] hook, the wait, or the check before the attempt), and
 // if a hook or the Clock panics before the retry's attempt starts.
@@ -305,10 +306,15 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 // the context check, so that check is the last thing before fn. Steps that
 // can block or call out (the shared budget's lock, the Clock) come first;
 // a context that ends during them is always seen. last is the previous
-// attempt's error, nil before the first attempt. Before the first attempt
-// it deposits the call's request in the budget, in a reservation that is
-// taken back on every exit but the attempt starting (a stop by the
-// context, or a panic in the Clock), so a stopped call earns nothing.
+// attempt's error, nil before the first attempt.
+//
+// Before the first attempt, the call's request is deposited in the budget.
+// The deposit is never provisional: it is published, under the budget's
+// lock, together with that final context check, so no other caller can
+// ever spend a deposit whose call then stops, and a stopped call earns
+// nothing. The clock is read before the lock (no user code runs under
+// it); the check under the lock compares the deadline with that reading,
+// then reads ctx.Err().
 func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error) error {
 	stop := func(reason string, cause error) error {
 		if last == nil {
@@ -317,20 +323,26 @@ func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error
 		return giveUp(ErrRetriesExhausted, last,
 			fmt.Sprintf("%s after %d attempts", reason, attempt-1), cause)
 	}
-	var deposit depositReservation
-	defer deposit.release()
-	if attempt == 1 && p.budget != nil {
-		// May block on the shared budget. Deposits only if, once its lock
-		// is held, the deadline (by the policy's clock) has not passed and
-		// ctx is not done.
-		deposit = p.budget.reserveRequest(func() bool { return contextStopNow(ctx, p.clock, 0) == nil })
-	}
 	// Never start an attempt after the deadline, read with the policy's
 	// clock, even if ctx is not done yet; contextStop checks ctx last.
-	if cause := contextStopNow(ctx, p.clock, 0); cause != nil {
+	var now time.Time
+	if _, ok := ctx.Deadline(); ok {
+		now = p.clock.Now()
+	}
+	var cause error
+	if attempt == 1 && p.budget != nil {
+		// May block on the shared budget's lock; the check runs once it
+		// is held, and the deposit is made only if it passes.
+		p.budget.recordRequestIf(func() bool {
+			cause = contextStop(ctx, now, 0)
+			return cause == nil
+		})
+	} else {
+		cause = contextStop(ctx, now, 0)
+	}
+	if cause != nil {
 		return stop("stopped by the context", cause)
 	}
-	deposit.commit()
 	return nil
 }
 

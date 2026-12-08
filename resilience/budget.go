@@ -148,45 +148,16 @@ func (b *RetryBudget) RecordRequest() {
 	b.balance = min(b.balance+b.deposit, b.capacity)
 }
 
-// depositReservation is a request deposited by [Retry] before its first
-// attempt. Unless committed (the attempt starts), release takes the
-// deposit back, so a call that stops first earns nothing. Tokens spent
-// meanwhile are not taken back, so the budget can only become stricter.
-type depositReservation struct {
-	b     *RetryBudget
-	units int64
-}
-
-// reserveRequest is RecordRequest for [Retry]: it deposits only if live
-// reports true once the lock is held, so a call abandoned while waiting
-// for the lock earns nothing. live reads the policy's Clock; it runs
-// before any change and the unlock is deferred, so a panicking Clock
-// leaves the budget unchanged and unlocked.
-func (b *RetryBudget) reserveRequest(live func() bool) depositReservation {
+// recordRequestIf is RecordRequest for [Retry]: under the lock, it calls
+// live (which runs no user code) and deposits only if it reports true. The
+// liveness check and the deposit are one atomic step, so a deposit is
+// visible to other callers only once its call has passed its final check.
+func (b *RetryBudget) recordRequestIf(live func() bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !live() {
-		return depositReservation{}
+	if live() {
+		b.balance = min(b.balance+b.deposit, b.capacity)
 	}
-	added := min(b.deposit, b.capacity-b.balance)
-	b.balance += added
-	return depositReservation{b: b, units: added}
-}
-
-func (r *depositReservation) commit() { r.units = 0 }
-
-func (r *depositReservation) release() {
-	if r.b == nil || r.units == 0 {
-		return
-	}
-	r.b.takeBack(r.units)
-	r.units = 0
-}
-
-func (b *RetryBudget) takeBack(units int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.balance -= min(units, b.balance)
 }
 
 // AllowRetry takes one token and reports whether a retry is allowed.
@@ -197,17 +168,20 @@ func (b *RetryBudget) AllowRetry() bool {
 
 // allowRetry is AllowRetry, reporting where the token came from.
 func (b *RetryBudget) allowRetry() retryToken {
+	// Read the clock before the lock, so no user code runs under it. The
+	// allowance ignores a reading older than one it has used, so readings
+	// that reach it out of order cannot credit time twice.
+	var now time.Time
+	if b.reserve != nil {
+		now = b.clock.Now()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.balance >= budgetScale {
 		b.balance -= budgetScale
 		return tokenBanked
 	}
-	// Read the clock and decide in one critical section, so the
-	// allowance sees time in order. The clock is read before the
-	// allowance changes and the unlock is deferred, so a panicking Clock
-	// leaves the budget unchanged and unlocked.
-	if b.reserve != nil && b.reserve.take(b.clock.Now()) {
+	if b.reserve != nil && b.reserve.take(now) {
 		return tokenReserve
 	}
 	return tokenNone

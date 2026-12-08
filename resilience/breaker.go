@@ -316,6 +316,7 @@ func (b *CircuitBreaker) Execute(ctx context.Context, fn func(ctx context.Contex
 // probe slot if any, until its outcome is recorded.
 type admission struct {
 	b        *CircuitBreaker
+	ctx      context.Context // the call's context
 	gen      uint64
 	ran      bool // fn was called
 	returned bool // fn returned (did not panic)
@@ -327,7 +328,7 @@ type admission struct {
 // if the Clock panics in record (which reads it before any change, under a
 // deferred unlock), the call is still unsettled and release frees it.
 func (p *admission) finish(o outcome) []StateChange {
-	events := p.b.record(p.gen, o, p.b.clock.Now)
+	events := p.b.record(p.ctx, p.gen, o, p.b.clock.Now)
 	p.settled = true
 	return events
 }
@@ -347,7 +348,7 @@ func (p *admission) release() {
 	if p.ran && !p.returned {
 		o = outcomeFailure
 	}
-	events := p.b.record(p.gen, o, p.b.nowOrZero)
+	events := p.b.record(p.ctx, p.gen, o, p.b.nowOrZero)
 	p.settled = true
 	p.b.emit(events)
 }
@@ -415,7 +416,7 @@ func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, 
 		}
 		b.admitted++
 	}
-	return &admission{b: b, gen: b.gen}, events, nil
+	return &admission{b: b, ctx: ctx, gen: b.gen}, events, nil
 }
 
 // record applies the outcome of a call admitted in generation gen and
@@ -423,11 +424,25 @@ func (b *CircuitBreaker) admit(ctx context.Context) (*admission, []StateChange, 
 // for a counted outcome, before any change, under a deferred unlock, so a
 // panicking clock leaves the breaker unchanged and unlocked. An ignored
 // outcome needs no time.
-func (b *CircuitBreaker) record(gen uint64, o outcome, clock func() time.Time) []StateChange {
+//
+// record is the commit point of the outcome, so it re-checks cancellation
+// under the lock, after the clock read and every other user callback
+// (IsFailure, hooks) that ran since fn returned: a call whose context was
+// canceled at any point before its outcome is committed is ignored, which
+// only frees its probe slot. A passed deadline is not a cancellation and
+// does not change the outcome.
+func (b *CircuitBreaker) record(ctx context.Context, gen uint64, o outcome, clock func() time.Time) []StateChange {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if gen != b.gen {
 		return nil
+	}
+	var now time.Time
+	if o != outcomeIgnore {
+		now = b.observe(clock())
+		if errors.Is(ctx.Err(), context.Canceled) {
+			o = outcomeIgnore
+		}
 	}
 	if o == outcomeIgnore {
 		if b.state == StateHalfOpen {
@@ -435,7 +450,6 @@ func (b *CircuitBreaker) record(gen uint64, o outcome, clock func() time.Time) [
 		}
 		return nil
 	}
-	now := b.observe(clock())
 	switch b.state {
 	case StateClosed:
 		if b.window != nil {

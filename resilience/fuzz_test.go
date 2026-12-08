@@ -100,7 +100,7 @@ func FuzzBreaker(f *testing.F) {
 				}
 				c := inflight[0]
 				inflight = inflight[1:]
-				b.record(c.gen, outcome(op%3), fc.Now)
+				b.record(context.Background(), c.gen, outcome(op%3), fc.Now)
 			case 5:
 				fc.Advance(time.Duration(op) * 10 * time.Millisecond)
 			}
