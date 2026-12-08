@@ -230,18 +230,10 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 	defer hold.release()
 	var last error
 	for attempt := 1; ; attempt++ {
-		// Derive the attempt context first. Deriving it runs ctx's own
-		// methods (Deadline, Done, Value), which are user code for a
-		// custom Context and may end it; the final liveness check, made
-		// together with the budget commit, must come after them.
-		actx, cancelAttempt := p.attemptContext(ctx)
-		if err := p.beforeAttempt(ctx, attempt, last); err != nil {
-			cancelAttempt()
+		started, err := p.runAttempt(ctx, attempt, last, &hold, fn)
+		if !started {
 			return err
 		}
-		hold.commit() // the attempt starts: the retry spent its token
-		// Nothing runs between beforeAttempt's final check and fn.
-		err := call(actx, cancelAttempt, fn)
 		if err == nil {
 			return nil
 		}
@@ -368,11 +360,27 @@ func (p *RetryPolicy) attemptContext(ctx context.Context) (context.Context, cont
 	return WithAttemptTimeout(ctx, p.attemptTimeout)
 }
 
-// call runs fn with the attempt context actx and releases it when fn
-// returns or panics.
-func call(actx context.Context, cancel context.CancelFunc, fn func(context.Context) error) error {
+// runAttempt derives the attempt context, runs the final check and, if
+// it passes, commits hold and calls fn. started reports whether fn was
+// called; if not, err is the stop error. The attempt context is released
+// by a defer taken where it is created, so it is released promptly when
+// fn returns and on every other exit, including a panic in the Clock
+// during the final check or in fn: it never stays attached to the parent
+// context.
+//
+// The context is derived first: deriving it runs ctx's own methods
+// (Deadline, Done, Value), which are user code for a custom Context and
+// may end it, and the final liveness check, made together with the
+// budget commit, must come after them. Nothing runs between that check
+// and fn.
+func (p *RetryPolicy) runAttempt(ctx context.Context, attempt int, last error, hold *budgetReservation, fn func(context.Context) error) (started bool, err error) {
+	actx, cancel := p.attemptContext(ctx)
 	defer cancel()
-	return fn(actx)
+	if err := p.beforeAttempt(ctx, attempt, last); err != nil {
+		return false, err
+	}
+	hold.commit() // the attempt starts: the retry spent its token
+	return true, fn(actx)
 }
 
 // nextDelay decides whether err may be retried after the given attempt and
