@@ -1,6 +1,6 @@
 # ADR 0002: SQL connectors
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
 
 ## Context
