@@ -24,10 +24,15 @@
     "join": 2,
     "sqlsource": 2,
     "frame/arrow": 2,
+    "manifest": 2,
 
-    "manifest": 3,
     "discover": 3,
     "connector": 3,
+    "connector/sql": 3,
+    "connector/sql/postgres": 3,
+    "connector/sql/mysql": 3,
+    "connector/sql/sqlite": 3,
+    "connector/sql/mssql": 3,
     "registry": 3,
 
     "workflow": 4,

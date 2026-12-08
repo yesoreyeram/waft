@@ -2,3 +2,4 @@ coverage.out
 *.test
 /bin/
 /.claude/worktrees/
+mise.local.toml

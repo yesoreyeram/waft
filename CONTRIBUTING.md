@@ -35,7 +35,7 @@ Thank you for helping. This guide is short on purpose: read it fully before your
 - Godoc on every exported identifier and at least one runnable `Example`.
 - Table-driven tests; `go test -race` passes; coverage at least 80% including error paths.
 - Fuzz tests for every parser or decoder.
-- `scripts/check.sh all` passes, plus `staticcheck` and `govulncheck`.
+- `mise run check` passes (or, without mise, `scripts/check.sh all` plus `staticcheck` and `govulncheck`).
 - No secrets in logs, spans, errors or fixtures.
 
 ## Pull requests
