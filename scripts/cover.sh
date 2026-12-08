@@ -10,5 +10,7 @@ module="${1:?usage: scripts/cover.sh <module-dir>}"
 cd "$module"
 profile="$(mktemp)"
 trap 'rm -f "$profile"' EXIT
-go test -count=1 -coverprofile="$profile" ./... >/dev/null
+# Keep the test output: on a failure it is the only diagnostic. On success,
+# go test prints one line per package, which is short.
+go test -count=1 -coverprofile="$profile" ./...
 go tool cover -func="$profile"
