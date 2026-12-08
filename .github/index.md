@@ -1,5 +1,7 @@
 # `.github`
 
+<!-- Named index.md, not README.md: GitHub would show .github/README.md as the repository homepage instead of the root README. -->
+
 GitHub configuration for the repository.
 
 - **`workflows/ci.yml`** is the CI pipeline. It runs lint (fmt, vet, staticcheck, tidy, layers), tests with `-race` and govulncheck, using [`scripts/check.sh`](../scripts/check.sh). Its steps match the local ones.

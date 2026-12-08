@@ -27,7 +27,7 @@ Modules are arranged in layers. A module may import only modules in lower layers
 
 ### End state
 
-Every folder has a `README.md`. A folder whose module is not built yet holds a short placeholder README with its purpose, scope, dependencies and tracking issue. The module's own README replaces it when the module lands. ✅ marks merged modules.
+Every folder has a `README.md` (except `.github`, which uses `index.md` so GitHub keeps the root README as the homepage). A folder whose module is not built yet holds a short placeholder README with its purpose, scope, dependencies and tracking issue. The module's own README replaces it when the module lands. ✅ marks merged modules.
 
 ```text
 waft/

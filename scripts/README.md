@@ -1,6 +1,6 @@
 # `scripts`
 
-Developer and CI scripts. CI runs the same scripts, so a green local run means a green CI run.
+Developer and CI scripts. CI runs the same scripts. To reproduce every CI job locally, run `check.sh all` plus the `staticcheck`, `tidy` and `vuln` steps: `all` leaves those three out.
 
 ## Scripts
 
@@ -12,7 +12,7 @@ Developer and CI scripts. CI runs the same scripts, so a green local run means a
   - `vuln`: govulncheck
   - `layers`: [`tools/layercheck`](../tools/layercheck)
   - `tidy`
-  - `all`: fmt, vet, layers and tests
+  - `all`: fmt, vet, layers and tests (not staticcheck, tidy or vuln)
 - **`modules.sh`** prints the directory of every module listed in `go.work`, one per line. The other scripts use it.
 
 ## Usage
