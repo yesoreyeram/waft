@@ -64,6 +64,11 @@ func NewBulkhead(cfg BulkheadConfig) (*Bulkhead, error) {
 // it returns an [ErrInvalidConfig] error. Otherwise it returns fn's error
 // unchanged. A Bulkhead has no Clock, so it checks only ctx itself, not
 // its deadline against a clock.
+//
+// The slot is freed on every exit once it is taken, including a panic in
+// ctx's methods (which are caller code) while the slot is held: the
+// release is deferred before the slot is acquired, and the slot is owned
+// by it from the moment it is taken.
 func (b *Bulkhead) Execute(ctx context.Context, fn func(ctx context.Context) error) error {
 	if fn == nil {
 		return invalidConfig("bulkhead: fn must not be nil")
@@ -71,11 +76,12 @@ func (b *Bulkhead) Execute(ctx context.Context, fn func(ctx context.Context) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := b.acquire(ctx); err != nil {
+	s := bulkheadSlot{b: b}
+	defer s.release()
+	if err := b.acquire(ctx, &s); err != nil {
 		b.hooks.reject(Rejection{Name: b.name, Err: err})
 		return err
 	}
-	defer func() { <-b.slots }()
 	if err := ctx.Err(); err != nil {
 		// Checked again after acquiring the slot, immediately before fn.
 		return err
@@ -83,9 +89,31 @@ func (b *Bulkhead) Execute(ctx context.Context, fn func(ctx context.Context) err
 	return fn(ctx)
 }
 
-func (b *Bulkhead) acquire(ctx context.Context) error {
+// bulkheadSlot is a slot of a Bulkhead, freed by release if it is held.
+type bulkheadSlot struct {
+	b    *Bulkhead
+	held bool
+}
+
+// take records that the slot was taken, so that release frees it. It is
+// called immediately after the send that takes the slot, before any
+// caller code.
+func (s *bulkheadSlot) take() { s.held = true }
+
+func (s *bulkheadSlot) release() {
+	if s.held {
+		s.held = false
+		<-s.b.slots
+	}
+}
+
+// acquire takes a slot into s, waiting in the queue if needed. Once it has
+// taken the slot, s owns it, so the caller's deferred release frees it
+// even if ctx.Err panics here.
+func (b *Bulkhead) acquire(ctx context.Context, s *bulkheadSlot) error {
 	select {
 	case b.slots <- struct{}{}:
+		s.take()
 		return nil
 	default:
 	}
@@ -94,14 +122,16 @@ func (b *Bulkhead) acquire(ctx context.Context) error {
 		return ErrBulkheadFull.WithDetail(fmt.Sprintf("bulkhead %q: all %d slots busy and queue of %d full", b.name, cap(b.slots), b.maxQueue))
 	}
 	defer b.waiting.Add(-1)
+	done := ctx.Done()
 	select {
 	case b.slots <- struct{}{}:
+		s.take()
 		if ctx.Err() == nil {
 			return nil
 		}
 		// Both cases were ready; do not run fn with a done context.
-		<-b.slots
-	case <-ctx.Done():
+		s.release()
+	case <-done:
 	}
 	return ErrBulkheadFull.WithDetail(fmt.Sprintf("bulkhead %q: context done while waiting", b.name)).WithCause(ctx.Err())
 }
