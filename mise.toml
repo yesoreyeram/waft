@@ -1,0 +1,80 @@
+# Toolchain and task runner for the Waft workspace. https://mise.jdx.dev
+#
+#   mise install          # Go and every tool below, at the pinned versions
+#   mise tasks            # list the tasks
+#   mise run check        # what a pull request must pass
+#
+# CI (.github/workflows/ci.yml) installs this toolchain and runs these
+# tasks, so this file is the single place that pins tool versions. The tasks
+# wrap scripts/, which also work without mise.
+
+min_version = "2025.1.0"
+
+[tools]
+go = "1.27.4"
+"go:honnef.co/go/tools/cmd/staticcheck" = "v0.8.2"   # staticcheck 2026.2.2
+"go:golang.org/x/vuln/cmd/govulncheck" = "v1.10.0"
+
+[env]
+# Use exactly the Go installed by mise; never download another toolchain.
+GOTOOLCHAIN = "local"
+
+# --- Checks (the same steps CI runs) ----------------------------------------
+
+[tasks.fmt]
+description = "Fail if any file needs gofmt"
+run = "scripts/check.sh fmt"
+
+[tasks."fmt:fix"]
+description = "Rewrite every module's files with gofmt"
+run = "gofmt -w $(scripts/modules.sh)"
+
+[tasks.vet]
+description = "go vet in every module"
+run = "scripts/check.sh vet"
+
+[tasks.staticcheck]
+description = "staticcheck in every module"
+run = "scripts/check.sh staticcheck"
+
+[tasks.tidy]
+description = "Fail if any go.mod or go.sum is not tidy"
+run = "scripts/check.sh tidy"
+
+[tasks.layers]
+description = "Enforce the layer rules in layers.json"
+run = "scripts/check.sh layers"
+
+[tasks.test]
+description = "Tests with -race and coverage in every module"
+run = "scripts/check.sh test"
+
+[tasks.vuln]
+description = "govulncheck in every module"
+run = "scripts/check.sh vuln"
+
+[tasks."work:check"]
+description = "Fail if go.work does not list every module (read-only)"
+run = "scripts/work-sync.sh --check"
+
+[tasks.lint]
+description = "fmt, vet, staticcheck, tidy, layers and work:check (the CI lint job)"
+depends = ["work:check", "fmt", "vet", "staticcheck", "tidy", "layers"]
+
+[tasks.check]
+description = "Everything a pull request must pass: lint, tests and govulncheck"
+depends = ["lint", "test", "vuln"]
+
+# --- Workflow helpers -------------------------------------------------------
+
+[tasks.fuzz]
+description = "Run every fuzz target of one module, each on its own: mise run fuzz <module> [time]"
+run = "scripts/fuzz.sh"
+
+[tasks."work:sync"]
+description = "Regenerate go.work from every go.mod in the repository, sorted"
+run = "scripts/work-sync.sh"
+
+[tasks.cover]
+description = "Coverage summary of one module: mise run cover <module>"
+run = "scripts/cover.sh"
