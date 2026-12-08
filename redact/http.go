@@ -137,6 +137,17 @@ func sortCost(n, maxLen, limit int) int {
 // its value, or the whole parameter if the key is malformed. The path is
 // kept as it is. URL returns "" if u is nil.
 //
+// URL redacts what the text of u means, not its fields as they are set:
+// it parses u's own String again first. A URL built by hand can hold, in
+// Opaque, Host or Path, text that String writes where a parser, or a
+// reader, finds a userinfo or a query: {Scheme: "https", Opaque:
+// "//u:pw@host/"} is written "https://u:pw@host/". Parsed again, that
+// userinfo and that query are redacted as any other. If the text does not
+// parse, the result is [Mask]. A URL whose opaque part (after "scheme:",
+// with no "//") holds an '@', which may be a userinfo that no parser
+// would split off, such as "https:u:pw@host", is written as its scheme
+// and the mask, "https:[redacted]".
+//
 // Query parameters are decoded as in a query string, where '+' means a
 // space; fragment parameters are decoded as in a path, where '+' is kept.
 //
@@ -160,7 +171,14 @@ func (r *Redactor) URL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
-	c := *u
+	p, ok := canonicalURL(u)
+	switch {
+	case !ok:
+		return Mask
+	case strings.Contains(p.Opaque, "@"):
+		return p.Scheme + ":" + Mask
+	}
+	c := *p
 	if c.User != nil {
 		pw, hasPw := c.User.Password()
 		name, pw, ok := r.userinfo(c.User.Username(), pw, hasPw)
@@ -189,6 +207,14 @@ func (r *Redactor) URL(u *url.URL) string {
 		s += "#" + fragment
 	}
 	return s
+}
+
+// canonicalURL returns the URL that the text of u stands for: u's String,
+// parsed again, so that text set by hand in Opaque, Host or Path is read
+// as what it is written as. It reports false if the text does not parse.
+func canonicalURL(u *url.URL) (*url.URL, bool) {
+	p, err := url.Parse(u.String())
+	return p, err == nil
 }
 
 // userinfo returns the redacted user name and password (if hasPw), and

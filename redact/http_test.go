@@ -1,6 +1,8 @@
 package redact
 
 import (
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -376,6 +378,147 @@ func FuzzURLIdempotent(f *testing.F) {
 		}
 		if twice := r.URL(back); twice != once {
 			t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", raw, once, twice)
+		}
+	})
+}
+
+// TestURLHandBuilt checks that URL redacts what the text of a URL means,
+// not its fields as set: String writes the Opaque of a URL built by hand
+// as it is, and its Host or Path where a parser finds a userinfo, so
+// {Scheme: "https", Opaque: "//u:hunter2@example.com/path"}, whose User is
+// nil, was written with the password. Every URL here is parsed again
+// before it is redacted, or masked.
+func TestURLHandBuilt(t *testing.T) {
+	r := newDefault(t)
+	pw := "%5Bredacted%5D"
+	for _, tt := range []struct {
+		u    *url.URL
+		want string
+	}{
+		{&url.URL{Scheme: "https", Opaque: "//u:hunter2@example.com/path"}, "https://u:" + pw + "@example.com/path"},
+		{&url.URL{Scheme: "https", Opaque: "//u:hunter2@example.com/p", RawQuery: "x=1", Fragment: "token=hunter2"},
+			"https://u:" + pw + "@example.com/p?x=1#token=[redacted]"},
+		{&url.URL{Scheme: "https", Opaque: "//example.com/p?token=hunter2"}, "https://example.com/p?token=[redacted]"},
+		{&url.URL{Scheme: "https", Opaque: "//example.com/p", RawQuery: "token=hunter2"}, "https://example.com/p?token=[redacted]"},
+		{&url.URL{Scheme: "https", Path: "u:hunter2@example.com"}, "https://u:" + pw + "@example.com"},
+		{&url.URL{Scheme: "https", Opaque: "u:hunter2@example.com"}, "https:" + Mask},
+		{&url.URL{Scheme: "mailto", Opaque: "alice@example.com"}, "mailto:" + Mask},
+		{&url.URL{Scheme: "https", Host: "u:hunter2@example.com"}, Mask},
+		{&url.URL{Scheme: "https", Host: "example.com", User: url.UserPassword("u", "hunter2")}, "https://u:" + pw + "@example.com"},
+		{&url.URL{Scheme: "urn", Opaque: "isbn:0451450523"}, "urn:isbn:0451450523"},
+	} {
+		got := r.URL(tt.u)
+		if strings.Contains(got, "hunter2") && !strings.Contains(tt.want, "hunter2") {
+			t.Errorf("URL(%q) = %q: password kept", tt.u, got)
+		}
+		if got != tt.want {
+			t.Errorf("URL(%q) = %q, want %q", tt.u, got, tt.want)
+		}
+		if got == Mask {
+			continue
+		}
+		back, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("URL(%q) = %q does not parse: %v", tt.u, got, err)
+		}
+		if again := r.URL(back); again != got {
+			t.Errorf("URL(%q) = %q, then %q", tt.u, got, again)
+		}
+	}
+}
+
+// TestFormattedURLPasswordMasked checks that a URL or a userinfo written
+// by the formatter, as a value, a pointer, through an unexported field or
+// as the URL of a *url.Error, never holds its password, whatever the
+// rules: their String methods write it, and the fields of a url.URL
+// value, written as fields, hold it. A rule set without ClassSecret, whose
+// rules match no password, shows it.
+func TestFormattedURLPasswordMasked(t *testing.T) {
+	u := &url.URL{Scheme: "https", Host: "example.com", User: url.UserPassword("u", "hunter2"), Path: "/p"}
+	opaque := &url.URL{Scheme: "https", Opaque: "//u:hunter2@example.com/path"}
+	type hidden struct{ u *url.URL }
+	type hiddenInfo struct{ u url.Userinfo }
+	cases := map[string]any{
+		"pointer":             u,
+		"value":               *u,
+		"opaque":              opaque,
+		"opaque value":        *opaque,
+		"host":                &url.URL{Scheme: "https", Host: "u:hunter2@example.com"},
+		"unexported":          hidden{u},
+		"userinfo":            u.User,
+		"userinfo value":      *u.User,
+		"unexported userinfo": hiddenInfo{*u.User},
+		"url error":           &url.Error{Op: "Get", URL: "https://u:hunter2@example.com/", Err: errors.New("x")},
+		"url error opaque":    &url.Error{Op: "Get", URL: "https:u:hunter2@example.com", Err: errors.New("x")},
+		"url error bad":       &url.Error{Op: "Get", URL: "https://u:hunter2@exa mple.com/\x01", Err: errors.New("x")},
+		"wrapped url error":   []error{&url.Error{Op: "Get", URL: "https://u:hunter2@example.com/", Err: errors.New("x")}},
+		"slice of urls":       []*url.URL{u, opaque},
+		"map of urls":         map[string]url.URL{"a": *u},
+	}
+	for _, r := range []*Redactor{newDefault(t), newDefault(t, WithClasses(ClassPII))} {
+		for name, v := range cases {
+			if got := formatTest(v); strings.Contains(got, "hunter2") {
+				t.Errorf("%s: format = %q", name, got)
+			}
+			if got := r.Attr(slog.Any("v", v)).Value.String(); strings.Contains(got, "hunter2") {
+				t.Errorf("%s: Attr = %q", name, got)
+			}
+		}
+	}
+	// Without a password, a URL is written as its String method writes
+	// it, and so is the URL of a *url.Error.
+	plain := &url.URL{Scheme: "https", Host: "example.com", User: url.User("u"), Path: "/p", RawQuery: "q=1"}
+	if got, want := formatTest(plain), plain.String(); got != want {
+		t.Errorf("format = %q, want %q", got, want)
+	}
+	if got, want := formatTest(u), "https://u:"+"%5Bredacted%5D"+"@example.com/p"; got != want {
+		t.Errorf("format = %q, want %q", got, want)
+	}
+	if got := formatTest((*url.URL)(nil)); got != "<nil>" {
+		t.Errorf("format(nil) = %q", got)
+	}
+}
+
+// FuzzURLFields checks URL and the formatter on URLs built from fields,
+// as by hand: the result never holds the password that the text of the
+// URL gives its userinfo, and URL's result, parsed, gives itself again.
+func FuzzURLFields(f *testing.F) {
+	f.Add("https", "//u:hunter2@example.com/path", "", "", "", "")
+	f.Add("https", "", "u:hunter2@example.com", "", "", "")
+	f.Add("https", "", "", "u:hunter2@example.com", "", "")
+	f.Add("https", "u:hunter2@example.com", "", "", "q=1", "")
+	f.Add("", "", "h", "//u:hunter2@x/", "", "f")
+	r := newDefault(f)
+	f.Fuzz(func(t *testing.T, scheme, opaque, host, path, query, fragment string) {
+		u := &url.URL{Scheme: scheme, Opaque: opaque, Host: host, Path: path, RawQuery: query, Fragment: fragment}
+		secret := func(s string) string {
+			p, err := url.Parse(s)
+			if err != nil || p.User == nil {
+				return ""
+			}
+			pw, _ := p.User.Password()
+			if pw == "" || strings.Contains(Mask, pw) || strings.Contains(scheme, pw) {
+				return ""
+			}
+			return pw
+		}
+		pw := secret(u.String())
+		once := r.URL(u)
+		if pw != "" && strings.Contains(once, pw) {
+			t.Fatalf("URL(%q) = %q holds the password %q", u, once, pw)
+		}
+		if got := formatTest(u); pw != "" && strings.Contains(got, pw) {
+			t.Fatalf("format(%q) = %q holds the password %q", u, got, pw)
+		}
+		if once == Mask {
+			return
+		}
+		back, err := url.Parse(once)
+		if err != nil {
+			t.Fatalf("URL(%q) = %q does not parse: %v", u, once, err)
+		}
+		if twice := r.URL(back); twice != once {
+			t.Fatalf("not idempotent for %q:\n once %q\ntwice %q", u, once, twice)
 		}
 	})
 }

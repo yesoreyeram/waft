@@ -157,6 +157,11 @@ does not record whether it was compiled as Perl or POSIX syntax, which differ
 in what `^`, `$` and `.` match, and the redactor needs to compile a second
 regexp from the same expression to search on after a match.
 
+`URL` redacts what the text of a URL says: a URL built by hand is
+parsed again from its own `String` first, so a userinfo or query that
+`Opaque`, `Host` or `Path` holds is found. A URL or `url.Userinfo` logged as
+a value is written with its password masked, whatever the rules.
+
 An error from `New` names a rule by its index and a reason from a fixed set
 (`ErrEmptyPattern`, `ErrInvalidPattern`, `ErrUnknownSyntax`,
 `ErrPatternGroups`, for `errors.Is`). It never holds a rule's `Pattern` or

@@ -34,7 +34,13 @@ var (
 	bigRatType    = reflect.TypeFor[*big.Rat]()
 	netIPType     = reflect.TypeFor[net.IP]()
 	timeType      = reflect.TypeFor[time.Time]()
-	timePtrType   = reflect.TypeFor[*time.Time]()
+	// URLs and their userinfo, whose String methods write the password
+	// (see [formatter.url]).
+	urlType         = reflect.TypeFor[url.URL]()
+	urlPtrType      = reflect.TypeFor[*url.URL]()
+	userinfoType    = reflect.TypeFor[url.Userinfo]()
+	userinfoPtrType = reflect.TypeFor[*url.Userinfo]()
+	timePtrType     = reflect.TypeFor[*time.Time]()
 	// joinErrorType is the type of the errors made by [errors.Join], whose
 	// Error method calls Error on every error it holds.
 	joinErrorType = reflect.TypeOf(errors.Join(errors.New("")))
@@ -296,6 +302,9 @@ func (f *formatter) value(v reflect.Value, depth int) {
 	if !f.enter(depth) {
 		return
 	}
+	if v.IsValid() && f.urlValue(v) {
+		return
+	}
 	if v.IsValid() && v.Kind() != reflect.Interface && v.CanInterface() {
 		// Check the type first: Interface allocates. An interface is
 		// looked into below, so that a nil one is not called.
@@ -532,12 +541,14 @@ func (f *formatter) wrapper(v reflect.Value, depth int) {
 		f.write(e.Syscall)
 		wrapped = e.Err
 	case *url.Error:
-		// As fmt.Sprintf("%s %q: %s", e.Op, e.URL, e.Err). A quoted
-		// byte takes at most 4 bytes.
+		// As fmt.Sprintf("%s %q: %s", e.Op, e.URL, e.Err), with the
+		// password in the URL masked (see [urlText]).
 		f.write(e.Op)
 		f.buf = append(f.buf, ' ')
-		if f.fits(4*len(e.URL) + 2) {
-			f.write(strconv.Quote(e.URL))
+		// A quoted byte takes at most 4 bytes, and the URL, written
+		// again with its password masked, at most 3 per byte.
+		if f.fits(4*(3*len(e.URL)+len(Mask)+16) + 2) {
+			f.write(strconv.Quote(urlText(e.URL)))
 		}
 		wrapped = e.Err
 	case *net.OpError:
@@ -1181,6 +1192,167 @@ func (f *formatter) slogValue(v slog.Value, depth int) {
 			f.write(v.String())
 		}
 	}
+}
+
+// urlValue writes v if it is a url.URL or url.Userinfo, or a pointer to
+// one, and reports whether it was. Their String methods, and their fields
+// written as fields, hold the password: they are written by
+// [formatter.url] and [formatter.userinfo] instead, whether v was reached
+// through exported fields or not. The values are read field by field, as
+// reflect allows for unexported ones, and anything not as expected is
+// masked.
+func (f *formatter) urlValue(v reflect.Value) bool {
+	switch v.Type() {
+	case urlPtrType, userinfoPtrType:
+		if v.IsNil() {
+			if v.Type() == urlPtrType {
+				f.write("<nil>")
+			} // a nil *url.Userinfo is written as ""
+			return true
+		}
+		v = v.Elem()
+	case urlType, userinfoType:
+	default:
+		return false
+	}
+	if v.Type() == userinfoType {
+		u, ok := userinfoOf(v)
+		if !ok {
+			f.mask()
+			return true
+		}
+		f.userinfo(u)
+		return true
+	}
+	var u url.URL
+	for _, name := range []string{"Scheme", "Opaque", "Host", "Path", "RawPath", "RawQuery", "Fragment", "RawFragment"} {
+		fv := v.FieldByName(name)
+		if fv.Kind() != reflect.String {
+			f.mask()
+			return true
+		}
+		reflect.ValueOf(&u).Elem().FieldByName(name).SetString(fv.String())
+	}
+	for _, name := range []string{"ForceQuery", "OmitHost"} {
+		fv := v.FieldByName(name)
+		if fv.Kind() != reflect.Bool {
+			f.mask()
+			return true
+		}
+		reflect.ValueOf(&u).Elem().FieldByName(name).SetBool(fv.Bool())
+	}
+	if user := v.FieldByName("User"); user.Type() != userinfoPtrType {
+		f.mask()
+		return true
+	} else if !user.IsNil() {
+		ui, ok := userinfoOf(user.Elem())
+		if !ok {
+			f.mask()
+			return true
+		}
+		u.User = ui
+	}
+	f.url(&u)
+	return true
+}
+
+// userinfoOf returns a copy of v, a url.Userinfo, read field by field;
+// false if its fields are not as expected.
+func userinfoOf(v reflect.Value) (*url.Userinfo, bool) {
+	name, pw, set := v.FieldByName("username"), v.FieldByName("password"), v.FieldByName("passwordSet")
+	if name.Kind() != reflect.String || pw.Kind() != reflect.String || set.Kind() != reflect.Bool {
+		return nil, false
+	}
+	if set.Bool() {
+		return url.UserPassword(name.String(), pw.String()), true
+	}
+	return url.User(name.String()), true
+}
+
+// url writes u as [Redactor.URL] reads it: its String, parsed again (see
+// [canonicalURL]), with the password of its userinfo replaced by the mask
+// whatever the rules, and an opaque part that holds an '@' replaced by the
+// mask; if the text does not parse, the mask. The formatter has no rules
+// to check a password with, and the text it writes is checked as a whole
+// after. The length of the text is bounded from u's fields, and checked
+// against the text limit and the budget, before any of it is made.
+func (f *formatter) url(u *url.URL) {
+	n := len(u.Scheme) + len(u.Opaque) + len(u.Host) + len(u.Path) + len(u.RawPath) +
+		len(u.RawQuery) + len(u.Fragment) + len(u.RawFragment)
+	if u.User != nil {
+		pw, _ := u.User.Password()
+		n += len(u.User.Username()) + len(pw)
+	}
+	// Each byte is escaped in at most 3, and a canonical form adds
+	// fewer than 16 bytes of punctuation.
+	if !f.fits(3*n + 16 + len(Mask)) {
+		return
+	}
+	p, ok := canonicalURL(u)
+	if !ok {
+		f.mask()
+		return
+	}
+	f.write(maskedURL(p))
+}
+
+// maskedURL returns the text of p, a parsed URL, with the password of its
+// userinfo replaced by the mask, or its scheme and the mask if its opaque
+// part holds an '@' (see [Redactor.URL]).
+func maskedURL(p *url.URL) string {
+	if strings.Contains(p.Opaque, "@") {
+		return p.Scheme + ":" + Mask
+	}
+	if p.User != nil {
+		if _, hasPw := p.User.Password(); hasPw {
+			c := *p
+			c.User = url.UserPassword(p.User.Username(), Mask)
+			return c.String()
+		}
+	}
+	return p.String()
+}
+
+// urlText returns s, the text of a URL held as a string (the URL of a
+// *url.Error), with the password of its userinfo replaced by the mask, as
+// [formatter.url] writes it. Text that holds no password is returned as
+// it is. Text that does not parse is the mask if it holds an '@', which
+// may end a userinfo, and as it is otherwise. The result is at most
+// 3*len(s)+len(Mask)+16 bytes: a byte is escaped in at most 3.
+func urlText(s string) string {
+	p, err := url.Parse(s)
+	switch {
+	case err != nil:
+		if strings.Contains(s, "@") {
+			return Mask
+		}
+		return s
+	case strings.Contains(p.Opaque, "@"):
+		return maskedURL(p)
+	case p.User == nil:
+		return s
+	}
+	if _, hasPw := p.User.Password(); !hasPw {
+		return s
+	}
+	return maskedURL(p)
+}
+
+// userinfo writes u as its String method does, "name:password", but with
+// the password replaced by the mask.
+func (f *formatter) userinfo(u *url.Userinfo) {
+	if u == nil {
+		return // as String writes a nil *url.Userinfo
+	}
+	name := u.Username()
+	if !f.fits(3*len(name) + 1 + 3*len(Mask)) {
+		return
+	}
+	if _, hasPw := u.Password(); hasPw {
+		f.write(url.UserPassword(name, Mask).String())
+		return
+	}
+	f.write(url.User(name).String())
 }
 
 // maxTimeLen bounds the text of a time.Time besides its zone name: the

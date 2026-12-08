@@ -320,6 +320,23 @@ All notable changes to this module are documented here. The format follows
   the value was reached through a pointer, field or element (`Interface`
   copies an addressable value). `TestLargeErrorReceiversCharged` counts
   the calls through `Error`, `Attr` and the handler.
+- A URL is redacted as its text reads, not as its fields are set, and no
+  URL or userinfo the package writes holds a password. `URL.String` writes
+  `Opaque` as it is, so `&url.URL{Scheme: "https", Opaque:
+  "//u:hunter2@example.com/path"}`, whose `User` is nil, came out of
+  `URL` with the password; so did a `Path` or `Host` that String writes
+  as a userinfo, and a query in `Opaque`. `URL` now parses the URL's own
+  text again before redacting it: that userinfo and query are redacted as
+  any other, text that does not parse is the mask, and an opaque part
+  that holds an `@` (`https:u:pw@host`, `mailto:a@b`) is written as the
+  scheme and the mask. The formatter, which called the `String` method
+  of a `*url.URL` or `*url.Userinfo` in an attribute and wrote a
+  `url.URL` value's fields, the `Userinfo` password among them, now
+  writes every `url.URL` and `url.Userinfo`, as a value or a pointer,
+  exported or not, parsed again in the same way, with the password
+  replaced by the mask whatever the rules; the URL of a `*url.Error` too.
+  `TestURLHandBuilt`, `TestFormattedURLPasswordMasked` and `FuzzURLFields`
+  cover these paths.
 - A time is bounded by its zone name before its text is made. The zone
   name of `time.FixedZone` is the caller's, of any length, and a time's
   `String` method writes it: a sensitive `slog.Time` hashed with
