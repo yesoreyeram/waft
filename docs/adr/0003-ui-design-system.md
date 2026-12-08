@@ -30,7 +30,7 @@ Constraints:
    - **React** (current stable) with **TypeScript** in strict mode.
    - **shadcn/ui** as the source of component code. Components are copied into `@waft/ui` and owned by us; we do not depend on the shadcn package at runtime. Radix primitives come in through shadcn.
    - **Tailwind CSS v4**, with the tokens exposed as Tailwind theme variables. No other styling system.
-   - **Vercel UI SDK** (`@ui-sdk/core` and `@ui-sdk/react`) for the headless interaction behaviour: keyboard navigation, focus management, selection, dismissal, popups, drag and drop, and the ARIA they need. It ships behaviour, not styled components, so shadcn supplies the look. It is used only in `@waft/ui`; `@waft/patterns` and `apps/web` use our primitives, never the UI SDK directly. It is in beta (`0.1.0-beta.1`, Apache-2.0), so versions are pinned exactly and upgrades go through their own pull request.
+   - **Vercel UI SDK** (`@ui-sdk/core` and `@ui-sdk/react`) for the headless interaction behaviour: keyboard navigation, focus management, selection, dismissal, popups, drag and drop, and the ARIA they need. It ships behaviour, not styled components, so shadcn supplies the look. Radix already provides most of the same behaviour for the components shadcn wraps, so the UI SDK's added value is not yet shown. It is adopted because the project asked for it, and phase 2 must demonstrate the gain against the Radix baseline before the dependency is kept. It is used only in `@waft/ui`; `@waft/patterns` and `apps/web` use our primitives, never the UI SDK directly. It is in beta (`0.1.0-beta.1`, Apache-2.0), so versions are pinned exactly and upgrades go through their own pull request.
    - It is not the Vercel AI SDK. Streaming output from agents and workflows is handled by the `api` client, and no AI-specific package is part of the design system.
    - **Storybook** for every `@waft/ui` and `@waft/patterns` component, with the theme switcher as a toolbar control.
    - **Vitest** for unit tests and **Playwright** for end-to-end tests and screenshots.
@@ -65,7 +65,7 @@ Constraints:
 
 ## Alternatives considered
 
-- **shadcn and Radix alone, without the UI SDK.** Simpler and stable, but we would write the keyboard and focus behaviour for every composite component ourselves. Kept as the fallback described in the consequences.
+- **shadcn and Radix alone, without the UI SDK.** Radix already supplies keyboard navigation, focus management and ARIA for the composite primitives shadcn wraps (select, tabs, dialog, menu, popover), and it is stable. This is the simpler option and the default if the UI SDK's benefit is not shown in phase 2. Keeping this option open is why the UI SDK is pinned and confined to `@waft/ui`.
 - **Waiting for a stable UI SDK release before starting.** Phase 1 (tokens) does not depend on it, so the decision can be revisited before phase 2 without blocking foundations.
 - **A component library such as Mantine or MUI.** Faster to start, but its theming and density model would fight the token rules above, and we would not own the code.
 - **Using the Grafana plugin UI kit for the web app.** It ties the product to Grafana's design and to its plugin runtime.
