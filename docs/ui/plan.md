@@ -41,4 +41,17 @@ Decisions: [ADR 0003](../adr/0003-ui-design-system.md). Each phase is a set of p
 
 ## Issues to open
 
-Each phase becomes an issue with the definition of done in [`CONTRIBUTING.md`](../../CONTRIBUTING.md), linked to epic #6.
+Each phase becomes an issue linked to epic #8 (Layer 5: state and interfaces). The web phases are not Go modules, so they use the web definition of done below instead of the Go one in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
+
+## Web definition of done
+
+Every web change (package or page) is complete when:
+
+- [ ] TypeScript strict, no `any` outside generated code; `pnpm typecheck` passes
+- [ ] ESLint and the token lint rule pass; no raw colour, spacing or arbitrary Tailwind value outside `@waft/tokens`
+- [ ] Each component has a Storybook story per state (default, hover, focus, disabled, error, loading) in both themes
+- [ ] Vitest unit tests; axe accessibility test; keyboard interaction test for interactive components
+- [ ] Visual snapshot for each story; screenshots in the PR description in both themes
+- [ ] Dependency tier check passes (ADR 0003 decision 1)
+- [ ] Storybook build and Playwright smoke test pass in CI
+- [ ] README or Storybook docs page updated; design rules followed (`docs/ui/design-principles.md`)
