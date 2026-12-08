@@ -41,7 +41,7 @@ Decisions: [ADR 0003](../adr/0003-ui-design-system.md). Each phase is a set of p
 
 ## Issues to open
 
-Each phase becomes an issue linked to epic #8 (Layer 5: state and interfaces). The web phases are not Go modules, so they use the web definition of done below instead of the Go one in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
+The web UI is its own epic, [#66](https://github.com/yesoreyeram/waft/issues/66), under the roadmap (#2), with one sub-issue per phase. It does not wait for the Go layers: phase 5 uses a typed mock until the API contract from #44 is published. The web phases are not Go modules, so they use the web definition of done below instead of the Go one in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 
 ## Web definition of done
 
