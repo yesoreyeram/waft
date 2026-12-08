@@ -211,10 +211,34 @@ type Redactor struct {
 	maskPasswords bool
 }
 
+// The reasons [New] gives for rejecting a pattern rule. Its error names the
+// rule by its index and wraps one of these, for [errors.Is]; it never holds
+// the rule's Pattern or Name, or the error of the regexp package, which
+// quotes the pattern: a rule that matches a literal credential, logged
+// when New fails, would leak it.
+var (
+	// ErrEmptyPattern: the Pattern is empty.
+	ErrEmptyPattern = errors.New("empty pattern")
+	// ErrInvalidPattern: the Pattern is not valid in its Syntax.
+	ErrInvalidPattern = errors.New("invalid pattern syntax")
+	// ErrUnknownSyntax: the Syntax is neither SyntaxPerl nor SyntaxPOSIX.
+	ErrUnknownSyntax = errors.New("unknown Syntax")
+	// ErrPatternGroups: the Pattern does not print back to an expression
+	// with the same capturing groups (see the search in turn), which
+	// regexp/syntax should not allow.
+	ErrPatternGroups = errors.New("pattern group count mismatch")
+)
+
 // New builds a Redactor from rules. It returns an error if a key rule has an
 // empty name, a pattern rule has an empty or invalid Pattern or an unknown
 // Syntax, the hash key is empty or no class is given to [WithClasses]. The
 // rules are copied, so later changes to them do not affect the Redactor.
+//
+// An error names a rule by its index in Rules.Keys or Rules.Patterns, with
+// a reason from a fixed set (for a pattern rule, one of [ErrEmptyPattern],
+// [ErrInvalidPattern], [ErrUnknownSyntax] and [ErrPatternGroups], which it
+// wraps). It holds no text of the rules: no Pattern and no Name, which may
+// hold the very secrets the rules are for.
 func New(rules Rules, opts ...Option) (*Redactor, error) {
 	var o options
 	for _, opt := range opts {
@@ -243,7 +267,7 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 		// found whatever the classes.
 		re, resume, err := compileRule(p)
 		if err != nil {
-			return nil, fmt.Errorf("redact: pattern rule %d (%q): %w", i, p.Name, err)
+			return nil, fmt.Errorf("redact: pattern rule %d: %w", i, err)
 		}
 		if keep(p.Class) {
 			r.patterns = append(r.patterns, p)
@@ -645,9 +669,12 @@ func (r *meteredReader) ReadRune() (rune, int, error) {
 // syntax, every flag explicit, so ^ in POSIX syntax prints as (?m:^)): a
 // POSIX pattern cannot be wrapped as text, and text such as an
 // unterminated \Q would swallow the closing parenthesis.
+//
+// The error is one of the reasons of [New], never the error of the regexp
+// package, which quotes the pattern.
 func compileRule(p PatternRule) (re, resume *regexp.Regexp, err error) {
 	if p.Pattern == "" {
-		return nil, nil, errors.New("empty pattern")
+		return nil, nil, ErrEmptyPattern
 	}
 	var flags syntax.Flags
 	switch p.Syntax {
@@ -658,21 +685,18 @@ func compileRule(p PatternRule) (re, resume *regexp.Regexp, err error) {
 		flags = syntax.POSIX
 		re, err = regexp.CompilePOSIX(p.Pattern)
 	default:
-		return nil, nil, fmt.Errorf("unknown syntax %d", p.Syntax)
+		return nil, nil, ErrUnknownSyntax
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, ErrInvalidPattern
 	}
 	tree, err := syntax.Parse(p.Pattern, flags)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, ErrInvalidPattern
 	}
 	resume, err = regexp.Compile("(?s:.)(" + tree.String() + ")")
-	if err != nil {
-		return nil, nil, err
-	}
-	if resume.NumSubexp() != re.NumSubexp()+1 {
-		return nil, nil, errors.New("pattern does not print back to the same groups")
+	if err != nil || resume.NumSubexp() != re.NumSubexp()+1 {
+		return nil, nil, ErrPatternGroups
 	}
 	if p.Longest || p.Syntax == SyntaxPOSIX {
 		re.Longest() // CompilePOSIX has set it already

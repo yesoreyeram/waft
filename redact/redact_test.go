@@ -283,7 +283,7 @@ func TestNewErrors(t *testing.T) {
 		want  string
 	}{
 		{"empty key", Rules{Keys: []KeyRule{{Name: "_-"}}}, nil, "key rule 0 has an empty name"},
-		{"empty pattern", Rules{Patterns: []PatternRule{{Name: "x"}}}, nil, `pattern rule 0 ("x"): empty pattern`},
+		{"empty pattern", Rules{Patterns: []PatternRule{{Name: "x"}}}, nil, `pattern rule 0: empty pattern`},
 		{"empty hash key", Rules{}, []Option{WithHashKey(nil)}, "hash key is empty"},
 		{"no classes", Rules{}, []Option{WithClasses()}, "at least one class"},
 	}
@@ -294,6 +294,69 @@ func TestNewErrors(t *testing.T) {
 				t.Fatalf("New() = %v, %v; want error containing %q", r, err, tt.want)
 			}
 		})
+	}
+}
+
+// TestNewErrorsHoldNoRuleText checks that no error from New holds the text
+// of a rule: neither its Pattern, which may match a literal credential,
+// nor its Name. The error of the regexp package quotes the pattern, and
+// New wrapped it with the rule's name, so a rule rejected at start-up
+// leaked both into the log that reported it. Each error names the rule
+// by its index and wraps a reason from a fixed set.
+func TestNewErrorsHoldNoRuleText(t *testing.T) {
+	const secret = "hunter2-s3cr3t"
+	name := "name-" + secret
+	tests := []struct {
+		name string
+		p    PatternRule
+		want error
+	}{
+		{"empty", PatternRule{Name: name}, ErrEmptyPattern},
+		{"perl", PatternRule{Name: name, Pattern: secret + "("}, ErrInvalidPattern},
+		{"perl repeat", PatternRule{Name: name, Pattern: secret + "**"}, ErrInvalidPattern},
+		{"perl class", PatternRule{Name: name, Pattern: "[" + secret}, ErrInvalidPattern},
+		{"perl escape", PatternRule{Name: name, Pattern: secret + `\x{zz}`}, ErrInvalidPattern},
+		{"perl utf-8", PatternRule{Name: name, Pattern: secret + "\xff"}, ErrInvalidPattern},
+		{"posix", PatternRule{Name: name, Pattern: "(?i)" + secret, Syntax: SyntaxPOSIX}, ErrInvalidPattern},
+		{"posix longest", PatternRule{Name: name, Pattern: secret + `\d(`, Syntax: SyntaxPOSIX, Longest: true}, ErrInvalidPattern},
+		{"syntax", PatternRule{Name: name, Pattern: secret, Syntax: 7}, ErrUnknownSyntax},
+		{"syntax negative", PatternRule{Name: name, Pattern: secret, Syntax: -1}, ErrUnknownSyntax},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// After a valid rule, so the index is not 0, and with
+			// classes that drop the rule: it is checked all the same.
+			rules := Rules{Patterns: []PatternRule{{Name: "ok", Pattern: "a"}, tt.p}}
+			for _, opts := range [][]Option{nil, {WithClasses(ClassPII)}} {
+				_, err := New(rules, opts...)
+				if err == nil {
+					t.Fatalf("New accepted %+v", tt.p)
+				}
+				if !errors.Is(err, tt.want) {
+					t.Errorf("error %q does not wrap %q", err, tt.want)
+				}
+				if !strings.Contains(err.Error(), "pattern rule 1: ") {
+					t.Errorf("error %q does not name rule 1", err)
+				}
+				for _, text := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
+					if strings.Contains(text, "hunter2") {
+						t.Errorf("error holds rule text: %q", text)
+					}
+				}
+				// Nothing it wraps holds it either.
+				for e := err; e != nil; e = errors.Unwrap(e) {
+					if strings.Contains(e.Error(), "hunter2") {
+						t.Errorf("wrapped %T holds rule text: %q", e, e)
+					}
+				}
+			}
+		})
+	}
+	// The other errors hold no caller text either.
+	for _, rules := range []Rules{{Keys: []KeyRule{{Name: "_-_"}}}} {
+		if _, err := New(rules); err == nil || strings.Contains(err.Error(), "_-_") {
+			t.Errorf("New(%+v) = %v", rules, err)
+		}
 	}
 }
 

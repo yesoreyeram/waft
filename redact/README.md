@@ -157,6 +157,12 @@ does not record whether it was compiled as Perl or POSIX syntax, which differ
 in what `^`, `$` and `.` match, and the redactor needs to compile a second
 regexp from the same expression to search on after a match.
 
+An error from `New` names a rule by its index and a reason from a fixed set
+(`ErrEmptyPattern`, `ErrInvalidPattern`, `ErrUnknownSyntax`,
+`ErrPatternGroups`, for `errors.Is`). It never holds a rule's `Pattern` or
+`Name`, or the regexp package's error, which quotes the pattern: a rule that
+matches a literal credential can be logged as rejected without leaking it.
+
 ## Cost
 
 Text with nothing to redact costs a few hundred nanoseconds per string: each

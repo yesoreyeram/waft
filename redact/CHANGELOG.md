@@ -320,6 +320,16 @@ All notable changes to this module are documented here. The format follows
   the value was reached through a pointer, field or element (`Interface`
   copies an addressable value). `TestLargeErrorReceiversCharged` counts
   the calls through `Error`, `Attr` and the handler.
+- Errors from `New` hold no text of the rules. A rejected pattern rule was
+  reported as `pattern rule 3 ("name"): ` and the error of the regexp
+  package, which quotes the pattern: a rule for a literal credential, such
+  as `hunter2(`, leaked it into the log that reported the failure, and so
+  did its unchecked `Name`. The error now names the rule by its index and
+  wraps one of `ErrEmptyPattern`, `ErrInvalidPattern`, `ErrUnknownSyntax`
+  and `ErrPatternGroups` (new, for `errors.Is`); the regexp error is not
+  wrapped. No other error or panic of the package interpolates caller
+  data. `TestNewErrorsHoldNoRuleText` covers every reason, through
+  `Error()`, `%+v`, `%#v` and every wrapped error.
 - The text of a standard library error that wraps others is counted from
   all of its fields, not from a list kept by hand. Before the `Error`
   method of a wrapper from outside the standard library is called, the
