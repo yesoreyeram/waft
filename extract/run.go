@@ -1,0 +1,519 @@
+package extract
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/yesoreyeram/waft/faults"
+	"github.com/yesoreyeram/waft/frame"
+)
+
+// vkind is the kind of a decoded value, before it is converted to a column
+// type.
+type vkind uint8
+
+const (
+	vMissing   vkind = iota // absent
+	vNull                   // JSON null
+	vText                   // text from a text format (CSV, regex, logfmt)
+	vBool                   // JSON boolean; s is "true" or "false"
+	vNumber                 // JSON number; s is its text
+	vString                 // JSON string
+	vComposite              // JSON object or array, in c
+)
+
+// value is one decoded value.
+type value struct {
+	kind vkind
+	s    string
+	c    any // *object or []any
+}
+
+// member is a key and its value in a record.
+type member struct {
+	key string
+	v   value
+}
+
+// source is one decoded record.
+type source interface {
+	// get returns the value at the column's path, or a missing value.
+	get(c *column) value
+	// members returns the record's top-level keys and values in order, or
+	// an error message (no payload text) if the record has none.
+	members() ([]member, string)
+}
+
+// kvSource is a record of a text format: keys and their text values.
+type kvSource struct {
+	keys  []string
+	vals  []value
+	index map[string]int
+}
+
+func (s kvSource) get(c *column) value {
+	if i, ok := s.index[c.path]; ok {
+		return s.vals[i]
+	}
+	return value{}
+}
+
+func (s kvSource) members() ([]member, string) {
+	m := make([]member, len(s.keys))
+	for i, k := range s.keys {
+		m[i] = member{k, s.vals[i]}
+	}
+	return m, ""
+}
+
+// record is one accepted record: its input row number (from 1) and its
+// values by column index; columns past len(vals) are missing.
+type record struct {
+	row  int
+	vals []value
+}
+
+func (r record) at(i int) value {
+	if i < len(r.vals) {
+		return r.vals[i]
+	}
+	return value{}
+}
+
+// run is the state of one Extract call.
+type run struct {
+	ctx   context.Context
+	x     *extractor
+	cols  []column
+	index map[string]int // inferred columns by key
+	recs  []record
+	row   int // records begun so far
+
+	skipped, firstSkipped int // lenient: malformed records
+	dropped               int // values in columns beyond MaxColumns
+	stop                  frame.Reason
+	stopped               bool
+}
+
+func (x *extractor) newRun(ctx context.Context) *run {
+	r := &run{ctx: ctx, x: x, cols: slices.Clone(x.cols)} // build sets inferred kinds
+	if x.cols == nil {
+		r.index = map[string]int{}
+	}
+	return r
+}
+
+// Extract implements [Extractor].
+func (x *extractor) Extract(ctx context.Context, rd io.Reader) (*frame.Frame, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r := x.newRun(ctx)
+	lr := &limitedReader{ctx: ctx, r: rd, n: x.limits.MaxBytes}
+	var err error
+	switch x.format {
+	case formatJSON:
+		err = r.readJSON(lr)
+	case formatNDJSON:
+		err = r.readNDJSON(lr)
+	case formatCSV:
+		err = r.readCSV(lr)
+	case formatRegex:
+		err = r.readRegex(lr)
+	default:
+		err = r.readLogfmt(lr)
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
+	if err != nil {
+		l := x.limits
+		switch {
+		case errors.Is(err, errByteLimit):
+			r.stopAt(frame.ReasonByteCap, fmt.Sprintf("payload byte limit %d reached", l.MaxBytes))
+		case errors.Is(err, errRowLimit):
+			r.stopAt(frame.ReasonRowCap, fmt.Sprintf("row limit %d reached", l.MaxRows))
+		case errors.Is(err, errLineLimit):
+			r.stopAt(ReasonLineCap, fmt.Sprintf("line limit %d bytes reached", l.MaxLineBytes))
+		case errors.Is(err, errDepthLimit):
+			r.stopAt(ReasonDepthCap, fmt.Sprintf("depth limit %d reached", l.MaxDepth))
+		default:
+			return nil, err
+		}
+	}
+	return r.build()
+}
+
+func (r *run) stopAt(code, msg string) {
+	r.stopped = true
+	r.stop = frame.Reason{Code: code, Message: msg}
+}
+
+// begin starts the next record. It returns errRowLimit when the frame is
+// full, since a further record exists.
+func (r *run) begin() error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if len(r.recs) >= r.x.limits.MaxRows {
+		return errRowLimit
+	}
+	r.row++
+	return nil
+}
+
+// malformed reports the current record as malformed: an error in strict
+// mode, a skipped record in lenient mode. msg must not hold payload text.
+func (r *run) malformed(msg string) error {
+	if r.x.mode == Strict {
+		return rowError(CodeSyntax, r.row, "", msg)
+	}
+	if r.skipped == 0 {
+		r.firstSkipped = r.row
+	}
+	r.skipped++
+	return nil
+}
+
+// declare adds inferred columns for keys known before any record (a CSV
+// header, regex groups), so a payload without records keeps its columns.
+func (r *run) declare(keys []string, origin func(string) string) {
+	if r.index == nil {
+		return
+	}
+	for _, k := range keys {
+		r.column(k, origin)
+	}
+}
+
+// column returns the index of the inferred column for key, adding it if
+// there is room, or -1.
+func (r *run) column(key string, origin func(string) string) int {
+	if i, ok := r.index[key]; ok {
+		return i
+	}
+	if len(r.cols) >= r.x.limits.MaxColumns {
+		return -1
+	}
+	r.index[key] = len(r.cols)
+	r.cols = append(r.cols, column{name: key, path: origin(key)})
+	return len(r.cols) - 1
+}
+
+func keyPath(k string) string { return k }
+
+func jsonKeyPath(k string) string { return formatPath([]segment{{key: k, index: -1}}) }
+
+// add accepts a record.
+func (r *run) add(src source) error {
+	rec := record{row: r.row}
+	if r.index == nil {
+		rec.vals = make([]value, len(r.cols))
+		for i := range r.cols {
+			rec.vals[i] = src.get(&r.cols[i])
+		}
+		r.recs = append(r.recs, rec)
+		return nil
+	}
+	ms, msg := src.members()
+	if msg != "" {
+		return r.malformed(msg)
+	}
+	origin := keyPath
+	if r.x.format == formatJSON || r.x.format == formatNDJSON {
+		origin = jsonKeyPath
+	}
+	for n, m := range ms {
+		if m.key == "" || !utf8.ValidString(m.key) {
+			return r.malformed(fmt.Sprintf("key %d is empty or not valid UTF-8", n+1))
+		}
+	}
+	for _, m := range ms {
+		i := r.column(m.key, origin)
+		if i < 0 {
+			r.dropped++
+			continue
+		}
+		for len(rec.vals) <= i {
+			rec.vals = append(rec.vals, value{})
+		}
+		rec.vals[i] = m.v
+	}
+	r.recs = append(r.recs, rec)
+	return nil
+}
+
+// build converts the records into a frame.
+func (r *run) build() (*frame.Frame, error) {
+	defs := make([]frame.FieldDef, len(r.cols))
+	for i := range r.cols {
+		c := &r.cols[i]
+		if c.kind == frame.KindInvalid {
+			t := r.infer(i)
+			c.kind, c.nullable = t.Kind, t.Nullable || c.nullable
+		}
+		defs[i] = frame.FieldDef{
+			Name: c.name,
+			Type: frame.Type{Kind: c.kind, Nullable: c.nullable},
+			Meta: frame.FieldMeta{Origin: c.path},
+		}
+	}
+	opts := []frame.Option{
+		frame.WithName(r.x.name),
+		frame.WithCapacity(len(r.recs)),
+		frame.WithLimits(frame.Limits{MaxBytes: r.x.limits.MaxFrameBytes}),
+	}
+	lenient := r.x.mode == Lenient
+	if lenient {
+		opts = append(opts, frame.Lenient())
+	}
+	b, err := frame.NewBuilder(defs, opts...)
+	if err != nil { // names were checked; unreachable in practice
+		return nil, faults.Wrap(err, faults.Invalid, CodeSyntax, publicMessage(CodeSyntax))
+	}
+	invalid := make([]int, len(r.cols))
+	vals := make([]any, len(r.cols))
+	for n, rec := range r.recs {
+		if n%1024 == 0 {
+			if err := r.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		for i := range r.cols {
+			c := &r.cols[i]
+			cell, ok := convert(c.kind, rec.at(i))
+			if !ok {
+				if !lenient {
+					return nil, rowError(CodeValueInvalid, rec.row, c.path, "value does not convert to "+c.kind.String())
+				}
+				invalid[i]++
+				cell = nil
+			}
+			if (cell == nil || cell == frame.Missing) && !c.nullable && !lenient {
+				return nil, rowError(CodeValueInvalid, rec.row, c.path, "no value for a non-nullable column")
+			}
+			vals[i] = cell
+		}
+		if err := b.AppendRow(vals...); err != nil {
+			if errors.Is(err, frame.ErrTruncated) {
+				break
+			}
+			// The frame refused a converted value (for example a JSON
+			// text with an unpaired surrogate escape).
+			if !lenient {
+				return nil, rowError(CodeValueInvalid, rec.row, "", "row does not fit the frame rules")
+			}
+			r.row = rec.row
+			_ = r.malformed("")
+		}
+	}
+
+	m := &b.Meta
+	partial := func(code, msg string, count int) {
+		m.Status = frame.Worse(m.Status, frame.StatusPartial)
+		m.Reasons = append(m.Reasons, frame.Reason{Code: code, Message: msg, Count: count})
+	}
+	if r.stopped {
+		m.Status = frame.Worse(m.Status, frame.StatusTruncated)
+		m.Reasons = append(m.Reasons, r.stop)
+	}
+	if r.dropped > 0 {
+		m.Status = frame.Worse(m.Status, frame.StatusTruncated)
+		m.Reasons = append(m.Reasons, frame.Reason{
+			Code:    ReasonColumnCap,
+			Message: fmt.Sprintf("values in columns beyond the limit of %d were dropped", r.x.limits.MaxColumns),
+			Count:   r.dropped,
+		})
+	}
+	if r.skipped > 0 {
+		partial(ReasonRecordSkipped, fmt.Sprintf("malformed records skipped, the first at row %d", r.firstSkipped), r.skipped)
+	}
+	for i, n := range invalid {
+		if n > 0 {
+			partial(ReasonValueInvalid, fmt.Sprintf("column %q: values that do not convert to %s stored as null", r.cols[i].name, r.cols[i].kind), n)
+		}
+	}
+	return b.Build()
+}
+
+// infer returns the type of inferred column i from its values.
+func (r *run) infer(i int) frame.Type {
+	var (
+		n                          [vComposite + 1]int
+		nulls, empty               bool
+		tBool, tInt, tFloat, tTime = true, true, true, true // every non-empty text is one
+		jInt, jFloat, jTime        = true, true, true       // every JSON number or string is one
+	)
+	for _, rec := range r.recs {
+		v := rec.at(i)
+		switch v.kind {
+		case vMissing, vNull:
+			nulls = true
+			continue
+		case vText:
+			if v.s == "" {
+				empty = true
+				continue
+			}
+			tBool = tBool && isBoolText(v.s)
+			tInt = tInt && isIntText(v.s)
+			tFloat = tFloat && isFloatText(v.s)
+			tTime = tTime && isTime(v.s)
+		case vNumber:
+			_, err := strconv.ParseInt(v.s, 10, 64)
+			jInt = jInt && err == nil
+			_, err = strconv.ParseFloat(v.s, 64)
+			jFloat = jFloat && err == nil
+		case vString:
+			jTime = jTime && isTime(v.s)
+		}
+		n[v.kind]++
+	}
+	kinds := 0
+	for _, c := range n {
+		if c > 0 {
+			kinds++
+		}
+	}
+	text := r.x.format != formatJSON && r.x.format != formatNDJSON
+	switch {
+	case n[vText] > 0:
+		k := frame.String
+		switch {
+		case tBool:
+			k = frame.Bool
+		case tInt:
+			k = frame.Int64
+		case tFloat:
+			k = frame.Float64
+		case tTime:
+			k = frame.Time
+		}
+		return frame.Type{Kind: k, Nullable: nulls || empty && k != frame.String}
+	case kinds == 0 && (text || empty):
+		return frame.Type{Kind: frame.String, Nullable: nulls}
+	case kinds == 0:
+		return frame.Type{Kind: frame.JSON, Nullable: nulls}
+	case kinds > 1:
+		return frame.Type{Kind: frame.JSON, Nullable: nulls}
+	case n[vBool] > 0:
+		return frame.Type{Kind: frame.Bool, Nullable: nulls}
+	case n[vNumber] > 0 && jInt:
+		return frame.Type{Kind: frame.Int64, Nullable: nulls}
+	case n[vNumber] > 0 && jFloat:
+		return frame.Type{Kind: frame.Float64, Nullable: nulls}
+	case n[vString] > 0 && jTime:
+		return frame.Type{Kind: frame.Time, Nullable: nulls}
+	case n[vString] > 0:
+		return frame.Type{Kind: frame.String, Nullable: nulls}
+	}
+	return frame.Type{Kind: frame.JSON, Nullable: nulls} // objects, arrays, numbers beyond float64
+}
+
+// isBoolText reports whether s is a boolean word strconv.ParseBool accepts
+// (not "1", "0", "t" or "f", which are more likely numbers or letters).
+func isBoolText(s string) bool {
+	switch s {
+	case "true", "TRUE", "True", "false", "FALSE", "False":
+		return true
+	}
+	return false
+}
+
+// isIntText reports whether s is a decimal int64 without leading zeros, so
+// identifiers such as "007" stay strings.
+func isIntText(s string) bool {
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil && !leadingZero(s)
+}
+
+// isFloatText reports whether s is a finite decimal number, without
+// leading zeros, made only of digits, signs, "." and exponents (so "NaN",
+// "Inf" and hexadecimal stay strings).
+func isFloatText(s string) bool {
+	if leadingZero(s) || strings.Trim(s, "0123456789+-.eE") != "" || strings.Trim(s, "+-.eE") == "" {
+		return false
+	}
+	_, err := strconv.ParseFloat(s, 64)
+	return err == nil
+}
+
+func leadingZero(s string) bool {
+	s = strings.TrimLeft(s, "+-")
+	return len(s) > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9'
+}
+
+func isTime(s string) bool {
+	_, err := time.Parse(time.RFC3339, s)
+	return err == nil
+}
+
+// convert converts v to a cell of kind k: a Go value of the kind, nil for
+// null or frame.Missing. ok is false if v does not convert. An empty text
+// is null in every kind except String.
+func convert(k frame.Kind, v value) (cell any, ok bool) {
+	switch {
+	case v.kind == vMissing:
+		return frame.Missing, true
+	case v.kind == vNull, v.kind == vText && v.s == "" && k != frame.String:
+		return nil, true
+	}
+	text := v.kind == vText || v.kind == vString
+	var err error
+	switch k {
+	case frame.Bool:
+		if v.kind == vBool || v.kind == vText {
+			cell, err = strconv.ParseBool(v.s)
+			return cell, err == nil
+		}
+	case frame.Int64:
+		if v.kind == vNumber || v.kind == vText {
+			cell, err = strconv.ParseInt(v.s, 10, 64)
+			return cell, err == nil
+		}
+	case frame.Float64:
+		if v.kind == vNumber || v.kind == vText {
+			cell, err = strconv.ParseFloat(v.s, 64)
+			return cell, err == nil
+		}
+	case frame.String:
+		if v.kind != vComposite {
+			return v.s, utf8.ValidString(v.s)
+		}
+	case frame.Time:
+		if text {
+			cell, err = time.Parse(time.RFC3339, v.s)
+			return cell, err == nil
+		}
+	case frame.Duration:
+		if text {
+			cell, err = time.ParseDuration(v.s)
+			return cell, err == nil
+		}
+		if v.kind == vNumber {
+			n, err := strconv.ParseInt(v.s, 10, 64)
+			return time.Duration(n), err == nil
+		}
+	case frame.Bytes:
+		if text {
+			cell, err = base64.StdEncoding.DecodeString(v.s)
+			return cell, err == nil
+		}
+	case frame.JSON:
+		if v.kind == vText {
+			ok := json.Valid([]byte(v.s)) && utf8.ValidString(v.s)
+			return json.RawMessage(v.s), ok
+		}
+		return json.RawMessage(appendJSON(nil, v)), true
+	}
+	return nil, false
+}

@@ -1,0 +1,416 @@
+package extract
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/yesoreyeram/waft/faults"
+)
+
+// object is a decoded JSON object that keeps its key order.
+type object struct {
+	keys  []string
+	vals  []any
+	index map[string]int // built once the object has more than smallObject keys
+}
+
+const smallObject = 16
+
+func (o *object) find(key string) (int, bool) {
+	if o.index != nil {
+		i, ok := o.index[key]
+		return i, ok
+	}
+	for i, k := range o.keys {
+		if k == key {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// add adds a member and reports false if key is a duplicate.
+func (o *object) add(key string, v any) bool {
+	if _, dup := o.find(key); dup {
+		return false
+	}
+	o.keys = append(o.keys, key)
+	o.vals = append(o.vals, v)
+	if o.index != nil {
+		o.index[key] = len(o.keys) - 1
+	} else if len(o.keys) > smallObject {
+		o.index = make(map[string]int, len(o.keys))
+		for i, k := range o.keys {
+			o.index[k] = i
+		}
+	}
+	return true
+}
+
+// jsonValue converts a decoded JSON value to a value.
+func jsonValue(v any) value {
+	switch x := v.(type) {
+	case nil:
+		return value{kind: vNull}
+	case bool:
+		if x {
+			return value{kind: vBool, s: "true"}
+		}
+		return value{kind: vBool, s: "false"}
+	case json.Number:
+		return value{kind: vNumber, s: string(x)}
+	case string:
+		return value{kind: vString, s: x}
+	}
+	return value{kind: vComposite, c: v}
+}
+
+// jsonSource is a record of a JSON format.
+type jsonSource struct{ v any }
+
+func (s jsonSource) get(c *column) value {
+	v := s.v
+	for _, seg := range c.segs {
+		switch x := v.(type) {
+		case *object:
+			i, ok := x.find(seg.key)
+			if seg.index >= 0 || !ok {
+				return value{}
+			}
+			v = x.vals[i]
+		case []any:
+			if seg.index < 0 || seg.index >= len(x) {
+				return value{}
+			}
+			v = x[seg.index]
+		default:
+			return value{}
+		}
+	}
+	return jsonValue(v)
+}
+
+func (s jsonSource) members() ([]member, string) {
+	o, ok := s.v.(*object)
+	if !ok {
+		return nil, "record is not an object"
+	}
+	m := make([]member, len(o.keys))
+	for i, k := range o.keys {
+		m[i] = member{k, jsonValue(o.vals[i])}
+	}
+	return m, ""
+}
+
+// appendJSON appends v as JSON text, keeping object key order.
+func appendJSON(b []byte, v value) []byte {
+	switch v.kind {
+	case vNull:
+		return append(b, "null"...)
+	case vBool, vNumber:
+		return append(b, v.s...)
+	case vString:
+		q, _ := json.Marshal(v.s) // a string always marshals
+		return append(b, q...)
+	}
+	switch x := v.c.(type) {
+	case *object:
+		b = append(b, '{')
+		for i, k := range x.keys {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = appendJSON(b, value{kind: vString, s: k})
+			b = append(b, ':')
+			b = appendJSON(b, jsonValue(x.vals[i]))
+		}
+		return append(b, '}')
+	case []any:
+		b = append(b, '[')
+		for i, e := range x {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = appendJSON(b, jsonValue(e))
+		}
+		return append(b, ']')
+	}
+	return append(b, "null"...)
+}
+
+// jsonReader decodes JSON values token by token, so it can stop at a depth
+// limit and stream the elements of a large array.
+type jsonReader struct {
+	dec      *json.Decoder
+	maxDepth int
+	dup      bool // a duplicate key was seen since the last reset
+}
+
+func newJSONReader(r io.Reader, maxDepth int) *jsonReader {
+	dec := json.NewDecoder(r)
+	dec.UseNumber()
+	return &jsonReader{dec: dec, maxDepth: maxDepth}
+}
+
+// value reads one value; depth is the nesting depth of its container.
+func (j *jsonReader) value(depth int) (any, error) {
+	tok, err := j.dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	return j.from(tok, depth)
+}
+
+// from finishes reading the value that starts with tok.
+func (j *jsonReader) from(tok json.Token, depth int) (any, error) {
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	depth++
+	if depth > j.maxDepth {
+		return nil, errDepthLimit
+	}
+	if d == '{' {
+		o := &object{}
+		for j.dec.More() {
+			kt, err := j.dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, _ := kt.(string) // json.Decoder only returns strings in key position
+			v, err := j.value(depth)
+			if err != nil {
+				return nil, err
+			}
+			if !o.add(key, v) {
+				j.dup = true
+			}
+		}
+		_, err := j.dec.Token() // }
+		return o, err
+	}
+	a := []any{}
+	for j.dec.More() {
+		v, err := j.value(depth)
+		if err != nil {
+			return nil, err
+		}
+		a = append(a, v)
+	}
+	_, err := j.dec.Token() // ]
+	return a, err
+}
+
+// skip reads and discards one value; depth is the nesting depth of its
+// container.
+func (j *jsonReader) skip(depth int) error {
+	for open := 0; ; {
+		tok, err := j.dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			open++
+			if depth+open > j.maxDepth {
+				return errDepthLimit
+			}
+		case json.Delim('}'), json.Delim(']'):
+			open--
+		}
+		if open == 0 {
+			return nil
+		}
+	}
+}
+
+// jsonError turns a decoding error into an extraction error. Limits, the
+// context and errors already classified pass through.
+func (r *run) jsonError(err error, offset int64) error {
+	var syn *json.SyntaxError
+	switch {
+	case errors.Is(err, errByteLimit), errors.Is(err, errDepthLimit), errors.Is(err, errRowLimit),
+		errors.Is(err, errLineLimit), r.ctx.Err() != nil:
+		return err
+	case errors.As(err, &syn):
+		return rowError(CodeSyntax, r.row, "", fmt.Sprintf("malformed JSON at byte %d", syn.Offset))
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return rowError(CodeSyntax, r.row, "", fmt.Sprintf("unexpected end of JSON at byte %d", offset))
+	}
+	if _, ok := faults.As(err); ok {
+		return err
+	}
+	return readError(err)
+}
+
+// readJSON reads one JSON document and the records at the root path.
+func (r *run) readJSON(rd io.Reader) error {
+	j := newJSONReader(rd, r.x.limits.MaxDepth)
+	found := false
+	if err := r.walk(j, r.x.root, 0, &found); err != nil {
+		return r.jsonError(err, j.dec.InputOffset())
+	}
+	if _, err := j.dec.Token(); err != io.EOF {
+		if err == nil {
+			return rowError(CodeSyntax, r.row, "", fmt.Sprintf("data after the JSON document at byte %d", j.dec.InputOffset()))
+		}
+		return r.jsonError(err, j.dec.InputOffset())
+	}
+	if !found {
+		return rowError(CodeValueInvalid, 0, formatPath(r.x.root), "root path not found")
+	}
+	return nil
+}
+
+// walk reads one value, descending into the root path segs. The value at
+// the end of the path is read as records; everything else is skipped.
+func (r *run) walk(j *jsonReader, segs []segment, depth int, found *bool) error {
+	if len(segs) == 0 && !*found {
+		*found = true
+		return r.records(j, depth)
+	}
+	if *found {
+		return j.skip(depth)
+	}
+	tok, err := j.dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil // a scalar on the path: not found
+	}
+	depth++
+	if depth > j.maxDepth {
+		return errDepthLimit
+	}
+	seg := segs[0]
+	for i := 0; j.dec.More(); i++ {
+		match := false
+		if d == '{' {
+			kt, err := j.dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := kt.(string)
+			match = seg.index < 0 && key == seg.key
+		} else {
+			match = seg.index == i
+		}
+		if match && !*found {
+			err = r.walk(j, segs[1:], depth, found)
+		} else {
+			err = j.skip(depth)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err = j.dec.Token() // } or ]
+	return err
+}
+
+// records reads the value at the root path: the elements of an array, or
+// one record.
+func (r *run) records(j *jsonReader, depth int) error {
+	tok, err := j.dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('[') {
+		if err := r.begin(); err != nil {
+			return err
+		}
+		v, err := j.from(tok, depth)
+		if err != nil {
+			return err
+		}
+		return r.jsonRecord(j, v)
+	}
+	if depth+1 > j.maxDepth {
+		return errDepthLimit
+	}
+	for j.dec.More() {
+		if err := r.begin(); err != nil {
+			return err
+		}
+		j.dup = false
+		v, err := j.value(depth + 1)
+		if err != nil {
+			return err
+		}
+		if err := r.jsonRecord(j, v); err != nil {
+			return err
+		}
+	}
+	_, err = j.dec.Token() // ]
+	return err
+}
+
+func (r *run) jsonRecord(j *jsonReader, v any) error {
+	if j.dup {
+		return r.malformed("duplicate key")
+	}
+	return r.add(jsonSource{v})
+}
+
+// readNDJSON reads one JSON value per line.
+func (r *run) readNDJSON(rd io.Reader) error {
+	lines := newLineReader(rd, r.x.limits.MaxLineBytes)
+	for {
+		line, err := lines.next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return lineError(err)
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		if err := r.begin(); err != nil {
+			return err
+		}
+		j := newJSONReader(bytes.NewReader(line), r.x.limits.MaxDepth)
+		v, err := j.value(0)
+		if err == nil {
+			_, err = j.dec.Token()
+			if err == nil {
+				err = r.malformed("data after the JSON value")
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			if err == io.EOF {
+				err = nil
+			}
+		}
+		switch {
+		case errors.Is(err, errDepthLimit):
+			return err
+		case err != nil:
+			if err := r.malformed("malformed JSON"); err != nil {
+				return err
+			}
+		default:
+			if err := r.jsonRecord(j, v); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// lineError passes limits and the context's error through and wraps the
+// reader's errors.
+func lineError(err error) error {
+	if errors.Is(err, errByteLimit) || errors.Is(err, errLineLimit) ||
+		errors.Is(err, errRowLimit) || errors.Is(err, errDepthLimit) {
+		return err
+	}
+	return readError(err)
+}
