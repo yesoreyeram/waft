@@ -71,6 +71,10 @@ type RetryConfig struct {
 	// [context.DeadlineExceeded] is retryable like any other retryable
 	// error. Only the caller's context being done (cancelled, or its
 	// deadline reached) stops the retries; an attempt timeout never does.
+	// The attempt context is derived just before the final liveness check
+	// of the attempt (so a cancellation inside the caller's Context
+	// methods is seen), so its timeout also counts that check, including
+	// any wait for a shared Budget's lock.
 	AttemptTimeout time.Duration
 	// Budget, if not nil, limits retries across all calls that share it.
 	Budget *RetryBudget
@@ -226,13 +230,18 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 	defer hold.release()
 	var last error
 	for attempt := 1; ; attempt++ {
+		// Derive the attempt context first. Deriving it runs ctx's own
+		// methods (Deadline, Done, Value), which are user code for a
+		// custom Context and may end it; the final liveness check, made
+		// together with the budget commit, must come after them.
+		actx, cancelAttempt := p.attemptContext(ctx)
 		if err := p.beforeAttempt(ctx, attempt, last); err != nil {
+			cancelAttempt()
 			return err
 		}
 		hold.commit() // the attempt starts: the retry spent its token
-		// Nothing between beforeAttempt's final ctx check and fn can block
-		// or call out: p.call only derives the attempt context.
-		err := p.call(ctx, fn)
+		// Nothing runs between beforeAttempt's final check and fn.
+		err := call(actx, cancelAttempt, fn)
 		if err == nil {
 			return nil
 		}
@@ -350,12 +359,18 @@ func withContextErr(err, cerr error) error {
 	return errors.Join(err, cerr)
 }
 
-// call runs fn with the per-attempt timeout, if any.
-func (p *RetryPolicy) call(ctx context.Context, fn func(context.Context) error) error {
+// attemptContext returns the context of one attempt: ctx with the
+// per-attempt timeout, if any, and the function that releases it.
+func (p *RetryPolicy) attemptContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if p.attemptTimeout <= 0 {
-		return fn(ctx)
+		return ctx, func() {}
 	}
-	actx, cancel := WithAttemptTimeout(ctx, p.attemptTimeout)
+	return WithAttemptTimeout(ctx, p.attemptTimeout)
+}
+
+// call runs fn with the attempt context actx and releases it when fn
+// returns or panics.
+func call(actx context.Context, cancel context.CancelFunc, fn func(context.Context) error) error {
 	defer cancel()
 	return fn(actx)
 }
