@@ -161,6 +161,100 @@ func TestBudgetDepositInvisibleUntilAttemptStarts(t *testing.T) {
 	}
 }
 
+// readSignalClock is a fakeClock that reports its first Now call.
+type readSignalClock struct {
+	*fakeClock
+	once sync.Once
+	read chan struct{}
+}
+
+func (c *readSignalClock) Now() time.Time {
+	t := c.fakeClock.Now()
+	c.once.Do(func() { close(c.read) })
+	return t
+}
+
+// Copilot's scenario: A reads the clock for its final check, then waits
+// for the budget's lock while another caller holds it, and meanwhile the
+// clock passes A's deadline (ctx itself is not done). A must not use the
+// stale reading: no deposit, and fn is not called.
+func TestBudgetAdmissionStaleClockAfterContention(t *testing.T) {
+	budget, err := NewRetryBudget(RetryBudgetConfig{Ratio: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := &readSignalClock{fakeClock: newFakeClock(), read: make(chan struct{})}
+	p, _ := newTestPolicy(t, RetryConfig{Clock: clock, Budget: budget})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+
+	release := holdBudgetLock(budget) // B is in a critical section
+	calls := 0
+	done := make(chan error, 1)
+	go func() { done <- Retry(ctx, p, func(context.Context) error { calls++; return nil }) }()
+	select {
+	case <-clock.read: // A has its reading; it now waits for the lock
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("A never read the clock")
+	}
+	clock.Advance(2 * time.Hour) // past A's deadline, while B holds the lock
+	release()
+
+	err = <-done
+	if calls != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Retry = %v after %d calls; want DeadlineExceeded and no call", err, calls)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("test bug: ctx ended in real time")
+	}
+	if n := budget.Available(); n != 0 {
+		t.Errorf("Available = %d: A deposited on a stale reading", n)
+	}
+}
+
+// Under contention that never lets a reading through, admission fails
+// closed: nothing is deposited.
+func TestBudgetAdmissionFailsClosedUnderContention(t *testing.T) {
+	budget, err := NewRetryBudget(RetryBudgetConfig{Ratio: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every clock read is followed by another caller's critical section.
+	clock := &contendingClock{budget: budget, now: time.Now()}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	if err := budget.admitRequest(ctx, clock); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("admitRequest = %v", err)
+	}
+	if clock.reads != maxAdmitRounds {
+		t.Errorf("%d rounds, want %d", clock.reads, maxAdmitRounds)
+	}
+	if n := budget.Available(); n != 0 {
+		t.Errorf("Available = %d", n)
+	}
+	// Without contention, the next call is admitted at once.
+	if err := budget.admitRequest(ctx, newFakeClock()); err != nil || budget.Available() != 1 {
+		t.Fatalf("admitRequest = %v, Available %d", err, budget.Available())
+	}
+}
+
+// contendingClock runs another caller's critical section on the budget
+// after every reading.
+type contendingClock struct {
+	budget *RetryBudget
+	now    time.Time
+	reads  int
+}
+
+func (c *contendingClock) Now() time.Time {
+	c.reads++
+	_ = c.budget.Available()
+	return c.now
+}
+
+func (c *contendingClock) Sleep(ctx context.Context, d time.Duration) error { return ctx.Err() }
+
 // A call canceled inside the policy clock read of its final check deposits
 // nothing.
 func TestRetryCanceledInsideFinalCheckDepositsNothing(t *testing.T) {

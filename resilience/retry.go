@@ -313,8 +313,8 @@ func Retry(ctx context.Context, p *RetryPolicy, fn func(ctx context.Context) err
 // lock, together with that final context check, so no other caller can
 // ever spend a deposit whose call then stops, and a stopped call earns
 // nothing. The clock is read before the lock (no user code runs under
-// it); the check under the lock compares the deadline with that reading,
-// then reads ctx.Err().
+// it), and a reading taken before another caller's critical section is
+// never used (see [RetryBudget.admitRequest]).
 func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error) error {
 	stop := func(reason string, cause error) error {
 		if last == nil {
@@ -325,20 +325,14 @@ func (p *RetryPolicy) beforeAttempt(ctx context.Context, attempt int, last error
 	}
 	// Never start an attempt after the deadline, read with the policy's
 	// clock, even if ctx is not done yet; contextStop checks ctx last.
-	var now time.Time
-	if _, ok := ctx.Deadline(); ok {
-		now = p.clock.Now()
-	}
 	var cause error
 	if attempt == 1 && p.budget != nil {
 		// May block on the shared budget's lock; the check runs once it
-		// is held, and the deposit is made only if it passes.
-		p.budget.recordRequestIf(func() bool {
-			cause = contextStop(ctx, now, 0)
-			return cause == nil
-		})
+		// is held, on a clock reading no other critical section preceded,
+		// and the deposit is made only if it passes.
+		cause = p.budget.admitRequest(ctx, p.clock)
 	} else {
-		cause = contextStop(ctx, now, 0)
+		cause = contextStopNow(ctx, p.clock, 0)
 	}
 	if cause != nil {
 		return stop("stopped by the context", cause)
