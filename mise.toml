@@ -53,9 +53,13 @@ run = "scripts/check.sh test"
 description = "govulncheck in every module"
 run = "scripts/check.sh vuln"
 
+[tasks."work:check"]
+description = "Fail if go.work does not list every module (read-only)"
+run = "scripts/work-sync.sh --check"
+
 [tasks.lint]
-description = "fmt, vet, staticcheck, tidy and layers (the CI lint job)"
-depends = ["fmt", "vet", "staticcheck", "tidy", "layers"]
+description = "fmt, vet, staticcheck, tidy, layers and work:check (the CI lint job)"
+depends = ["work:check", "fmt", "vet", "staticcheck", "tidy", "layers"]
 
 [tasks.check]
 description = "Everything a pull request must pass: lint, tests and govulncheck"
