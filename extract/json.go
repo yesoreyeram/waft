@@ -234,11 +234,14 @@ func (j *jsonReader) skip(depth int) error {
 func (r *run) jsonError(err error, offset int64) error {
 	var syn *json.SyntaxError
 	var rf readFailure
+	var raw errRawText
 	switch {
 	case errors.As(err, &rf):
 		// The caller's reader failed. Its own faults keep their text but are
 		// reported as a read failure, not passed through with their code.
 		return readError(rf.err)
+	case errors.As(err, &raw):
+		return rowError(CodeSyntax, r.row, "", raw.msg)
 	case errors.Is(err, errByteLimit), errors.Is(err, errDepthLimit), errors.Is(err, errRowLimit),
 		errors.Is(err, errLineLimit), r.ctx.Err() != nil:
 		return err
@@ -274,7 +277,14 @@ func (f failingReader) Read(p []byte) (int, error) {
 
 // readJSON reads one JSON document and the records at the root path.
 func (r *run) readJSON(rd io.Reader) error {
-	j := newJSONReader(failingReader{rd}, r.x.limits.MaxDepth)
+	var src io.Reader = failingReader{rd}
+	if r.x.mode != Lenient {
+		// Strict input must reach the decoder unchanged: json.Decoder would
+		// replace invalid UTF-8 and lone surrogates with U+FFFD. Lenient mode
+		// keeps the per-cell handling.
+		src = &rawChecker{r: src}
+	}
+	j := newJSONReader(src, r.x.limits.MaxDepth)
 	found := false
 	if err := r.walk(j, r.x.root, 0, &found); err != nil {
 		return r.jsonError(err, j.dec.InputOffset())

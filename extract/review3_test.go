@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/yesoreyeram/waft/faults"
 	"github.com/yesoreyeram/waft/frame"
@@ -207,6 +208,66 @@ func TestNDJSONUnicodeSpaceLineRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = x.Extract(context.Background(), strings.NewReader("{\"a\":1}\n \n{\"a\":2}\n"))
+	if faults.CodeOf(err) != CodeSyntax {
+		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+	}
+}
+
+// Strict JSON documents reach the decoder unchanged: invalid UTF-8 and unpaired
+// surrogate escapes are refused, not replaced with U+FFFD.
+func TestJSONRawTextRefused(t *testing.T) {
+	bad := map[string]string{
+		"lone high surrogate": `[{"a":"\ud800"}]`,
+		"lone low surrogate":  `[{"a":"\udc00"}]`,
+		"high then text":      `[{"a":"\ud800x"}]`,
+		"high then high":      `[{"a":"\ud800\ud800"}]`,
+		"raw 0xff":            "[{\"a\":\"\xff\"}]",
+		"raw overlong":        "[{\"a\":\"\xc0\xaf\"}]",
+		"raw surrogate bytes": "[{\"a\":\"\xed\xa0\x80\"}]",
+		"bad hex escape":      `[{"a":"\u00zz"}]`,
+	}
+	for name, doc := range bad {
+		t.Run(name, func(t *testing.T) {
+			x, err := NewJSON(Spec{}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = x.Extract(context.Background(), strings.NewReader(doc))
+			if faults.CodeOf(err) != CodeSyntax {
+				t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+			}
+		})
+	}
+}
+
+// Valid text, including a surrogate pair and multi-byte UTF-8, is accepted.
+func TestJSONRawTextAccepted(t *testing.T) {
+	for _, doc := range []string{
+		`[{"a":"😀"}]`,
+		"[{\"a\":\"é😀\"}]",
+		`[{"a":"\\ud800"}]`,
+	} {
+		x, err := NewJSON(Spec{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.Extract(context.Background(), strings.NewReader(doc)); err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+	}
+}
+
+// The checker keeps its state across reads: one byte at a time must not change
+// the outcome.
+func TestJSONRawTextAcrossReads(t *testing.T) {
+	x, err := NewJSON(Spec{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Extract(context.Background(), iotest.OneByteReader(strings.NewReader(`[{"a":"😀é"}]`))); err != nil {
+		t.Fatalf("valid text: %v", err)
+	}
+	_, err = x.Extract(context.Background(), iotest.OneByteReader(strings.NewReader("[{\"a\":\"\xff\"}]")))
 	if faults.CodeOf(err) != CodeSyntax {
 		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
 	}
