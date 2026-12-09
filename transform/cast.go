@@ -54,10 +54,10 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 	from := fd.Type().Kind
 	conv := converter(from, to.Kind)
 	if conv == nil {
-		return nil, errorf(CodeTypeMismatch, "Cast: field %q cannot be converted from %s to %s", field, from, to.Kind)
+		return nil, errorf(CodeTypeMismatch, "Cast: field %s cannot be converted from %s to %s", fieldName(fd), from, to.Kind)
 	}
 	if !to.Nullable && fd.NullCount() > 0 {
-		return nil, errorf(CodeCastFailed, "Cast: field %q holds nulls, target type %s is not nullable", field, to)
+		return nil, errorf(CodeCastFailed, "Cast: field %s holds nulls, target type %s is not nullable", fieldName(fd), to)
 	}
 	c := newConfig(opts)
 
@@ -98,7 +98,7 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 				cv, ok := conv(col, r)
 				if !ok {
 					if !to.Nullable {
-						return nil, errorf(CodeCastFailed, "Cast: field %q row %d cannot be converted from %s to %s", field, r, from, to.Kind)
+						return nil, errorf(CodeCastFailed, "Cast: field %s row %d cannot be converted from %s to %s", fieldName(fd), r, from, to.Kind)
 					}
 					failed = true
 				} else {
@@ -128,7 +128,7 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 	if added > 0 {
 		out.b.Meta.Reasons = append(out.b.Meta.Reasons, frame.Reason{
 			Code:    ReasonCastNull,
-			Message: fmt.Sprintf("%d values of field %q could not be converted to %s", added, field, to.Kind),
+			Message: fmt.Sprintf("%d values of field %s could not be converted to %s", added, fieldName(fd), to.Kind),
 			Count:   added,
 		})
 	}

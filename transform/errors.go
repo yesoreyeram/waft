@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/yesoreyeram/waft/faults"
+	"github.com/yesoreyeram/waft/frame"
 )
 
 // Error codes of this package. Every error an operation returns is a
@@ -104,6 +105,17 @@ func category(code string) faults.Category {
 	default:
 		return faults.Invalid
 	}
+}
+
+// fieldName names a field in an error. A field whose data is PII or
+// confidential may be named from label values (see [ToWide]), so such a field
+// is described by its classification instead of its name.
+func fieldName(fd *frame.Field) string {
+	switch cl := fd.Meta().Classification; cl {
+	case frame.ClassPII, frame.ClassConfidential:
+		return "a " + string(cl) + " field"
+	}
+	return fmt.Sprintf("%q", fd.Name())
 }
 
 // errorf returns a classified error with an internal detail. Callers pass

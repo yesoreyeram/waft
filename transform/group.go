@@ -350,7 +350,7 @@ func (a *summer) add(g, r int) error {
 		}
 		s := a.i[g] + v
 		if (v > 0 && s < a.i[g]) || (v < 0 && s > a.i[g]) {
-			return errorf(CodeOverflow, "GroupBy: sum of field %q overflows", a.col.fd.Name())
+			return errorf(CodeOverflow, "GroupBy: sum of field %s overflows", fieldName(a.col.fd))
 		}
 		a.i[g] = s
 	}

@@ -227,9 +227,9 @@ func Sort(ctx context.Context, f *frame.Frame, keys []SortKey, opts ...Option) (
 	if err != nil {
 		return nil, err
 	}
-	for i, c := range cols {
+	for _, c := range cols {
 		if !orderable(c.kind) {
-			return nil, errorf(CodeTypeMismatch, "Sort: field %q of kind %s has no order", names[i], c.kind)
+			return nil, errorf(CodeTypeMismatch, "Sort: field %s of kind %s has no order", fieldName(c.fd), c.kind)
 		}
 	}
 	if len(cols) == 0 { // nothing to sort by: no index per row is needed
