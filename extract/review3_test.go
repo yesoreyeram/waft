@@ -160,3 +160,30 @@ func TestDecodedCompositesCharged(t *testing.T) {
 		t.Fatalf("rows = %d, want the composites refused by the byte budget", f.Len())
 	}
 }
+
+// The CSV line limit counts the same content with LF and with CRLF endings.
+func TestCSVLineLimitCRLFSameAsLF(t *testing.T) {
+	x, err := NewCSV(Spec{Limits: Limits{MaxLineBytes: 10}}, CSVOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []string{"a\n1234567890\n", "a\r\n1234567890\r\n"} {
+		f, err := x.Extract(context.Background(), strings.NewReader(in))
+		if err != nil || f.Len() != 1 {
+			t.Fatalf("%q: err %v rows %d, want the 10-byte line kept", in, err, f.Len())
+		}
+	}
+}
+
+// An NDJSON string with a lone surrogate escape is malformed, not silently
+// replaced.
+func TestNDJSONLoneSurrogateRejected(t *testing.T) {
+	x, err := NewNDJSON(Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), strings.NewReader(`{"a":"\ud800"}`+"\n"))
+	if faults.CodeOf(err) != CodeSyntax {
+		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+	}
+}

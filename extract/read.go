@@ -51,14 +51,29 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 type lineLimitReader struct {
 	r    io.Reader
 	max  int
-	line int // bytes since the last newline
+	line int  // bytes since the last newline, not counting a CR before it
+	cr   bool // the last byte was a CR, which counts only if no LF follows
 }
 
+// Read counts line bytes and stops at the limit. A CR is part of a CRLF line
+// ending when an LF follows it, so it is not counted as content; the line
+// limit applies to the same content with LF or CRLF endings.
 func (l *lineLimitReader) Read(p []byte) (int, error) {
 	n, err := l.r.Read(p)
 	for i, c := range p[:n] {
 		if c == '\n' {
-			l.line = 0
+			l.line, l.cr = 0, false
+			continue
+		}
+		if l.cr { // the held CR was content after all
+			l.cr = false
+			l.line++
+			if l.line > l.max {
+				return i, errLineLimit
+			}
+		}
+		if c == '\r' {
+			l.cr = true
 			continue
 		}
 		l.line++

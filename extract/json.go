@@ -399,6 +399,15 @@ func (r *run) readNDJSON(rd io.Reader) error {
 		if err := r.begin(); err != nil {
 			return err
 		}
+		// encoding/json would replace a lone surrogate escape with U+FFFD, so
+		// the value would not be what the text says. The frame refuses such
+		// values, and so does the reader.
+		if json.Valid(line) && !pairedSurrogates(line) {
+			if err := r.malformed("a string holds an unpaired surrogate escape"); err != nil {
+				return err
+			}
+			continue
+		}
 		j := newJSONReader(bytes.NewReader(line), r.x.limits.MaxDepth)
 		v, err := j.value(0)
 		if err == nil {
