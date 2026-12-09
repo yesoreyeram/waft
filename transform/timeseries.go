@@ -28,7 +28,9 @@ type WideSpec struct {
 // The result has the time field, non-nullable, with one row per distinct
 // instant in ascending order (the first row's time value is kept), then
 // for each series in order of first appearance, one nullable field per
-// value field. A field is named after the value field and the series
+// value field. Its metadata is the value field's, with the most sensitive
+// classification of the value field and the labels
+// ([frame.MoreSensitive]), since its name holds label values. A field is named after the value field and the series
 // labels in Prometheus style, value{host="a",region="b"}; a null label is
 // left out, and with no labels the field keeps the value field's name. Two
 // result fields with the same name are an error ([CodeInvalidArgument]). A
@@ -104,14 +106,22 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 		points[[2]int{t, s}] = r
 	}
 
+	// A series field's name holds label values, so it is as sensitive as
+	// the most sensitive label, whatever the value field says.
+	var labelClass frame.Classification
+	for _, lc := range labelCols {
+		labelClass = frame.MoreSensitive(labelClass, lc.fd.Meta().Classification)
+	}
 	tfd := timeCol.fd
 	defs := []frame.FieldDef{{Name: tfd.Name(), Type: frame.NonNull(frame.Time), Meta: tfd.Meta()}}
 	for _, sr := range seriesRows {
 		for _, vc := range valueCols {
+			m := vc.fd.Meta()
+			m.Classification = frame.MoreSensitive(m.Classification, labelClass)
 			defs = append(defs, frame.FieldDef{
 				Name: seriesName(vc.fd.Name(), labelCols, sr),
 				Type: frame.NullableOf(vc.kind),
-				Meta: vc.fd.Meta(),
+				Meta: m,
 			})
 		}
 	}
@@ -204,7 +214,7 @@ func seriesName(name string, labels []*column, r int) string {
 
 // LongSpec describes the wide frame that [ToLong] reads.
 type LongSpec struct {
-	// Time is the time field. It is copied to every row.
+	// Time is the Time field. It is copied to every row.
 	Time string
 	// Fields are the value fields; empty means every field but Time. They
 	// must have one kind, or mix Int64 and Float64 (read as Float64).
@@ -224,7 +234,8 @@ type LongSpec struct {
 // The result keeps f's status, reasons and lineage, with shape
 // [frame.ShapeTimeSeriesLong]. Its value field takes the metadata of the
 // first value field, with the most sensitive classification of all of them
-// ([frame.MoreSensitive]).
+// ([frame.MoreSensitive]); the series field, which holds their names, gets
+// that classification too.
 func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) (*frame.Frame, error) {
 	if err := checkFrame(f); err != nil {
 		return nil, err
@@ -238,6 +249,9 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 	tfd, err := lookup(f, spec.Time)
 	if err != nil {
 		return nil, err
+	}
+	if k := tfd.Type().Kind; k != frame.Time {
+		return nil, errorf(CodeTypeMismatch, "ToLong: time field %q has kind %s, want time", spec.Time, k)
 	}
 	fields := spec.Fields
 	if len(fields) == 0 {
@@ -276,7 +290,9 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 	c := newConfig(opts)
 	defs := []frame.FieldDef{
 		{Name: tfd.Name(), Type: tfd.Type(), Meta: tfd.Meta()},
-		{Name: spec.Series, Type: frame.NonNull(frame.String), Meta: frame.FieldMeta{Role: frame.RoleDimension}},
+		// The series cells are the value fields' names, which may hold
+		// label values (see [ToWide]): they keep the classification.
+		{Name: spec.Series, Type: frame.NonNull(frame.String), Meta: frame.FieldMeta{Role: frame.RoleDimension, Classification: meta0.Classification}},
 		{Name: spec.Value, Type: frame.NonNull(kind), Meta: meta0},
 	}
 	meta := f.Meta()
@@ -285,6 +301,7 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 	if err != nil {
 		return nil, err
 	}
+	emitted := 0 // one input row can produce many output rows
 	for r := range f.Len() {
 		if err := checkCtx(ctx, r); err != nil {
 			return nil, err
@@ -294,6 +311,10 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 			if vc.null(r) {
 				continue
 			}
+			if err := checkCtx(ctx, emitted); err != nil {
+				return nil, err
+			}
+			emitted++
 			var v any
 			if kind == frame.Float64 {
 				v = vc.float(r)

@@ -23,16 +23,35 @@ func sources(f *frame.Frame) []source {
 	return out
 }
 
-// gather builds a frame from the given rows of the input fields: row k of
-// the result is row rows[k] of the input, or row k when rows is nil. The
+// rowSet selects input rows: row k of the result is rows[k], or start+k
+// when rows is nil, for k in [0, n).
+type rowSet struct {
+	rows     []int
+	start, n int
+}
+
+// allRows selects every row of f.
+func allRows(f *frame.Frame) rowSet { return rowSet{n: f.Len()} }
+
+// pick selects the given rows.
+func pick(rows []int) rowSet { return rowSet{rows: rows, n: len(rows)} }
+
+// capRows returns n, or max+1 when n is larger: one row past the cap is
+// enough for the builder to mark the result truncated. It never overflows.
+func capRows(n, max int) int {
+	if n > max {
+		return max + 1 // max < n <= math.MaxInt
+	}
+	return n
+}
+
+// gather builds a frame from the selected rows of the input fields. The
 // result keeps f's name and metadata (status, reasons, lineage, as-of and
 // shape); the row and byte counts are recomputed. It stops at the limits
-// and marks the result truncated.
-func gather(ctx context.Context, f *frame.Frame, srcs []source, rows []int, lim Limits) (*frame.Frame, error) {
-	n := len(rows)
-	if rows == nil {
-		n = f.Len()
-	}
+// and marks the result truncated; it never visits or allocates more than
+// one row past [Limits.MaxRows].
+func gather(ctx context.Context, f *frame.Frame, srcs []source, set rowSet, lim Limits) (*frame.Frame, error) {
+	n := capRows(set.n, lim.MaxRows)
 	defs := make([]frame.FieldDef, len(srcs))
 	for i, s := range srcs {
 		defs[i] = s.def
@@ -46,9 +65,9 @@ func gather(ctx context.Context, f *frame.Frame, srcs []source, rows []int, lim 
 		if err := checkCtx(ctx, k); err != nil {
 			return nil, err
 		}
-		r := k
-		if rows != nil {
-			r = rows[k]
+		r := set.start + k
+		if set.rows != nil {
+			r = set.rows[k]
 		}
 		for i, s := range srcs {
 			vals[i] = cell(s.fd, r)
@@ -93,7 +112,7 @@ func Filter(ctx context.Context, f *frame.Frame, p Predicate, opts ...Option) (*
 	if rows == nil {
 		rows = []int{}
 	}
-	return gather(ctx, f, sources(f), rows, c.limits)
+	return gather(ctx, f, sources(f), pick(rows), c.limits)
 }
 
 // Select returns a frame with only the named fields, in the order given.
@@ -113,7 +132,7 @@ func Select(ctx context.Context, f *frame.Frame, names []string, opts ...Option)
 		}
 		srcs[i] = source{def: frame.FieldDef{Name: n, Type: fd.Type(), Meta: fd.Meta()}, fd: fd}
 	}
-	return gather(ctx, f, srcs, nil, newConfig(opts).limits)
+	return gather(ctx, f, srcs, allRows(f), newConfig(opts).limits)
 }
 
 // Rename returns f with fields renamed: names maps an old name to a new
@@ -142,7 +161,7 @@ func Rename(ctx context.Context, f *frame.Frame, names map[string]string, opts .
 		}
 		seen[srcs[i].def.Name] = true
 	}
-	return gather(ctx, f, srcs, nil, newConfig(opts).limits)
+	return gather(ctx, f, srcs, allRows(f), newConfig(opts).limits)
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -169,11 +188,7 @@ func Limit(ctx context.Context, f *frame.Frame, offset, count int, opts ...Optio
 	if count < n-start {
 		end = start + count
 	}
-	rows := make([]int, end-start)
-	for i := range rows {
-		rows[i] = start + i
-	}
-	return gather(ctx, f, sources(f), rows, newConfig(opts).limits)
+	return gather(ctx, f, sources(f), rowSet{start: start, n: end - start}, newConfig(opts).limits)
 }
 
 // SortKey is one key of [Sort]: a field and a direction.
@@ -209,9 +224,14 @@ func Sort(ctx context.Context, f *frame.Frame, keys []SortKey, opts ...Option) (
 			return nil, errorf(CodeTypeMismatch, "Sort: field %q of kind %s has no order", names[i], c.kind)
 		}
 	}
+	if len(cols) == 0 { // nothing to sort by: no index per row is needed
+		return gather(ctx, f, sources(f), allRows(f), newConfig(opts).limits)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Every row is read to sort, and a frame with a key field holds every
+	// row in memory, so one index per row is bounded by the input.
 	rows := make([]int, f.Len())
 	for i := range rows {
 		rows[i] = i
@@ -240,7 +260,7 @@ func Sort(ctx context.Context, f *frame.Frame, keys []SortKey, opts ...Option) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return gather(ctx, f, sources(f), rows, newConfig(opts).limits)
+	return gather(ctx, f, sources(f), pick(rows), newConfig(opts).limits)
 }
 
 // Dedupe returns f without duplicate rows, keeping the first row of each
@@ -262,6 +282,9 @@ func Dedupe(ctx context.Context, f *frame.Frame, names []string, opts ...Option)
 		return nil, err
 	}
 	c := newConfig(opts)
+	if len(cols) == 0 { // a frame without fields: every row equals the first
+		return gather(ctx, f, nil, rowSet{n: min(f.Len(), 1)}, c.limits)
+	}
 	seen := map[string]bool{}
 	rows := []int{}
 	var key []byte
@@ -279,5 +302,5 @@ func Dedupe(ctx context.Context, f *frame.Frame, names []string, opts ...Option)
 			break
 		}
 	}
-	return gather(ctx, f, sources(f), rows, c.limits)
+	return gather(ctx, f, sources(f), pick(rows), c.limits)
 }

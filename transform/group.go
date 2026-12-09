@@ -175,6 +175,11 @@ func GroupBy(ctx context.Context, f *frame.Frame, keys []string, aggs []Agg, opt
 			break
 		}
 	}
+	// Percentiles sort each group's values while the rows are written: a
+	// cancellation during that work must not be reported as success.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return out.build()
 }
 
@@ -355,17 +360,26 @@ func (a *summer) value(g int) any {
 	}
 }
 
+// meanScale scales values down so that a sum of finite float64 values
+// cannot overflow: |x| * 2^-64 summed over fewer than 2^64 rows stays
+// finite.
+const meanScale = 0x1p-64
+
 type averager struct {
-	col *column
-	sum []float64
-	n   []int
+	col    *column
+	sum    []float64 // plain sum: exact Inf and NaN semantics
+	scaled []float64 // sum of x * meanScale: finite for finite inputs
+	n      []int
 }
 
 func (a *averager) add(g, r int) error {
 	a.sum = grow(a.sum, g, 0)
+	a.scaled = grow(a.scaled, g, 0)
 	a.n = grow(a.n, g, 0)
 	if !a.col.null(r) {
-		a.sum[g] += a.col.float(r)
+		x := a.col.float(r)
+		a.sum[g] += x
+		a.scaled[g] += x * meanScale
 		a.n[g]++
 	}
 	return nil
@@ -375,7 +389,19 @@ func (a *averager) value(g int) any {
 	if g >= len(a.n) || a.n[g] == 0 {
 		return nil
 	}
-	return a.col.fromFloat(a.sum[g] / float64(a.n[g]))
+	return a.col.fromFloat(mean(a.sum[g], a.scaled[g], a.n[g]))
+}
+
+// mean returns sum/n. When the plain sum overflowed but the scaled one did
+// not, every input was finite and the mean is computed from the scaled
+// sum, so [1e308, 1e308] averages to 1e308, not +Inf. An Inf or NaN input
+// makes the scaled sum non-finite too, and the plain sum is kept: [Inf, 1]
+// is Inf and [-Inf, Inf] is NaN.
+func mean(sum, scaled float64, n int) float64 {
+	if math.IsInf(sum, 0) && !math.IsInf(scaled, 0) && !math.IsNaN(scaled) {
+		return scaled / float64(n) / meanScale
+	}
+	return sum / float64(n)
 }
 
 type extreme struct {
@@ -434,5 +460,19 @@ func (a *percentile) value(g int) any {
 	if lo == hi {
 		return a.col.fromFloat(v[lo])
 	}
-	return a.col.fromFloat(v[lo] + (v[hi]-v[lo])*(rank-float64(lo)))
+	return a.col.fromFloat(lerp(v[lo], v[hi], rank-float64(lo)))
+}
+
+// lerp interpolates between a <= b at fraction t in (0, 1). For endpoints
+// of the same sign b-a cannot overflow and the result is exact at equal
+// endpoints; for opposite signs the weighted form is used, since b-a may
+// overflow ([-1e308, 1e308]) while each weighted term cannot.
+func lerp(a, b, t float64) float64 {
+	if a == b {
+		return a // also Inf == Inf, where b-a would be NaN
+	}
+	if (a < 0) != (b < 0) {
+		return a*(1-t) + b*t
+	}
+	return a + (b-a)*t
 }

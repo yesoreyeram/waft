@@ -25,7 +25,8 @@ import (
 // Supported conversions, besides any kind to itself:
 //
 //   - to String: from bool ("true"), int64, float64 (shortest form that
-//     round-trips, "NaN", "+Inf"), time (RFC 3339 with nanoseconds),
+//     round-trips, "NaN", "+Inf"), time (RFC 3339 with nanoseconds, in UTC
+//     when the offset is not whole minutes within ±24 hours),
 //     duration ("1h2m"), bytes (must be UTF-8) and JSON (its stored text:
 //     compacted, with <, > and & escaped as \u003c, \u003e and \u0026).
 //   - from String: to bool ([strconv.ParseBool]), int64 (base 10), float64
@@ -75,7 +76,7 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 	// Rows past MaxRows+1 would be cut anyway: the extra one lets the
 	// builder mark the result truncated.
 	col := newColumn(fd)
-	vals := make([]any, min(f.Len(), c.limits.MaxRows+1))
+	vals := make([]any, capRows(f.Len(), c.limits.MaxRows))
 	failed := 0
 	for r := range vals {
 		if err := checkCtx(ctx, r); err != nil {
@@ -233,7 +234,7 @@ func toString(from frame.Kind) conversion {
 	case frame.Float64:
 		return func(c *column, r int) (any, bool) { return strconv.FormatFloat(c.f[r], 'g', -1, 64), true }
 	case frame.Time:
-		return func(c *column, r int) (any, bool) { return c.t[r].Format(time.RFC3339Nano), true }
+		return func(c *column, r int) (any, bool) { return rfc3339(c.t[r]), true }
 	case frame.Duration:
 		return func(c *column, r int) (any, bool) { return c.d[r].String(), true }
 	case frame.Bytes:
@@ -247,6 +248,16 @@ func toString(from frame.Kind) conversion {
 		return func(c *column, r int) (any, bool) { return string(c.by[r]), true }
 	}
 	return nil
+}
+
+// rfc3339 formats t in RFC 3339 with nanoseconds. RFC 3339 offsets have
+// whole minutes and stay within ±24 hours, so a time with any other offset
+// is written in UTC, as the frame wire format does: the instant is kept.
+func rfc3339(t time.Time) string {
+	if _, off := t.Zone(); off%60 != 0 || off <= -24*3600 || off >= 24*3600 {
+		t = t.UTC()
+	}
+	return t.Format(time.RFC3339Nano)
 }
 
 // encodable reports whether a frame can hold t: the wire format needs a

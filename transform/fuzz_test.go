@@ -127,3 +127,44 @@ func FuzzDedupeKeys(f *testing.F) {
 		}
 	})
 }
+
+// FuzzAvgPercentile checks that the mean and every percentile of finite
+// values are finite and lie between the smallest and largest value, so
+// neither a sum nor an interpolation overflows.
+func FuzzAvgPercentile(f *testing.F) {
+	f.Add(1e308, 1e308, -1e308, 50.0)
+	f.Add(-1.7976931348623157e308, 1.7976931348623157e308, 0.0, 25.0)
+	f.Add(1.0, 2.0, 3.0, 0.0)
+	f.Fuzz(func(t *testing.T, a, b, c, p float64) {
+		for _, x := range []float64{a, b, c} {
+			if math.IsNaN(x) || math.IsInf(x, 0) {
+				t.Skip()
+			}
+		}
+		if !(p >= 0 && p <= 100) {
+			t.Skip()
+		}
+		fr, err := frame.NewBuilder([]frame.FieldDef{{Name: "v", Type: frame.NonNull(frame.Float64)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range []float64{a, b, c} {
+			if err := fr.AppendRow(x); err != nil {
+				t.Fatal(err)
+			}
+		}
+		in, _ := fr.Build()
+		got, err := transform.GroupBy(ctx, in, nil, []transform.Agg{transform.Avg("v", "avg"), transform.Percentile("v", p, "p")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lo, hi := min(a, b, c), max(a, b, c)
+		for _, name := range []string{"avg", "p"} {
+			fd, _ := got.Field(name)
+			v, _ := frame.At[float64](fd, 0)
+			if math.IsNaN(v) || v < lo || v > hi {
+				t.Fatalf("%s of %v %v %v = %v, outside [%v, %v]", name, a, b, c, v, lo, hi)
+			}
+		}
+	})
+}

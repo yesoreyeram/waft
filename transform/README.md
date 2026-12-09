@@ -23,13 +23,15 @@ Every operation takes a context, a `*frame.Frame` and options, and returns a new
 | `Dedupe(ctx, f, names)` | First row of each set of duplicates, by the named fields or all of them. |
 | `GroupBy(ctx, f, keys, aggs)` | One row per group: `Count`, `CountOf`, `Sum`, `Avg`, `Min`, `Max`, `Percentile`. |
 | `ToWide(ctx, f, WideSpec)` | Long time series (time, labels, values) to one field per series. |
-| `ToLong(ctx, f, LongSpec)` | Wide time series to rows of time, series name and value. |
+| `ToLong(ctx, f, LongSpec)` | Wide time series to rows of time, series name and value; the time field must be a `time`. |
 
 **Predicates** are typed: `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `In`, `Contains`, `HasPrefix`, `HasSuffix`, `IsNull`, `IsNotNull`, combined with `And`, `Or`, `Not`. A value must have the Go type of the field's kind (`Int64` and `Float64` fields accept `int`, `int64`, `float32` and `float64` and compare exactly); a mismatch is an error when `Filter` runs, not a silent false. JSON fields compare canonical forms and have no order.
 
 **Deterministic.** Groups, series and dedupe keep the order of their first row; sorts are stable; ties in `Min`/`Max` keep the first row. Floats order as `cmp.Compare` does (NaN equals NaN and sorts first), times compare as instants.
 
 **Status and lineage.** A result keeps the input's status, reasons, lineage, as-of time and statistics (row and byte counts recomputed). An operation may only add reasons or make the status worse: `Cast` adds `cast_null` when it turns values into nulls, `ToWide` adds `null_time_skipped`, and a cut result is `truncated` with the frame module's `row_cap` or `byte_cap` reason. `GroupBy`, `ToWide` and `ToLong` set the frame shape.
+
+**Classification.** Aggregates keep their input field's classification. A `ToWide` field name holds label values, so the field takes the most sensitive classification of its value field and every label (`frame.MoreSensitive`); `ToLong` gives its value field and its series field (which holds those names) the most sensitive classification of the value fields.
 
 ## Null rules
 
@@ -41,20 +43,20 @@ Every operation takes a context, a `*frame.Frame` and options, and returns a new
 
 ## Cast
 
-Strings convert to and from every kind (`strconv`, RFC 3339 times with years 0 to 9999, `time.ParseDuration`, UTF-8 bytes, valid JSON values); `Int64` converts to and from `Float64` (whole numbers only), `Bool` and `Duration` (nanoseconds). A value that cannot be converted becomes null when the target type is nullable, counted in one `cast_null` reason; with a non-nullable target it is a `transform.cast_failed` error naming the row, never the value. Any other pair of kinds is `transform.type_mismatch`.
+Strings convert to and from every kind (`strconv`, RFC 3339 times with years 0 to 9999; a time whose offset is not whole minutes within ±24 hours is written in UTC, so the instant survives a round trip, `time.ParseDuration`, UTF-8 bytes, valid JSON values); `Int64` converts to and from `Float64` (whole numbers only), `Bool` and `Duration` (nanoseconds). A value that cannot be converted becomes null when the target type is nullable, counted in one `cast_null` reason; with a non-nullable target it is a `transform.cast_failed` error naming the row, never the value. Any other pair of kinds is `transform.type_mismatch`.
 
 ## Bounds
 
 `WithLimits(Limits{...})` sets, per call:
 
-| Limit | Default | When reached |
+| Limit | Default (`DefaultLimits()`) | When reached |
 | --- | --- | --- |
 | `MaxRows` | 1,000,000 | result cut, status `truncated`, reason `row_cap` |
 | `MaxBytes` | 256 MiB | result cut, status `truncated`, reason `byte_cap` |
 | `MaxGroups` | 100,000 | `GroupBy` groups and `ToWide` series: error `transform.group_limit` |
 | `MaxFields` | 10,000 | `ToWide` result fields: error `transform.field_limit` |
 
-A zero field keeps its default: nothing is unlimited. Loops check the context every 1024 rows; `Sort` checks it before and after sorting. Memory is proportional to the input (one copy of the columns an operation reads, plus row indices) and to the bounded result.
+A zero field keeps its default: nothing is unlimited. `DefaultLimits()` returns a new value on each call; there is no package state to change. Loops never visit or allocate more than one row past `MaxRows`, so a frame without fields that claims `math.MaxInt` rows is cheap to `Limit`, `Sort`, `Select` or `Dedupe`. Means and percentiles do not overflow: the mean of `[1e308, 1e308]` is `1e308`, and the median of `[-1e308, 1e308]` is `0`. Loops check the context every 1024 rows; `Sort` checks it before and after sorting. Memory is proportional to the input (one copy of the columns an operation reads, plus row indices) and to the bounded result.
 
 ## Errors
 

@@ -26,27 +26,32 @@ type Limits struct {
 	MaxFields int
 }
 
-// DefaultLimits are the limits used for every field a caller leaves unset.
-var DefaultLimits = Limits{
-	MaxRows:   1_000_000,
-	MaxBytes:  256 << 20,
-	MaxGroups: 100_000,
-	MaxFields: 10_000,
+// DefaultLimits returns the limits used for every field a caller leaves
+// unset: 1,000,000 rows, 256 MiB, 100,000 groups and 10,000 fields. Each
+// call returns a new value, so the defaults cannot be changed.
+func DefaultLimits() Limits {
+	return Limits{
+		MaxRows:   1_000_000,
+		MaxBytes:  256 << 20,
+		MaxGroups: 100_000,
+		MaxFields: 10_000,
+	}
 }
 
-// withDefaults returns l with every unset field taken from DefaultLimits.
+// withDefaults returns l with every unset field taken from [DefaultLimits].
 func (l Limits) withDefaults() Limits {
+	d := DefaultLimits()
 	if l.MaxRows <= 0 {
-		l.MaxRows = DefaultLimits.MaxRows
+		l.MaxRows = d.MaxRows
 	}
 	if l.MaxBytes <= 0 {
-		l.MaxBytes = DefaultLimits.MaxBytes
+		l.MaxBytes = d.MaxBytes
 	}
 	if l.MaxGroups <= 0 {
-		l.MaxGroups = DefaultLimits.MaxGroups
+		l.MaxGroups = d.MaxGroups
 	}
 	if l.MaxFields <= 0 {
-		l.MaxFields = DefaultLimits.MaxFields
+		l.MaxFields = d.MaxFields
 	}
 	return l
 }
