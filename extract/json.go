@@ -394,7 +394,9 @@ func (r *run) readNDJSON(rd io.Reader) error {
 		if err != nil {
 			return lineError(err)
 		}
-		if len(bytes.TrimSpace(line)) == 0 {
+		// Only JSON whitespace is blank. A line of Unicode whitespace such as
+		// U+00A0 is not JSON and must be refused, not dropped.
+		if len(bytes.Trim(line, " \t\r\n")) == 0 {
 			continue
 		}
 		if err := r.begin(); err != nil {

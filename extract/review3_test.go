@@ -199,3 +199,15 @@ func TestNDJSONInvalidUTF8Rejected(t *testing.T) {
 		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
 	}
 }
+
+// A line of Unicode whitespace is not JSON: it is refused, not skipped as blank.
+func TestNDJSONUnicodeSpaceLineRejected(t *testing.T) {
+	x, err := NewNDJSON(Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), strings.NewReader("{\"a\":1}\n \n{\"a\":2}\n"))
+	if faults.CodeOf(err) != CodeSyntax {
+		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+	}
+}
