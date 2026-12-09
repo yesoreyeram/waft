@@ -6,6 +6,8 @@ use (
 	./frame
 	./netguard
 	./obs
+	./redact
+	./resilience
 	./testkit
 	./tools/layercheck
 	./transform
