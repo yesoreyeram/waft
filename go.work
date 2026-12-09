@@ -6,6 +6,7 @@ use (
 	./frame
 	./netguard
 	./obs
+	./paginate
 	./resilience
 	./testkit
 	./tools/layercheck
