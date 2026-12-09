@@ -2,6 +2,7 @@ package extract
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -72,4 +73,31 @@ func TestSkippedRecordLeavesNoInvalidCount(t *testing.T) {
 			t.Fatalf("a value of the skipped record was counted as stored null: %+v", r)
 		}
 	}
+}
+
+// The extractor is not affected by the caller changing the pattern afterwards.
+func TestRegexPatternCopied(t *testing.T) {
+	re := regexp.MustCompile(`(?P<v>a|aa)`)
+	x, err := NewRegex(Spec{Columns: []Column{{Name: "v", Type: frame.String}}}, re)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.Longest() // after construction: must not change the extractor
+	f, err := x.Extract(context.Background(), strings.NewReader("aa\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := frame.At[string](mustField(t, f, "v"), 0)
+	if v != "a" {
+		t.Fatalf("captured %q, want the leftmost-first match %q", v, "a")
+	}
+}
+
+func mustField(t *testing.T, f *frame.Frame, name string) *frame.Field {
+	t.Helper()
+	fd, ok := f.Field(name)
+	if !ok {
+		t.Fatalf("no field %q", name)
+	}
+	return fd
 }

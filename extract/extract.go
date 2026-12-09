@@ -245,7 +245,10 @@ func NewRegex(spec Spec, re *regexp.Regexp) (Extractor, error) {
 			return nil, specError("column %q: pattern has no group %q", c.name, c.path)
 		}
 	}
-	x.re = re
+	// The extractor keeps its own copy, so the caller's later configuration
+	// (such as Longest) cannot change its results or race with its matching.
+	//lint:ignore SA1019 Copy is the only way to take a copy with the caller's Longest setting independent of ours.
+	x.re = re.Copy()
 	x.groups = groups
 	return x, nil
 }
