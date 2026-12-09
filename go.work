@@ -11,4 +11,5 @@ use (
 	./resilience
 	./testkit
 	./tools/layercheck
+	./transform
 )
