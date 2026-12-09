@@ -105,6 +105,15 @@ func newOutput(name string, defs []frame.FieldDef, meta frame.Meta, lim Limits, 
 		frame.WithLimits(frame.Limits{MaxRows: lim.MaxRows, MaxBytes: lim.MaxBytes}),
 		frame.WithCapacity(capacity))
 	if err != nil {
+		// The builder's message quotes field names, which may be built from
+		// label values. Only public and internal names are passed on.
+		for _, d := range defs {
+			switch d.Meta.Classification {
+			case frame.ClassPublic, frame.ClassInternal:
+				continue
+			}
+			return nil, errorf(CodeInvalidArgument, "result schema is invalid")
+		}
 		return nil, wrapf(err, CodeInvalidArgument, "result schema is invalid")
 	}
 	b.Meta = meta

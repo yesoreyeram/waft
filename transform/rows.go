@@ -151,23 +151,28 @@ func Rename(ctx context.Context, f *frame.Frame, names map[string]string, opts .
 		return nil, err
 	}
 	for _, old := range sortedKeys(names) { // sorted, so the error is deterministic
-		if _, err := lookup(f, old); err != nil {
+		fd, err := lookup(f, old)
+		if err != nil {
 			return nil, err
 		}
 		if names[old] == "" {
-			return nil, errorf(CodeInvalidArgument, "new name for field %q is empty", old)
+			return nil, errorf(CodeInvalidArgument, "new name for field %s is empty", fieldName(fd))
 		}
 	}
 	srcs := sources(f)
-	seen := make(map[string]bool, len(srcs))
+	// seen holds the most sensitive classification of each name in use, so a
+	// collision is described as sensitive when either field is.
+	seen := make(map[string]frame.Classification, len(srcs))
 	for i := range srcs {
 		if n, ok := names[srcs[i].def.Name]; ok {
 			srcs[i].def.Name = n
 		}
-		if seen[srcs[i].def.Name] {
-			return nil, errorf(CodeInvalidArgument, "two fields would be named %s", fieldNameOf(srcs[i].def.Name, srcs[i].def.Meta.Classification))
+		cl := srcs[i].def.Meta.Classification
+		if prev, dup := seen[srcs[i].def.Name]; dup {
+			cl = frame.MoreSensitive(prev, cl)
+			return nil, errorf(CodeInvalidArgument, "two fields would be named %s", fieldNameOf(srcs[i].def.Name, cl))
 		}
-		seen[srcs[i].def.Name] = true
+		seen[srcs[i].def.Name] = cl
 	}
 	return gather(ctx, f, srcs, allRows(f), newConfig(opts).limits)
 }

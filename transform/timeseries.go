@@ -57,9 +57,9 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 	if timeCol.kind != frame.Time {
 		return nil, errorf(CodeTypeMismatch, "ToWide: time field %s has kind %s, want time", fieldNameOf(spec.Time, timeCol.fd.Meta().Classification), timeCol.kind)
 	}
-	for i, lc := range labelCols {
+	for _, lc := range labelCols {
 		if lc.kind != frame.String {
-			return nil, errorf(CodeTypeMismatch, "ToWide: label field %q has kind %s, want string", spec.Labels[i], lc.kind)
+			return nil, errorf(CodeTypeMismatch, "ToWide: label field %s has kind %s, want string", fieldName(lc.fd), lc.kind)
 		}
 	}
 	c := newConfig(opts)

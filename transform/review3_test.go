@@ -140,3 +140,37 @@ func TestOverflowErrorHidesCustomClassName(t *testing.T) {
 		t.Fatalf("error quotes the PII label: %v", err)
 	}
 }
+
+// A rename onto another field's name does not quote a PII-derived name.
+func TestRenameCollisionHidesPIIName(t *testing.T) {
+	const email = "pii-user@example.com"
+	b, err := frame.NewBuilder([]frame.FieldDef{
+		{Name: "t", Type: frame.NonNull(frame.Time), Meta: frame.FieldMeta{Role: frame.RoleTime}},
+		{Name: "label", Type: frame.NonNull(frame.String), Meta: frame.FieldMeta{Role: frame.RoleDimension, Classification: frame.ClassPII}},
+		{Name: "v", Type: frame.NonNull(frame.Int64), Meta: frame.FieldMeta{Role: frame.RoleMetric}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, v := range []int64{math.MaxInt64, 1} {
+		if err := b.AppendRow(when.Add(time.Duration(i)*time.Second), email, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide, err := transform.ToWide(ctx, f, transform.WideSpec{Time: "t", Labels: []string{"label"}, Values: []string{"v"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed, err := transform.Rename(ctx, wide, map[string]string{wide.Schema()[1].Name: wide.Schema()[0].Name})
+	if err == nil {
+		t.Fatalf("collision not reported: %v", renamed.Schema())
+	}
+	if strings.Contains(err.Error(), email) {
+		t.Fatalf("error quotes the PII label: %v", err)
+	}
+}

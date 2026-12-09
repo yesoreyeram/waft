@@ -183,7 +183,9 @@ func distinct(names []string) error {
 			return errorf(CodeInvalidArgument, "empty field name")
 		}
 		if seen[n] {
-			return errorf(CodeInvalidArgument, "field %q named twice", n)
+			// The name is not quoted: a name built from label values may be
+			// personal data, and the position is not known here.
+			return errorf(CodeInvalidArgument, "a field name is given twice")
 		}
 		seen[n] = true
 	}
