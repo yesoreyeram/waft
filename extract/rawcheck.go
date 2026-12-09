@@ -58,10 +58,14 @@ func (c *rawChecker) step(b byte) string {
 		c.need--
 		return ""
 	}
-	if c.high && b != '\\' {
-		// A high surrogate must be followed directly by a \u escape. This is
-		// checked before anything else, so no non-ASCII byte gets past it.
-		return msgSurrog
+	if c.high && c.hexLeft == 0 {
+		// After a high surrogate only the next \u escape may follow: a
+		// backslash, then u. Anything else, including non-ASCII bytes, means
+		// the pair is broken. Checked before the UTF-8 path, so no non-ASCII
+		// byte gets past it. Hex digits of the escape are checked below.
+		if c.esc && b != 'u' || !c.esc && b != '\\' {
+			return msgSurrog
+		}
 	}
 	if c.inStr && b >= 0x80 {
 		return c.startUTF8(b)

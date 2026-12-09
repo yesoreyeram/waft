@@ -473,7 +473,8 @@ func (r *run) readNDJSON(rd io.Reader) error {
 			continue
 		}
 		j := newJSONReader(bytes.NewReader(line), r.x.limits.MaxDepth)
-		v, err := j.value(0)
+		j.left = r.x.limits.MaxFrameBytes - r.held - int64(len(r.cols))*heldCellBytes
+		v, err := j.recordValue(0)
 		if err == nil {
 			_, err = j.dec.Token()
 			if err == nil {
@@ -488,7 +489,7 @@ func (r *run) readNDJSON(rd io.Reader) error {
 			}
 		}
 		switch {
-		case errors.Is(err, errDepthLimit):
+		case errors.Is(err, errDepthLimit), errors.Is(err, errFrameLimit):
 			return err
 		case err != nil:
 			if err := r.malformed("malformed JSON"); err != nil {

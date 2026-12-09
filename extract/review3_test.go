@@ -243,8 +243,8 @@ func TestJSONRawTextRefused(t *testing.T) {
 // Valid text, including a surrogate pair and multi-byte UTF-8, is accepted.
 func TestJSONRawTextAccepted(t *testing.T) {
 	for _, doc := range []string{
-		`[{"a":"😀"}]`,
-		"[{\"a\":\"é😀\"}]",
+		`[{"a":"\ud83d\ude00"}]`,
+		"[{\"a\":\"\\ud83d\\ude00\"}]",
 		`[{"a":"\\ud800"}]`,
 	} {
 		x, err := NewJSON(Spec{}, "")
@@ -264,7 +264,7 @@ func TestJSONRawTextAcrossReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := x.Extract(context.Background(), iotest.OneByteReader(strings.NewReader(`[{"a":"😀é"}]`))); err != nil {
+	if _, err := x.Extract(context.Background(), iotest.OneByteReader(strings.NewReader(`[{"a":"\ud83d\ude00é"}]`))); err != nil {
 		t.Fatalf("valid text: %v", err)
 	}
 	_, err = x.Extract(context.Background(), iotest.OneByteReader(strings.NewReader("[{\"a\":\"\xff\"}]")))
@@ -315,6 +315,17 @@ func TestJSONLenientInvalidUTF8Refused(t *testing.T) {
 func TestJSONStringCountsWhileDecoding(t *testing.T) {
 	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}}, "")
 	payload := `[{"a":"` + strings.Repeat("x", 4096) + `"}]`
+	f := mustExtract(t, x, err, payload)
+	if f.Len() != 0 || !strings.Contains(reasons(f), frame.ReasonByteCap) {
+		t.Fatalf("rows %d, want byte_cap with 0 rows (%s)", f.Len(), reasons(f))
+	}
+}
+
+// An NDJSON record whose nested values exceed MaxFrameBytes stops while
+// decoding with byte_cap.
+func TestNDJSONRecordBudgetWhileDecoding(t *testing.T) {
+	x, err := NewNDJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}})
+	payload := `{"a":[` + strings.Repeat("{},", 5000) + `{}]}` + "\n"
 	f := mustExtract(t, x, err, payload)
 	if f.Len() != 0 || !strings.Contains(reasons(f), frame.ReasonByteCap) {
 		t.Fatalf("rows %d, want byte_cap with 0 rows (%s)", f.Len(), reasons(f))
