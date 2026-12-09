@@ -69,6 +69,12 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 	series := map[string]int{} // label key -> series index
 	var seriesRows []int       // first row of each series
 	points := map[[2]int]int{} // (time, series) -> row
+	if len(spec.Labels) == 0 {
+		// Without labels there is one series, whatever the rows hold, so its
+		// value fields are kept even for an empty input.
+		series[""] = 0
+		seriesRows = append(seriesRows, 0)
+	}
 	skipped := 0
 	var key []byte
 	tc := []*column{timeCol}

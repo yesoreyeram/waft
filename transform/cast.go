@@ -72,40 +72,39 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 		}
 	}
 	meta := f.Meta()
-	// Count the failures first: the reason is part of the metadata, which
-	// the builder takes before the first row.
-	// Rows past MaxRows+1 would be cut anyway: the extra one lets the
-	// builder mark the result truncated.
 	col := newColumn(fd)
-	vals := make([]any, capRows(f.Len(), c.limits.MaxRows))
-	failedRow := make([]bool, len(vals))
-	for r := range vals {
-		if err := checkCtx(ctx, r); err != nil {
-			return nil, err
-		}
-		if col.null(r) {
-			vals[r] = cell(fd, r)
-			continue
-		}
-		v, ok := conv(col, r)
-		if !ok {
-			if !to.Nullable {
-				return nil, errorf(CodeCastFailed, "Cast: field %q row %d cannot be converted from %s to %s", field, r, from, to.Kind)
-			}
-			failedRow[r] = true
-			v = nil
-		}
-		vals[r] = v
-	}
-	out, err := newOutput(f.Name(), defs, meta, c.limits, len(vals))
+	out, err := newOutput(f.Name(), defs, meta, c.limits, capRows(f.Len(), c.limits.MaxRows))
 	if err != nil {
 		return nil, err
 	}
+	// Each row is converted as it is appended, so a result cut by the limits
+	// never holds the values past the cut. A failed conversion is counted
+	// only once its row is kept.
 	row := make([]any, len(srcs))
-	added := 0
-	for r, v := range vals {
+	kept, added := 0, 0
+	for r := range f.Len() {
 		if err := checkCtx(ctx, r); err != nil {
 			return nil, err
+		}
+		// The row past MaxRows only tells the builder the result is cut. It
+		// is not converted: the builder refuses it on the row cap first.
+		var v any
+		failed := false
+		if kept < c.limits.MaxRows {
+			switch {
+			case col.null(r):
+				v = cell(fd, r)
+			default:
+				cv, ok := conv(col, r)
+				if !ok {
+					if !to.Nullable {
+						return nil, errorf(CodeCastFailed, "Cast: field %q row %d cannot be converted from %s to %s", field, r, from, to.Kind)
+					}
+					failed = true
+				} else {
+					v = cv
+				}
+			}
 		}
 		for i, s := range srcs {
 			if i == idx {
@@ -121,12 +120,11 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 		if !ok {
 			break
 		}
-		if failedRow[r] {
+		kept++
+		if failed {
 			added++
 		}
 	}
-	// Count only the failures in rows that were kept, so a row cut by the
-	// limits is not reported.
 	if added > 0 {
 		out.b.Meta.Reasons = append(out.b.Meta.Reasons, frame.Reason{
 			Code:    ReasonCastNull,
@@ -272,12 +270,13 @@ func rfc3339(t time.Time) string {
 // encodable reports whether a frame can hold t: the wire format needs a
 // four-digit year, in t's own offset and in UTC.
 func encodable(t time.Time) bool {
-	for _, y := range []int{t.Year(), t.UTC().Year()} {
-		if y < 0 || y > 9999 {
-			return false
-		}
+	// The frame writes t in UTC only when its offset is not whole minutes or
+	// is out of range, and checks the year in the form it writes.
+	if _, off := t.Zone(); off%60 != 0 || off <= -24*3600 || off >= 24*3600 {
+		t = t.UTC()
 	}
-	return true
+	y := t.Year()
+	return y >= 0 && y <= 9999
 }
 
 // isNullLiteral reports whether the valid JSON value raw is null: a frame

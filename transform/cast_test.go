@@ -23,7 +23,7 @@ func TestCast(t *testing.T) {
 		{"string to float", c("v", str, "1.5", "NaN", "1e400", "abc"), f64n, []any{1.5, math.NaN(), nil, nil}, 2},
 		{"string to bool", c("v", str, "true", "0", "yes"), frame.NullableOf(frame.Bool), []any{true, false, nil}, 1},
 		{"string to duration", c("v", str, "1h2m", "-5ms", "1x"), frame.NullableOf(frame.Duration), []any{time.Hour + 2*time.Minute, -5 * time.Millisecond, nil}, 1},
-		{"string to time", c("v", str, "2026-12-01T10:30:00.000000005+01:00", "2026-12-01", "0000-01-01T00:00:00+01:00"), frame.NullableOf(frame.Time), []any{when, nil, nil}, 2},
+		{"string to time", c("v", str, "2026-12-01T10:30:00.000000005+01:00", "2026-12-01", "0000-01-01T00:00:00+01:00"), frame.NullableOf(frame.Time), []any{when, nil, time.Date(0, 1, 1, 0, 0, 0, 0, time.FixedZone("", 3600))}, 1},
 		{"string to bytes", c("v", str, "ab", ""), frame.NonNull(frame.Bytes), []any{[]byte("ab"), []byte{}}, 0},
 		{"string to json", c("v", str, `{"a": [1]}`, "nope", "null", `"\ud800"`, `"\ud83d\ude00"`), frame.NullableOf(frame.JSON), []any{`{"a":[1]}`, nil, nil, nil, `"\ud83d\ude00"`}, 3},
 		{"bool to string", c("v", frame.NonNull(frame.Bool), true, false), str, []any{"true", "false"}, 0},

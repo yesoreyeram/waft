@@ -135,6 +135,7 @@ func FuzzAvgPercentile(f *testing.F) {
 	f.Add(1e308, 1e308, -1e308, 50.0)
 	f.Add(-1.7976931348623157e308, 1.7976931348623157e308, 0.0, 25.0)
 	f.Add(1.0, 2.0, 3.0, 0.0)
+	f.Add(0.1, 0.1, 0.1, 50.0)
 	f.Fuzz(func(t *testing.T, a, b, c, p float64) {
 		for _, x := range []float64{a, b, c} {
 			if math.IsNaN(x) || math.IsInf(x, 0) {
@@ -162,7 +163,9 @@ func FuzzAvgPercentile(f *testing.F) {
 		for _, name := range []string{"avg", "p"} {
 			fd, _ := got.Field(name)
 			v, _ := frame.At[float64](fd, 0)
-			if math.IsNaN(v) || v < lo || v > hi {
+			// Rounding can move a finite mean one ulp past the range.
+			tol := 1e-12 * math.Max(math.Abs(lo), math.Abs(hi))
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < lo-tol || v > hi+tol {
 				t.Fatalf("%s of %v %v %v = %v, outside [%v, %v]", name, a, b, c, v, lo, hi)
 			}
 		}
