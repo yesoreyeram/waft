@@ -187,3 +187,15 @@ func TestNDJSONLoneSurrogateRejected(t *testing.T) {
 		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
 	}
 }
+
+// NDJSON input that is not valid UTF-8 is malformed, not silently replaced.
+func TestNDJSONInvalidUTF8Rejected(t *testing.T) {
+	x, err := NewNDJSON(Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), strings.NewReader("{\"a\":\"\xff\"}\n"))
+	if faults.CodeOf(err) != CodeSyntax {
+		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+	}
+}

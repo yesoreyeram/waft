@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"unicode/utf8"
 
 	"github.com/yesoreyeram/waft/faults"
 )
@@ -402,8 +403,10 @@ func (r *run) readNDJSON(rd io.Reader) error {
 		// encoding/json would replace a lone surrogate escape with U+FFFD, so
 		// the value would not be what the text says. The frame refuses such
 		// values, and so does the reader.
-		if json.Valid(line) && !pairedSurrogates(line) {
-			if err := r.malformed("a string holds an unpaired surrogate escape"); err != nil {
+		// Invalid UTF-8 would be replaced with U+FFFD the same way, so it is
+		// refused too, as the frame and CSV readers refuse it.
+		if !utf8.Valid(line) || (json.Valid(line) && !pairedSurrogates(line)) {
+			if err := r.malformed("a value is not valid UTF-8 or holds an unpaired surrogate escape"); err != nil {
 				return err
 			}
 			continue
