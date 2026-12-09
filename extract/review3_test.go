@@ -286,3 +286,37 @@ func TestJSONRecordBudgetWhileDecoding(t *testing.T) {
 		t.Fatalf("want %s, got %s", frame.ReasonByteCap, reasons(f))
 	}
 }
+
+// Non-ASCII text between a high surrogate and its low pair is refused.
+func TestJSONSurrogateGapRefused(t *testing.T) {
+	x, err := NewJSON(Spec{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), strings.NewReader(`[{"a":"\ud800é\udc00"}]`))
+	if faults.CodeOf(err) != CodeSyntax {
+		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+	}
+}
+
+// Lenient JSON refuses invalid UTF-8 instead of replacing it.
+func TestJSONLenientInvalidUTF8Refused(t *testing.T) {
+	x, err := NewJSON(Spec{Mode: Lenient}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), strings.NewReader("[{\"a\":\"\xff\"}]"))
+	if faults.CodeOf(err) != CodeSyntax {
+		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
+	}
+}
+
+// A long string inside a record counts toward the record budget while decoding.
+func TestJSONStringCountsWhileDecoding(t *testing.T) {
+	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}}, "")
+	payload := `[{"a":"` + strings.Repeat("x", 4096) + `"}]`
+	f := mustExtract(t, x, err, payload)
+	if f.Len() != 0 || !strings.Contains(reasons(f), frame.ReasonByteCap) {
+		t.Fatalf("rows %d, want byte_cap with 0 rows (%s)", f.Len(), reasons(f))
+	}
+}

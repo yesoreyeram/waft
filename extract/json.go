@@ -195,6 +195,13 @@ func (j *jsonReader) recordValue(depth int) (any, error) {
 func (j *jsonReader) from(tok json.Token, depth int, charged bool) (any, error) {
 	d, ok := tok.(json.Delim)
 	if !ok {
+		// A string is held as its bytes, so they are charged, as decodedBytes
+		// charges them for a value inside a cell.
+		if s, isStr := tok.(string); isStr {
+			if err := j.charge(int64(len(s))); err != nil {
+				return nil, err
+			}
+		}
 		return tok, nil
 	}
 	depth++
@@ -321,13 +328,9 @@ func (f failingReader) Read(p []byte) (int, error) {
 
 // readJSON reads one JSON document and the records at the root path.
 func (r *run) readJSON(rd io.Reader) error {
-	var src io.Reader = failingReader{rd}
-	if r.x.mode != Lenient {
-		// Strict input must reach the decoder unchanged: json.Decoder would
-		// replace invalid UTF-8 and lone surrogates with U+FFFD. Lenient mode
-		// keeps the per-cell handling.
-		src = &rawChecker{r: src}
-	}
+	// Input must reach the decoder unchanged: json.Decoder would replace
+	// invalid UTF-8, and in strict mode lone surrogates, with U+FFFD.
+	src := &rawChecker{r: failingReader{rd}, surrogates: r.x.mode != Lenient}
 	j := newJSONReader(src, r.x.limits.MaxDepth)
 	found := false
 	if err := r.walk(j, r.x.root, 0, &found); err != nil {
