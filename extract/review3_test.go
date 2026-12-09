@@ -143,3 +143,20 @@ func TestInferredStringChargedEncoded(t *testing.T) {
 		t.Fatalf("rows = %d, want the string row refused by the byte budget", f.Len())
 	}
 }
+
+// Decoded objects are charged for their memory, not only their encoding.
+func TestDecodedCompositesCharged(t *testing.T) {
+	x, err := NewNDJSON(Spec{Limits: Limits{MaxFrameBytes: 10000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := `{"v":[` + strings.TrimSuffix(strings.Repeat("{},", 1000), ",") + `]}`
+	payload := rec + "\n" + rec + "\n" + rec + "\n"
+	f, err := x.Extract(context.Background(), strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 0 {
+		t.Fatalf("rows = %d, want the composites refused by the byte budget", f.Len())
+	}
+}

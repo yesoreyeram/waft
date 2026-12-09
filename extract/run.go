@@ -367,10 +367,37 @@ func valueBytes(v value, jsonCol bool) int64 {
 		// The original text is retained until the frame is built, and the
 		// canonical form may be shorter or longer: the larger is charged.
 		return int64(max(len(v.s), canonicalJSONLen(v.s)))
-	case v.kind == vComposite || (jsonCol && v.kind != vText):
+	case v.kind == vComposite:
+		// The decoded tree is retained as well as its encoding, so both are
+		// charged: a composite can take much more memory than its text.
+		return int64(len(appendJSON(nil, v))) + decodedBytes(v.c)
+	case jsonCol && v.kind != vText:
 		return int64(len(appendJSON(nil, v)))
 	}
 	return int64(len(v.s))
+}
+
+// decodedBytes estimates the memory of a decoded JSON tree: object and array
+// headers, slots, keys and strings. It is deliberately generous.
+func decodedBytes(x any) int64 {
+	switch x := x.(type) {
+	case *object:
+		n := int64(64)
+		for i, k := range x.keys {
+			n += 32 + int64(len(k))
+			n += decodedBytes(x.vals[i])
+		}
+		return n
+	case []any:
+		n := int64(24)
+		for _, e := range x {
+			n += 16 + decodedBytes(e)
+		}
+		return n
+	case string:
+		return 16 + int64(len(x))
+	}
+	return 16
 }
 
 // mayBeJSON reports whether a column may hold JSON: a JSON column, or an
