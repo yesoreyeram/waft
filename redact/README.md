@@ -89,11 +89,14 @@ error messages before anything leaves the process. Standard library only.
   handler never sees another form of the value such as its `MarshalText` or
   `MarshalJSON` output. The text is written by the package's own formatter:
   `Error()` or `String()` if the type has one (`Format` is never called),
-  with the password of every URL userinfo in that text
-  (`scheme://user:password@host`) replaced by the mask whatever the rules,
-  since a method may write a URL itself (a custom error wrapping a
-  `*url.Error`); the rest of the message is kept, and a `user@` with no
-  password, or an `@` outside the authority, is left to the rules;
+  with the password of every userinfo in that text replaced by the mask
+  whatever the rules, in any form (`scheme://user:password@host`,
+  `//user:password@host`, `scheme:user:password@host`, which loses the
+  user name too), since a method may write a URL itself (a custom error
+  wrapping a `*url.Error`). The text is cut at `/`, `?`, `#` and white
+  space, and in each piece with an `@`, everything from the first `:` to
+  the last `@` is masked, quotes and `@` included; the rest of the message
+  is kept, and a `user@host` with no `:` is left to the rules;
   structs as `{Name:value}`, slices as `[a b]`, maps as `map[k:v]` with
   sorted keys, pointers as `&` and what they point to. A value with a part
   the formatter could not write (a cycle, a channel or function, a part past

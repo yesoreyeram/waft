@@ -277,44 +277,71 @@ func (f *formatter) method(m func() string) {
 	}
 }
 
-// maskURLPasswords returns s with the password of every URL userinfo in
-// it replaced by [Mask]: in each authority, the text after "://" up to
-// the next '/', '?', '#', space, quote or angle bracket, that holds an
-// '@', the text between the first ':' and the last '@'. A password that
-// is a mask already is kept, so the result is a fixed point. It reads s
-// once: an authority ends at the '/' of the next "://".
+// maskURLPasswords returns s with every password of a userinfo in it
+// replaced by [Mask], in whatever form a URL is written: "scheme://u:p@h",
+// "//u:p@h" (no scheme) and "scheme:u:p@h" (opaque) alike. It does not look
+// for "://": s is cut into runs at the characters that end a URL's
+// authority, '/', '?' and '#', and at white space, none of which a
+// userinfo holds unescaped; in each run that holds an '@', the text
+// between the first ':' (not that of a hashed mask) and the last '@' is
+// the password (with the scheme
+// of an opaque URL before it, it takes the user name too). Any other
+// character, quotes and '@' included, may be part of a password, so none
+// of it is left. A password that is a mask already is kept, so the result
+// is a fixed point. It reads s once.
 func maskURLPasswords(s string) string {
 	meter(len(s))
 	var b strings.Builder
-	rest, done := s, 0
-	for {
-		i := strings.Index(rest, "://")
-		if i < 0 {
-			break
+	done := 0
+	for start := 0; start < len(s); {
+		end := start + strings.IndexFunc(s[start:], isAuthorityEnd)
+		if end < start {
+			end = len(s)
 		}
-		start := len(s) - len(rest) + i + 3 // the authority
-		auth := s[start:]
-		if end := strings.IndexAny(auth, "/?#\" \t\r\n'<>`"); end >= 0 {
-			auth = auth[:end]
+		run := s[start:end]
+		if at := strings.LastIndexByte(run, '@'); at >= 0 {
+			if colon := userColon(run[:at]); colon >= 0 && !isMask(run[colon+1:at]) {
+				b.WriteString(s[done : start+colon+1])
+				b.WriteString(Mask)
+				done = start + at
+			}
 		}
-		rest = s[start+len(auth):]
-		at := strings.LastIndexByte(auth, '@')
-		if at < 0 {
-			continue
-		}
-		colon := strings.IndexByte(auth[:at], ':')
-		if colon < 0 || isMask(auth[colon+1:at]) {
-			continue
-		}
-		b.WriteString(s[done : start+colon+1])
-		b.WriteString(Mask)
-		done = start + at
+		start = end + 1
 	}
 	if done == 0 {
 		return s
 	}
 	b.WriteString(s[done:])
 	return b.String()
+}
+
+// userColon returns the index of the first ':' in the userinfo u that is
+// not the ':' of a hashed mask, "[redacted:0123abcd]", or -1: a mask
+// written in place of a user name is not where a password starts, and
+// redacting the text again must not take it for one.
+func userColon(u string) int {
+	for i := 0; i < len(u); i++ {
+		if u[i] != ':' {
+			continue
+		}
+		if start := i - len(maskPrefix); start >= 0 && start+len(maskPrefix)+10 <= len(u) &&
+			isMask(u[start:start+len(maskPrefix)+10]) {
+			i = start + len(maskPrefix) + 9 // past the mask
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// isAuthorityEnd reports whether c ends the authority of a URL, or is
+// white space (see [maskURLPasswords]).
+func isAuthorityEnd(c rune) bool {
+	switch c {
+	case '/', '?', '#', ' ', '\t', '\n', '\r', '\v', '\f':
+		return true
+	}
+	return false
 }
 
 // copyCost is the number of extra visits that calling a method of

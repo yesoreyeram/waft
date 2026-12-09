@@ -1,13 +1,16 @@
 package redact
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHeader(t *testing.T) {
@@ -545,7 +548,7 @@ func TestMethodURLPasswordMasked(t *testing.T) {
 		"joined":            {userWrapper{errors.Join(ue, errors.New("x"))}, "user: Get \"https://u:[redacted]@example.com/p\": timeout\nx"},
 		"message":           {errors.New("dial postgres://app:hunter2@db:5432/app and ftp://a:b%40c@h/"), "dial postgres://app:[redacted]@db:5432/app and ftp://a:[redacted]@h/"},
 		"stringer":          {urlStringer{}, "conn https://u:[redacted]@example.com/db"},
-		"at in path":        {errors.New("see https://example.com/u:hunter2@x"), "see https://example.com/u:hunter2@x"},
+		"at in path":        {errors.New("see https://example.com/u:hunter2@x"), "see https://example.com/u:[redacted]@x"},
 		"no password":       {errors.New("https://u@example.com/"), "https://u@example.com/"},
 	}
 	// Rules of ClassPII only: none of them matches a URL password.
@@ -556,12 +559,12 @@ func TestMethodURLPasswordMasked(t *testing.T) {
 				t.Errorf("%s: format = %q, want %q", name, got, tt.want)
 			}
 			a := r.Attr(slog.Any("e", tt.v)).Value.String()
-			if name != "at in path" && strings.Contains(a, "hunter2") {
+			if strings.Contains(a, "hunter2") {
 				t.Errorf("%s: Attr = %q", name, a)
 			}
 			if err, ok := tt.v.(error); ok {
 				once := r.Error(err)
-				if name != "at in path" && strings.Contains(once, "hunter2") {
+				if strings.Contains(once, "hunter2") {
 					t.Errorf("%s: Error = %q", name, once)
 				}
 				if twice := r.Error(errors.New(once)); twice != once {
@@ -573,4 +576,107 @@ func TestMethodURLPasswordMasked(t *testing.T) {
 	if got := maskURLPasswords("a://u:" + Mask + "@h b://v:[redacted:0123abcd]@h"); got != "a://u:"+Mask+"@h b://v:[redacted:0123abcd]@h" {
 		t.Errorf("masks masked again: %q", got)
 	}
+	// The ':' of a hashed mask in place of a user name does not start a
+	// password (found by FuzzAttrIdempotent).
+	for in, want := range map[string]string{
+		"[redacted:0123abcd]0000000@00":    "[redacted:0123abcd]0000000@00",
+		"[redacted:0123abcd]:hunter2@h":    "[redacted:0123abcd]:" + Mask + "@h",
+		"//[redacted:0123abcd]:hunter2@h/": "//[redacted:0123abcd]:" + Mask + "@h/",
+	} {
+		if got := maskURLPasswords(in); got != want {
+			t.Errorf("maskURLPasswords(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestMethodURLPasswordForms checks the password of a userinfo is masked
+// in method text in every form a URL is written, not only after "://":
+// a URL with no scheme, "//u:p@h", and an opaque one, "scheme:u:p@h", as
+// the message of a *url.Error wrapped by fmt.Errorf, which the formatter
+// does not write itself; and a password with characters a userinfo
+// allows, an apostrophe or an '@', which ended the authority too soon.
+// Each is checked through Error, Attr and the handler, with rules that
+// match no URL password and with the defaults.
+func TestMethodURLPasswordForms(t *testing.T) {
+	x := errors.New("x")
+	cases := map[string]struct {
+		err  error
+		want string // the message as Error gives it under ClassPII
+	}{
+		"no scheme": {fmt.Errorf("request: %w", &url.Error{Op: "Get", URL: "//user:hunter2@db/p", Err: x}),
+			`request: Get "//user:[redacted]@db/p": x`},
+		"opaque": {fmt.Errorf("request: %w", &url.Error{Op: "Get", URL: "https:user:hunter2@db", Err: x}),
+			`request: Get "https:[redacted]@db": x`},
+		"apostrophe": {errors.New("dial postgres://u:alpha'hunter2@db/x: timeout"),
+			"dial postgres://u:[redacted]@db/x: timeout"},
+		"apostrophe wrapped": {fmt.Errorf("w: %w", errors.New("dial postgres://u:it's-hunter2@db/x")),
+			"w: dial postgres://u:[redacted]@db/x"},
+		"at in password":    {errors.New("dial postgres://u:p@hunter2@db/x"), "dial postgres://u:[redacted]@db/x"},
+		"quote in password": {errors.New(`dial "postgres://u:a"hunter2@db/x"`), `dial "postgres://u:[redacted]@db/x"`},
+		"plain":             {errors.New("dial u:hunter2@db"), "dial u:[redacted]@db"},
+		"query and path":    {errors.New("GET https://u:hunter2@h:8080/p?q=1#f"), "GET https://u:[redacted]@h:8080/p?q=1#f"},
+		"user kept":         {errors.New("ssh deploy@build-01"), "ssh deploy@build-01"},
+		"two urls":          {errors.New("a //u:hunter2@h b https:v:hunter2@k"), "a //u:[redacted]@h b https:[redacted]@k"},
+	}
+	for _, r := range []*Redactor{newDefault(t, WithClasses(ClassPII)), newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		pii := r.maskPasswords == false && r.hashKey == nil
+		for name, tt := range cases {
+			once := r.Error(tt.err)
+			if pii && once != tt.want {
+				t.Errorf("%s: Error = %q, want %q", name, once, tt.want)
+			}
+			if strings.Contains(once, "hunter2") {
+				t.Errorf("%s: Error = %q", name, once)
+			}
+			if twice := r.Error(errors.New(once)); twice != once {
+				t.Errorf("%s: Error not idempotent: %q, then %q", name, once, twice)
+			}
+			if a := r.Attr(slog.Any("err", tt.err)).Value.String(); strings.Contains(a, "hunter2") {
+				t.Errorf("%s: Attr = %q", name, a)
+			}
+			var c capture
+			rec := slog.NewRecord(time.Time{}, slog.LevelInfo, "m", 0)
+			rec.AddAttrs(slog.Any("err", tt.err))
+			if err := NewHandler(&c, r).Handle(context.Background(), rec); err != nil {
+				t.Fatal(err)
+			}
+			if h := c.attrs[0].Value.String(); strings.Contains(h, "hunter2") {
+				t.Errorf("%s: handler = %q", name, h)
+			}
+		}
+	}
+}
+
+// FuzzMaskURLPasswords checks that the password masking of method text is
+// a fixed point, leaves text with no '@' as it is, and never leaves the
+// password of a URL whose text the url package parses with one.
+func FuzzMaskURLPasswords(f *testing.F) {
+	f.Add("dial postgres://u:alpha'hunter2@db/x: timeout")
+	f.Add(`Get "//user:hunter2@db/p": x`)
+	f.Add("https:user:hunter2@db")
+	f.Add("a://u:p@ss@h/ b")
+	f.Add("[redacted:0123abcd]0000000@00 [redacted:0123abcd]:x@h")
+	f.Fuzz(func(t *testing.T, s string) {
+		once := maskURLPasswords(s)
+		if twice := maskURLPasswords(once); twice != once {
+			t.Fatalf("not a fixed point: %q -> %q -> %q", s, once, twice)
+		}
+		if !strings.Contains(s, "@") && once != s {
+			t.Fatalf("changed text with no '@': %q -> %q", s, once)
+		}
+		for _, field := range strings.Fields(s) {
+			u, err := url.Parse(field)
+			if err != nil || u.User == nil {
+				continue
+			}
+			pw, ok := u.User.Password()
+			if !ok || len(pw) < 4 || strings.Contains(Mask, pw) || isMask(pw) {
+				continue
+			}
+			got := maskURLPasswords(field)
+			if strings.Contains(got, pw) && !strings.Contains(strings.Replace(field, pw, "", 1), pw) {
+				t.Fatalf("%q -> %q keeps the password %q", field, got, pw)
+			}
+		}
+	})
 }

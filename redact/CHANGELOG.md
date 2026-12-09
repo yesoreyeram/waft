@@ -337,6 +337,17 @@ All notable changes to this module are documented here. The format follows
   replaced by the mask whatever the rules; the URL of a `*url.Error` too.
   `TestURLHandBuilt`, `TestFormattedURLPasswordMasked` and `FuzzURLFields`
   cover these paths.
+- Method text is masked for userinfo in every form a URL takes, not only
+  after `://`. A `*url.Error` wrapped by `fmt.Errorf` is written by its
+  wrapper's `Error`, not by the formatter, and a URL with no scheme
+  (`//user:hunter2@db/p`) or an opaque one (`https:user:hunter2@db`) was
+  not found; nor was a password holding an apostrophe, which ended the
+  authority before its last `@`. The text is now cut only at `/`, `?`,
+  `#` and white space, and in each piece that holds an `@`, the text from
+  the first `:` to the last `@` is the mask. `TestMethodURLPasswordForms`
+  checks each form through `Error`, `Attr` and the handler;
+  `FuzzMaskURLPasswords` checks the fixed point and that no password the
+  url package parses is left.
 - The password of every URL in the text of an `Error` or `String` method
   is masked by the formatter, whatever the rules. An error from outside
   the standard library that wraps a `*url.Error` writes its message, URL
