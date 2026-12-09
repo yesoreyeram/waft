@@ -97,21 +97,16 @@ func Filter(ctx context.Context, f *frame.Frame, p Predicate, opts ...Option) (*
 	if err != nil {
 		return nil, err
 	}
-	var rows []int
-	fieldless := len(f.Schema()) == 0
-	if fieldless && f.Len() > 0 {
-		// Without fields every row is alike, so the predicate is evaluated once
-		// and only as many rows as the result holds are kept.
-		if e(0) == tTrue {
-			for r := range min(f.Len(), c.limits.MaxRows+1) {
-				rows = append(rows, r)
-			}
+	// Without fields every row is alike, so the predicate is evaluated once and
+	// the result is all of the rows or none of them: no row list is built.
+	if len(f.Schema()) == 0 {
+		if f.Len() > 0 && e(0) == tTrue {
+			return gather(ctx, f, sources(f), allRows(f), c.limits)
 		}
+		return gather(ctx, f, sources(f), pick([]int{}), c.limits)
 	}
+	var rows []int
 	for r := range f.Len() {
-		if fieldless {
-			break
-		}
 		if err := checkCtx(ctx, r); err != nil {
 			return nil, err
 		}

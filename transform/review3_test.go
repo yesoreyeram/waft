@@ -60,3 +60,13 @@ func TestToWideNoLabelsEmptyKeepsFields(t *testing.T) {
 		t.Fatalf("value field lost; fields = %v", got.Schema())
 	}
 }
+
+// The series of a ToWide without labels counts against MaxFields.
+func TestToWideNoLabelsFieldLimit(t *testing.T) {
+	f := build(t, c("t", frame.NullableOf(frame.Time), nil), c("v", frame.NullableOf(frame.Float64), 1.0))
+	_, err := transform.ToWide(ctx, f, transform.WideSpec{Time: "t", Values: []string{"v"}},
+		transform.WithLimits(transform.Limits{MaxFields: 1}))
+	if err == nil {
+		t.Fatal("two output fields accepted under MaxFields 1")
+	}
+}

@@ -71,7 +71,11 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 	points := map[[2]int]int{} // (time, series) -> row
 	if len(spec.Labels) == 0 {
 		// Without labels there is one series, whatever the rows hold, so its
-		// value fields are kept even for an empty input.
+		// value fields are kept even for an empty input. It counts against
+		// MaxFields like any series.
+		if n := 1 + len(valueCols); n > c.limits.MaxFields {
+			return nil, errorf(CodeFieldLimit, "ToWide: more than %d fields", c.limits.MaxFields)
+		}
 		series[""] = 0
 		seriesRows = append(seriesRows, 0)
 	}
