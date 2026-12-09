@@ -127,8 +127,19 @@ func GroupBy(ctx context.Context, f *frame.Frame, keys []string, aggs []Agg, opt
 	if len(keys) == 0 {
 		first = []int{-1} // one group, even without rows
 	}
+	// Without keys and with only row counts, every count is the number of
+	// rows, so the rows need not be scanned.
+	rows := f.Len()
+	if len(keys) == 0 && countsOnly(accs) {
+		for _, a := range accs {
+			c := a.(*counter)
+			c.n = grow(c.n, 0, 0)
+			c.n[0] = int64(rows)
+		}
+		rows = 0
+	}
 	var key []byte
-	for r := range f.Len() {
+	for r := range rows {
 		if err := checkCtx(ctx, r); err != nil {
 			return nil, err
 		}
@@ -463,6 +474,16 @@ func (a *percentile) value(g int) any {
 	return a.col.fromFloat(lerp(v[lo], v[hi], rank-float64(lo)))
 }
 
+// countsOnly reports whether every accumulator counts rows, with no field.
+func countsOnly(accs []accumulator) bool {
+	for _, a := range accs {
+		if c, ok := a.(*counter); !ok || c.col != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // lerp interpolates between a <= b at fraction t in (0, 1). For endpoints
 // of the same sign b-a cannot overflow and the result is exact at equal
 // endpoints; for opposite signs the weighted form is used, since b-a may
@@ -471,7 +492,9 @@ func lerp(a, b, t float64) float64 {
 	if a == b {
 		return a // also Inf == Inf, where b-a would be NaN
 	}
-	if (a < 0) != (b < 0) {
+	// Infinite endpoints also use the weighted form: b-a is infinite or NaN
+	// there, while each weighted term stays at the endpoint's infinity.
+	if (a < 0) != (b < 0) || math.IsInf(a, 0) || math.IsInf(b, 0) {
 		return a*(1-t) + b*t
 	}
 	return a + (b-a)*t

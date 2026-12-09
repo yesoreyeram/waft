@@ -114,12 +114,20 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 	}
 	tfd := timeCol.fd
 	defs := []frame.FieldDef{{Name: tfd.Name(), Type: frame.NonNull(frame.Time), Meta: tfd.Meta()}}
+	// Generated names are charged to the byte limit as they are made, so
+	// long label values cannot multiply into an unbounded amount of text.
+	var nameBytes int64
 	for _, sr := range seriesRows {
 		for _, vc := range valueCols {
 			m := vc.fd.Meta()
 			m.Classification = frame.MoreSensitive(m.Classification, labelClass)
+			name := seriesName(vc.fd.Name(), labelCols, sr)
+			nameBytes += int64(len(name))
+			if nameBytes > c.limits.MaxBytes {
+				return nil, errorf(CodeFieldLimit, "ToWide: generated field names exceed %d bytes", c.limits.MaxBytes)
+			}
 			defs = append(defs, frame.FieldDef{
-				Name: seriesName(vc.fd.Name(), labelCols, sr),
+				Name: name,
 				Type: frame.NullableOf(vc.kind),
 				Meta: m,
 			})
@@ -282,8 +290,10 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 		case isNumber(vc.kind) && isNumber(kind):
 			kind = frame.Float64
 		default:
-			return nil, errorf(CodeTypeMismatch, "ToLong: value field %q has kind %s, field %q has kind %s",
-				fields[i+1], vc.kind, fields[0], cols[0].kind)
+			// Field names may be generated from label values, so the error
+			// gives positions only.
+			return nil, errorf(CodeTypeMismatch, "ToLong: value field %d has kind %s, value field 0 has kind %s",
+				i+1, vc.kind, cols[0].kind)
 		}
 		meta0.Classification = frame.MoreSensitive(meta0.Classification, vc.fd.Meta().Classification)
 	}

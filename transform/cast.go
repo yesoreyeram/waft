@@ -1,6 +1,7 @@
 package transform
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -77,7 +78,7 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 	// builder mark the result truncated.
 	col := newColumn(fd)
 	vals := make([]any, capRows(f.Len(), c.limits.MaxRows))
-	failed := 0
+	failedRow := make([]bool, len(vals))
 	for r := range vals {
 		if err := checkCtx(ctx, r); err != nil {
 			return nil, err
@@ -91,23 +92,17 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 			if !to.Nullable {
 				return nil, errorf(CodeCastFailed, "Cast: field %q row %d cannot be converted from %s to %s", field, r, from, to.Kind)
 			}
-			failed++
+			failedRow[r] = true
 			v = nil
 		}
 		vals[r] = v
-	}
-	if failed > 0 {
-		meta.Reasons = append(meta.Reasons, frame.Reason{
-			Code:    ReasonCastNull,
-			Message: fmt.Sprintf("%d values of field %q could not be converted to %s", failed, field, to.Kind),
-			Count:   failed,
-		})
 	}
 	out, err := newOutput(f.Name(), defs, meta, c.limits, len(vals))
 	if err != nil {
 		return nil, err
 	}
 	row := make([]any, len(srcs))
+	added := 0
 	for r, v := range vals {
 		if err := checkCtx(ctx, r); err != nil {
 			return nil, err
@@ -119,11 +114,25 @@ func Cast(ctx context.Context, f *frame.Frame, field string, to frame.Type, opts
 				row[i] = cell(s.fd, r)
 			}
 		}
-		if ok, err := out.add(row...); err != nil {
+		ok, err := out.add(row...)
+		if err != nil {
 			return nil, err
-		} else if !ok {
+		}
+		if !ok {
 			break
 		}
+		if failedRow[r] {
+			added++
+		}
+	}
+	// Count only the failures in rows that were kept, so a row cut by the
+	// limits is not reported.
+	if added > 0 {
+		out.b.Meta.Reasons = append(out.b.Meta.Reasons, frame.Reason{
+			Code:    ReasonCastNull,
+			Message: fmt.Sprintf("%d values of field %q could not be converted to %s", added, field, to.Kind),
+			Count:   added,
+		})
 	}
 	return out.build()
 }
@@ -274,9 +283,10 @@ func encodable(t time.Time) bool {
 // isNullLiteral reports whether the valid JSON value raw is null: a frame
 // stores it as a null, so a cast from a string would turn a value into a
 // null silently.
+// isNullLiteral reports whether raw, which is valid JSON, is the null literal.
+// It checks the text only, so large values are not decoded.
 func isNullLiteral(raw []byte) bool {
-	var v any
-	return json.Unmarshal(raw, &v) == nil && v == nil
+	return bytes.Equal(bytes.Trim(raw, " \t\r\n"), []byte("null"))
 }
 
 // pairedSurrogates reports whether every \u escape of a UTF-16 surrogate in
