@@ -117,11 +117,11 @@ func (p compare) bind(f *frame.Frame) (eval, error) {
 	}
 	k := fd.Type().Kind
 	if p.op != opEq && p.op != opNe && !orderable(k) {
-		return nil, errorf(CodeTypeMismatch, "%s: field %q of kind %s has no order", opNames[p.op], p.field, k)
+		return nil, errorf(CodeTypeMismatch, "%s: field %s of kind %s has no order", opNames[p.op], fieldNameOf(p.field, fd.Meta().Classification), k)
 	}
 	lit, err := newLiteral(k, p.value)
 	if err != nil {
-		return nil, wrapf(err, faults.CodeOf(err), "%s: value for field %q of kind %s", opNames[p.op], p.field, k)
+		return nil, wrapf(err, faults.CodeOf(err), "%s: value for field %s of kind %s", opNames[p.op], fieldNameOf(p.field, fd.Meta().Classification), k)
 	}
 	c := newColumn(fd)
 	o := p.op
@@ -152,7 +152,7 @@ func (p in) bind(f *frame.Frame) (eval, error) {
 	lits := make([]literal, len(p.values))
 	for i, v := range p.values {
 		if lits[i], err = newLiteral(k, v); err != nil {
-			return nil, wrapf(err, faults.CodeOf(err), "In: value %d for field %q of kind %s", i, p.field, k)
+			return nil, wrapf(err, faults.CodeOf(err), "In: value %d for field %s of kind %s", i, fieldNameOf(p.field, fd.Meta().Classification), k)
 		}
 	}
 	c := newColumn(fd)
@@ -197,7 +197,7 @@ func (p stringMatch) bind(f *frame.Frame) (eval, error) {
 		return nil, err
 	}
 	if k := fd.Type().Kind; k != frame.String {
-		return nil, errorf(CodeTypeMismatch, "%s: field %q has kind %s, want string", p.name, p.field, k)
+		return nil, errorf(CodeTypeMismatch, "%s: field %s has kind %s, want string", p.name, fieldNameOf(p.field, fd.Meta().Classification), k)
 	}
 	c := newColumn(fd)
 	return func(r int) truth {

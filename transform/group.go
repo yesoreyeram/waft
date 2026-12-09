@@ -222,7 +222,7 @@ func newAccumulator(f *frame.Frame, a Agg) (frame.FieldDef, accumulator, error) 
 	def.Meta.Classification = fd.Meta().Classification
 	numeric := k == frame.Int64 || k == frame.Float64 || k == frame.Duration
 	mismatch := func() error {
-		return errorf(CodeTypeMismatch, "GroupBy: %s of field %q of kind %s", a.Op, a.Field, k)
+		return errorf(CodeTypeMismatch, "GroupBy: %s of field %s of kind %s", a.Op, fieldNameOf(a.Field, fd.Meta().Classification), k)
 	}
 	switch a.Op {
 	case OpCountField:

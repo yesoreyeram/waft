@@ -106,3 +106,37 @@ func TestOverflowErrorHidesPIIFieldName(t *testing.T) {
 		t.Fatalf("error quotes the PII label: %v", err)
 	}
 }
+
+// A custom classification is not public, so a name built from its label is not quoted.
+func TestOverflowErrorHidesCustomClassName(t *testing.T) {
+	const email = "pii-user@example.com"
+	b, err := frame.NewBuilder([]frame.FieldDef{
+		{Name: "t", Type: frame.NonNull(frame.Time), Meta: frame.FieldMeta{Role: frame.RoleTime}},
+		{Name: "label", Type: frame.NonNull(frame.String), Meta: frame.FieldMeta{Role: frame.RoleDimension, Classification: frame.Classification("custom")}},
+		{Name: "v", Type: frame.NonNull(frame.Int64), Meta: frame.FieldMeta{Role: frame.RoleMetric}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, v := range []int64{math.MaxInt64, 1} {
+		if err := b.AppendRow(when.Add(time.Duration(i)*time.Second), email, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide, err := transform.ToWide(ctx, f, transform.WideSpec{Time: "t", Labels: []string{"label"}, Values: []string{"v"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = transform.GroupBy(ctx, wide, nil, []transform.Agg{transform.Sum(wide.Schema()[1].Name, "s")})
+	if err == nil {
+		t.Fatal("overflow not reported")
+	}
+	if strings.Contains(err.Error(), email) {
+		t.Fatalf("error quotes the PII label: %v", err)
+	}
+}

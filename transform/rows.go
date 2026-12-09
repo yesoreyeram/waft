@@ -165,7 +165,7 @@ func Rename(ctx context.Context, f *frame.Frame, names map[string]string, opts .
 			srcs[i].def.Name = n
 		}
 		if seen[srcs[i].def.Name] {
-			return nil, errorf(CodeInvalidArgument, "two fields would be named %q", srcs[i].def.Name)
+			return nil, errorf(CodeInvalidArgument, "two fields would be named %s", fieldNameOf(srcs[i].def.Name, srcs[i].def.Meta.Classification))
 		}
 		seen[srcs[i].def.Name] = true
 	}

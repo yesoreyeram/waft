@@ -55,7 +55,7 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 	}
 	timeCol, labelCols, valueCols := cols[0], cols[1:1+len(spec.Labels)], cols[1+len(spec.Labels):]
 	if timeCol.kind != frame.Time {
-		return nil, errorf(CodeTypeMismatch, "ToWide: time field %q has kind %s, want time", spec.Time, timeCol.kind)
+		return nil, errorf(CodeTypeMismatch, "ToWide: time field %s has kind %s, want time", fieldNameOf(spec.Time, timeCol.fd.Meta().Classification), timeCol.kind)
 	}
 	for i, lc := range labelCols {
 		if lc.kind != frame.String {
@@ -156,7 +156,7 @@ func ToWide(ctx context.Context, f *frame.Frame, spec WideSpec, opts ...Option) 
 	if skipped > 0 {
 		meta.Reasons = append(meta.Reasons, frame.Reason{
 			Code:    ReasonNullTimeSkipped,
-			Message: fmt.Sprintf("%d rows with a null time in field %q were skipped", skipped, spec.Time),
+			Message: fmt.Sprintf("%d rows with a null time in field %s were skipped", skipped, fieldNameOf(spec.Time, timeCol.fd.Meta().Classification)),
 			Count:   skipped,
 		})
 	}
@@ -269,7 +269,7 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 		return nil, err
 	}
 	if k := tfd.Type().Kind; k != frame.Time {
-		return nil, errorf(CodeTypeMismatch, "ToLong: time field %q has kind %s, want time", spec.Time, k)
+		return nil, errorf(CodeTypeMismatch, "ToLong: time field %s has kind %s, want time", fieldNameOf(spec.Time, tfd.Meta().Classification), k)
 	}
 	fields := spec.Fields
 	if len(fields) == 0 {
@@ -283,7 +283,7 @@ func ToLong(ctx context.Context, f *frame.Frame, spec LongSpec, opts ...Option) 
 		return nil, errorf(CodeInvalidArgument, "ToLong: no value fields")
 	}
 	if slices.Contains(fields, spec.Time) {
-		return nil, errorf(CodeInvalidArgument, "ToLong: time field %q is also a value field", spec.Time)
+		return nil, errorf(CodeInvalidArgument, "ToLong: time field %s is also a value field", fieldNameOf(spec.Time, tfd.Meta().Classification))
 	}
 	if err := distinct([]string{spec.Time, spec.Series, spec.Value}); err != nil {
 		return nil, err

@@ -107,15 +107,23 @@ func category(code string) faults.Category {
 	}
 }
 
-// fieldName names a field in an error. A field whose data is PII or
-// confidential may be named from label values (see [ToWide]), so such a field
-// is described by its classification instead of its name.
+// fieldName names a field in an error (see [fieldNameOf]).
 func fieldName(fd *frame.Field) string {
-	switch cl := fd.Meta().Classification; cl {
-	case frame.ClassPII, frame.ClassConfidential:
-		return "a " + string(cl) + " field"
+	return fieldNameOf(fd.Name(), fd.Meta().Classification)
+}
+
+// fieldNameOf names a field in an error only when its data is public or
+// internal. A name may be built from label values (see [ToWide]), so any other
+// field, including one with no classification, is described by its
+// classification instead.
+func fieldNameOf(name string, cl frame.Classification) string {
+	switch cl {
+	case frame.ClassPublic, frame.ClassInternal:
+		return fmt.Sprintf("%q", name)
+	case "":
+		return "an unclassified field"
 	}
-	return fmt.Sprintf("%q", fd.Name())
+	return "a " + string(cl) + " field"
 }
 
 // errorf returns a classified error with an internal detail. Callers pass
