@@ -49,6 +49,10 @@ run = "scripts/check.sh layers"
 description = "Tests with -race and coverage in every module"
 run = "scripts/check.sh test"
 
+[tasks."test:full"]
+description = "Tests without -race in every module, at the full size that -race scales down"
+run = "scripts/check.sh test-full"
+
 [tasks.vuln]
 description = "govulncheck in every module"
 run = "scripts/check.sh vuln"
@@ -63,7 +67,7 @@ depends = ["work:check", "fmt", "vet", "staticcheck", "tidy", "layers"]
 
 [tasks.check]
 description = "Everything a pull request must pass: lint, tests and govulncheck"
-depends = ["lint", "test", "vuln"]
+depends = ["lint", "test", "test:full", "vuln"]
 
 # --- Workflow helpers -------------------------------------------------------
 
