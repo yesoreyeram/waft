@@ -29,14 +29,21 @@ const (
 	vNumber                 // JSON number; s is its text
 	vString                 // JSON string
 	vComposite              // JSON object or array, in c
+	vCell                   // converted to its declared column type: c is the cell (nil for null)
 )
 
 // value is one decoded value.
 type value struct {
 	kind vkind
 	s    string
-	c    any // *object or []any
+	c    any // *object, []any, or the cell of a vCell
 }
+
+// heldCellBytes is the in-memory size of a value on 64-bit platforms. The
+// records held while reading count it per cell, plus text, toward
+// MaxFrameBytes; it is more than any frame slot (at most 24 bytes plus one
+// for validity), so a frame built from them fits the same budget.
+const heldCellBytes = 40
 
 // member is a key and its value in a record.
 type member struct {
@@ -98,8 +105,10 @@ type run struct {
 	recs  []record
 	row   int // records begun so far
 
-	skipped, firstSkipped int // lenient: malformed records
-	dropped               int // values in columns beyond MaxColumns
+	skipped, firstSkipped int             // lenient: malformed records
+	dropped               map[string]bool // inferred columns beyond MaxColumns
+	invalid               []int           // lenient: values that did not convert, by column
+	held                  int64           // estimated bytes of recs (see heldCellBytes)
 	stop                  frame.Reason
 	stopped               bool
 }
@@ -144,6 +153,8 @@ func (x *extractor) Extract(ctx context.Context, rd io.Reader) (*frame.Frame, er
 			r.stopAt(frame.ReasonRowCap, fmt.Sprintf("row limit %d reached", l.MaxRows))
 		case errors.Is(err, errLineLimit):
 			r.stopAt(ReasonLineCap, fmt.Sprintf("line limit %d bytes reached", l.MaxLineBytes))
+		case errors.Is(err, errFrameLimit):
+			r.stopAt(frame.ReasonByteCap, fmt.Sprintf("frame byte limit %d reached", l.MaxFrameBytes))
 		case errors.Is(err, errDepthLimit):
 			r.stopAt(ReasonDepthCap, fmt.Sprintf("depth limit %d reached", l.MaxDepth))
 		default:
@@ -164,12 +175,15 @@ func (r *run) begin() error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	if len(r.recs) >= r.x.limits.MaxRows {
+	if r.full() {
 		return errRowLimit
 	}
 	r.row++
 	return nil
 }
+
+// full reports whether the frame has MaxRows rows.
+func (r *run) full() bool { return len(r.recs) >= r.x.limits.MaxRows }
 
 // malformed reports the current record as malformed: an error in strict
 // mode, a skipped record in lenient mode. msg must not hold payload text.
@@ -196,12 +210,16 @@ func (r *run) declare(keys []string, origin func(string) string) {
 }
 
 // column returns the index of the inferred column for key, adding it if
-// there is room, or -1.
+// there is room, or -1 after recording key as dropped.
 func (r *run) column(key string, origin func(string) string) int {
 	if i, ok := r.index[key]; ok {
 		return i
 	}
 	if len(r.cols) >= r.x.limits.MaxColumns {
+		if r.dropped == nil {
+			r.dropped = map[string]bool{}
+		}
+		r.dropped[key] = true
 		return -1
 	}
 	r.index[key] = len(r.cols)
@@ -213,7 +231,8 @@ func keyPath(k string) string { return k }
 
 func jsonKeyPath(k string) string { return formatPath([]segment{{key: k, index: -1}}) }
 
-// add accepts a record.
+// add accepts a record. It returns errFrameLimit, without adding it, when
+// the record would take the records held past MaxFrameBytes.
 func (r *run) add(src source) error {
 	rec := record{row: r.row}
 	if r.index == nil {
@@ -221,8 +240,7 @@ func (r *run) add(src source) error {
 		for i := range r.cols {
 			rec.vals[i] = src.get(&r.cols[i])
 		}
-		r.recs = append(r.recs, rec)
-		return nil
+		return r.keep(rec)
 	}
 	ms, msg := src.members()
 	if msg != "" {
@@ -237,10 +255,10 @@ func (r *run) add(src source) error {
 			return r.malformed(fmt.Sprintf("key %d is empty or not valid UTF-8", n+1))
 		}
 	}
+	ncols := len(r.cols)
 	for _, m := range ms {
 		i := r.column(m.key, origin)
 		if i < 0 {
-			r.dropped++
 			continue
 		}
 		for len(rec.vals) <= i {
@@ -248,8 +266,66 @@ func (r *run) add(src source) error {
 		}
 		rec.vals[i] = m.v
 	}
+	err := r.keep(rec)
+	if errors.Is(err, errFrameLimit) {
+		// The record does not fit: it leaves no column behind.
+		for _, c := range r.cols[ncols:] {
+			delete(r.index, c.name)
+		}
+		r.cols = r.cols[:ncols]
+	}
+	return err
+}
+
+// keep checks rec against the byte budget and its columns, then holds it.
+// A value of a typed column is converted now, so a bad value is reported
+// at its row, before any later malformed record: an error in strict mode,
+// a null counted as invalid in lenient mode. Text that is not valid UTF-8
+// can only be a string, so it is checked now in inferred columns too.
+func (r *run) keep(rec record) error {
+	var size int64
+	for _, v := range rec.vals {
+		size += heldCellBytes + int64(len(v.s))
+	}
+	if r.held+size > r.x.limits.MaxFrameBytes {
+		return errFrameLimit
+	}
+	strict := r.x.mode == Strict
+	for i := range rec.vals {
+		c, v := &r.cols[i], &rec.vals[i]
+		if c.kind == frame.KindInvalid {
+			if v.kind == vText && !utf8.ValidString(v.s) {
+				if strict {
+					return rowError(CodeValueInvalid, rec.row, c.path, "value does not convert to string")
+				}
+				r.countInvalid(i)
+				*v = value{kind: vNull}
+			}
+			continue
+		}
+		cell, ok := convert(c.kind, *v)
+		if !ok {
+			if strict {
+				return rowError(CodeValueInvalid, rec.row, c.path, "value does not convert to "+c.kind.String())
+			}
+			r.countInvalid(i)
+			cell = nil
+		}
+		if (cell == nil || cell == frame.Missing) && !c.nullable && strict {
+			return rowError(CodeValueInvalid, rec.row, c.path, "no value for a non-nullable column")
+		}
+		*v = value{kind: vCell, c: cell}
+	}
+	r.held += size
 	r.recs = append(r.recs, rec)
 	return nil
+}
+
+func (r *run) countInvalid(i int) {
+	for len(r.invalid) <= i {
+		r.invalid = append(r.invalid, 0)
+	}
+	r.invalid[i]++
 }
 
 // build converts the records into a frame.
@@ -280,7 +356,6 @@ func (r *run) build() (*frame.Frame, error) {
 	if err != nil { // names were checked; unreachable in practice
 		return nil, faults.Wrap(err, faults.Invalid, CodeSyntax, publicMessage(CodeSyntax))
 	}
-	invalid := make([]int, len(r.cols))
 	vals := make([]any, len(r.cols))
 	for n, rec := range r.recs {
 		if n%1024 == 0 {
@@ -290,16 +365,12 @@ func (r *run) build() (*frame.Frame, error) {
 		}
 		for i := range r.cols {
 			c := &r.cols[i]
+			// Typed values were converted and checked while reading (see
+			// keep), and an inferred kind accepts every value it was
+			// inferred from, so this conversion does not fail.
 			cell, ok := convert(c.kind, rec.at(i))
 			if !ok {
-				if !lenient {
-					return nil, rowError(CodeValueInvalid, rec.row, c.path, "value does not convert to "+c.kind.String())
-				}
-				invalid[i]++
-				cell = nil
-			}
-			if (cell == nil || cell == frame.Missing) && !c.nullable && !lenient {
-				return nil, rowError(CodeValueInvalid, rec.row, c.path, "no value for a non-nullable column")
+				cell = nil // defensive: the builder then rejects or widens the row
 			}
 			vals[i] = cell
 		}
@@ -326,18 +397,18 @@ func (r *run) build() (*frame.Frame, error) {
 		m.Status = frame.Worse(m.Status, frame.StatusTruncated)
 		m.Reasons = append(m.Reasons, r.stop)
 	}
-	if r.dropped > 0 {
+	if len(r.dropped) > 0 {
 		m.Status = frame.Worse(m.Status, frame.StatusTruncated)
 		m.Reasons = append(m.Reasons, frame.Reason{
 			Code:    ReasonColumnCap,
-			Message: fmt.Sprintf("values in columns beyond the limit of %d were dropped", r.x.limits.MaxColumns),
-			Count:   r.dropped,
+			Message: fmt.Sprintf("columns beyond the limit of %d were dropped", r.x.limits.MaxColumns),
+			Count:   len(r.dropped),
 		})
 	}
 	if r.skipped > 0 {
 		partial(ReasonRecordSkipped, fmt.Sprintf("malformed records skipped, the first at row %d", r.firstSkipped), r.skipped)
 	}
-	for i, n := range invalid {
+	for i, n := range r.invalid { // lenient: counted while reading
 		if n > 0 {
 			partial(ReasonValueInvalid, fmt.Sprintf("column %q: values that do not convert to %s stored as null", r.cols[i].name, r.cols[i].kind), n)
 		}
@@ -348,7 +419,7 @@ func (r *run) build() (*frame.Frame, error) {
 // infer returns the type of inferred column i from its values.
 func (r *run) infer(i int) frame.Type {
 	var (
-		n                          [vComposite + 1]int
+		n                          [vCell + 1]int
 		nulls, empty               bool
 		tBool, tInt, tFloat, tTime = true, true, true, true // every non-empty text is one
 		jInt, jFloat, jTime        = true, true, true       // every JSON number or string is one
@@ -462,6 +533,8 @@ func isTime(s string) bool {
 // is null in every kind except String.
 func convert(k frame.Kind, v value) (cell any, ok bool) {
 	switch {
+	case v.kind == vCell:
+		return v.c, true
 	case v.kind == vMissing:
 		return frame.Missing, true
 	case v.kind == vNull, v.kind == vText && v.s == "" && k != frame.String:

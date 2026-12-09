@@ -60,7 +60,7 @@ Every read is bounded; a zero field takes its default, and there is no unlimited
 | Limit | Default | When reached |
 | --- | --- | --- |
 | `MaxBytes` (payload) | 64 MiB | read stops, reason `byte_cap` |
-| `MaxFrameBytes` (`Frame.Size`) | 256 MiB | read stops, reason `byte_cap` |
+| `MaxFrameBytes` (`Frame.Size`, and the records held while reading at 40 bytes a cell plus text) | 256 MiB | read stops at the first record that does not fit, reason `byte_cap` |
 | `MaxRows` | 1,000,000 | read stops, reason `row_cap` |
 | `MaxColumns` | 1,000 | extra inferred columns dropped, reason `column_cap`; more declared columns are a spec error |
 | `MaxDepth` (JSON nesting) | 64 | read stops, reason `depth_cap` |

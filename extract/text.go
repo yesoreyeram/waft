@@ -72,6 +72,9 @@ func (r *run) readCSV(rd io.Reader) error {
 				return nil
 			}
 			if err != nil && !errors.Is(err, csv.ErrFieldCount) {
+				if r.full() { // the frame is complete up to the row limit
+					return errRowLimit
+				}
 				return r.csvError(err)
 			}
 		}

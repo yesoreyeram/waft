@@ -335,7 +335,7 @@ func TestLimits(t *testing.T) {
 		{"json depth in array root", func() (Extractor, error) { return NewJSON(scalar(Limits{MaxDepth: 1}), "a") }, `{"a":[1]}`, 0, ReasonDepthCap},
 		{"json depth in skipped", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 2}), "r") }, `{"x":[[1]],"r":[]}`, 0, ReasonDepthCap},
 		{"json columns", func() (Extractor, error) { return NewJSON(lim(Limits{MaxColumns: 1}), "") }, `[{"a":1,"b":2},{"c":3}]`, 2, ReasonColumnCap},
-		{"json frame bytes", func() (Extractor, error) { return NewJSON(lim(Limits{MaxFrameBytes: 20}), "") }, `[{"a":1},{"a":2},{"a":3}]`, 2, frame.ReasonByteCap},
+		{"json frame bytes", func() (Extractor, error) { return NewJSON(lim(Limits{MaxFrameBytes: 90}), "") }, `[{"a":1},{"a":2},{"a":3}]`, 2, frame.ReasonByteCap},
 		{"ndjson rows", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxRows: 1})) }, "1\n2\n", 1, frame.ReasonRowCap},
 		{"ndjson line", func() (Extractor, error) { return NewNDJSON(lim(Limits{MaxLineBytes: 7})) }, "{\"a\":1}\r\n{\"a\":22}\n", 1, ReasonLineCap},
 		{"ndjson line long chunk", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxLineBytes: 70000})) }, "1\n" + strings.Repeat(" ", 80000) + "2\n", 1, ReasonLineCap},

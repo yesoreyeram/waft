@@ -78,7 +78,7 @@ const (
 // [ReasonDepthCap], [ReasonLineCap] or [ReasonColumnCap].
 type Limits struct {
 	MaxBytes      int64 // payload bytes read
-	MaxFrameBytes int64 // estimated frame size ([frame.Frame.Size])
+	MaxFrameBytes int64 // estimated frame size ([frame.Frame.Size]) and records held while reading, at 40 bytes a cell plus text
 	MaxRows       int   // rows in the frame
 	MaxColumns    int   // columns in the frame
 	MaxDepth      int   // JSON nesting depth (JSON and NDJSON)

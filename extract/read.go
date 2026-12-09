@@ -15,6 +15,7 @@ var (
 	errLineLimit  = errors.New("extract: line limit")
 	errDepthLimit = errors.New("extract: depth limit")
 	errRowLimit   = errors.New("extract: row limit")
+	errFrameLimit = errors.New("extract: frame byte limit")
 )
 
 // limitedReader reads at most n bytes from r and returns errByteLimit once
@@ -32,7 +33,7 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 	if l.n < 0 {
 		return 0, errByteLimit
 	}
-	if int64(len(p)) > l.n+1 {
+	if int64(len(p))-1 > l.n { // not len(p) > l.n+1, which overflows for math.MaxInt64
 		p = p[:l.n+1] // one byte more than allowed tells a limit from the end
 	}
 	n, err := l.r.Read(p)
