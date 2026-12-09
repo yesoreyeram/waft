@@ -364,7 +364,9 @@ func (r *run) keep(rec record, added int) error {
 func valueBytes(v value, jsonCol bool) int64 {
 	switch {
 	case jsonCol && v.kind == vText:
-		return int64(canonicalJSONLen(v.s))
+		// The original text is retained until the frame is built, and the
+		// canonical form may be shorter or longer: the larger is charged.
+		return int64(max(len(v.s), canonicalJSONLen(v.s)))
 	case v.kind == vComposite || (jsonCol && v.kind != vText):
 		return int64(len(appendJSON(nil, v)))
 	}

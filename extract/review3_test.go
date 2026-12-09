@@ -110,3 +110,19 @@ func TestCanonicalJSONLen(t *testing.T) {
 		t.Fatalf("canonical length %d, want %d", got, want)
 	}
 }
+
+// Padding in text JSON is charged: the original text is retained too.
+func TestPaddedTextJSONCharged(t *testing.T) {
+	x, err := NewCSV(Spec{Columns: []Column{{Name: "j", Type: frame.JSON}}, Limits: Limits{MaxFrameBytes: 100}}, CSVOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := "j\n\"{" + strings.Repeat(" ", 4096) + "\"\"a\"\":1}\"\n"
+	f, err := x.Extract(context.Background(), strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 0 {
+		t.Fatalf("rows = %d, want the padded record refused by the byte budget", f.Len())
+	}
+}
