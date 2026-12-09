@@ -3,6 +3,7 @@ package paginate
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/yesoreyeram/waft/faults"
@@ -38,6 +39,11 @@ type Request struct {
 // key returns r without its Index, the form used to detect repeats.
 func (r Request) key() Request {
 	r.Index = 0
+	// A fragment is never sent, so requests that differ only by it are the same.
+	if u, err := url.Parse(r.URL); err == nil && u.Fragment != "" {
+		u.Fragment, u.RawFragment = "", ""
+		r.URL = u.String()
+	}
 	return r
 }
 
@@ -245,6 +251,11 @@ func Collect[T any](ctx context.Context, s Strategy, fetch Fetch[T], opts ...Opt
 			return fail(ReasonError, invalidPage())
 		}
 		if page.Bytes > lim.MaxBytes-res.Bytes {
+			// A fetch that cancelled the run or ran past the deadline ends it
+			// as such, not as a byte limit.
+			if ctx.Err() != nil {
+				return expired()
+			}
 			return stop(ReasonMaxBytes)
 		}
 
@@ -270,6 +281,9 @@ func Collect[T any](ctx context.Context, s Strategy, fetch Fetch[T], opts ...Opt
 		}
 
 		next, ok, err := s.Next(req, Response{Count: len(page.Items), Cursor: page.Cursor, Header: page.Header})
+		if ctx.Err() != nil {
+			return expired()
+		}
 		if err != nil {
 			return fail(ReasonError, err)
 		}

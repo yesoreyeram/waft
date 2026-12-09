@@ -64,11 +64,51 @@ func (l *Link) Next(prev Request, res Response) (Request, bool, error) {
 		return Request{}, false, badLink("the next link is not a valid URL")
 	}
 	next := base.ResolveReference(ref)
-	if next.Scheme != l.start.Scheme || !strings.EqualFold(next.Host, l.start.Host) {
+	if !sameOrigin(next, l.start) {
 		return Request{}, false, faults.New(faults.Policy, CodeCrossOriginLink,
 			"The next page is on another server, so it was not followed.")
 	}
 	return Request{URL: next.String()}, true, nil
+}
+
+// sameOrigin reports whether a and b have the same scheme, host and port. The
+// host is compared with ASCII-only case folding, because Unicode folding can
+// equate names that the HTTP transport resolves differently. Default ports
+// count as the port they stand for.
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && asciiEqualFold(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch u.Scheme {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		x, y := a[i], b[i]
+		if 'A' <= x && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if 'A' <= y && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
 }
 
 // link is one <target> with the parameters that matter here.
