@@ -51,3 +51,25 @@ func TestJSONNullTrimsOnlyJSONWhitespace(t *testing.T) {
 		t.Fatalf("vertical-tab-wrapped null accepted: err %v", err)
 	}
 }
+
+// A lenient record that is skipped leaves no invalid-value count behind.
+func TestSkippedRecordLeavesNoInvalidCount(t *testing.T) {
+	spec := Spec{Columns: []Column{{Name: "i", Type: frame.Int64, Nullable: true}, {Name: "j", Type: frame.JSON, Nullable: true}}, Mode: Lenient}
+	x, err := NewCSV(spec, CSVOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second field is the JSON text "\ud800", a lone surrogate the frame refuses.
+	f, err := x.Extract(context.Background(), strings.NewReader("i,j\nx,\"\"\"\\ud800\"\"\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 0 {
+		t.Fatalf("rows = %d, want the record skipped", f.Len())
+	}
+	for _, r := range f.Meta().Reasons {
+		if r.Code == ReasonValueInvalid {
+			t.Fatalf("a value of the skipped record was counted as stored null: %+v", r)
+		}
+	}
+}

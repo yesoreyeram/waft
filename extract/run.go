@@ -303,6 +303,9 @@ func (r *run) keep(rec record, added int) error {
 	// Every record holds a cell for each column, including the trailing
 	// columns a short record leaves absent.
 	size := int64(len(r.cols)) * heldCellBytes
+	// Invalid counts wait until the record is accepted, so a record that is
+	// skipped or refused leaves none behind.
+	var invalid []int
 	for i, v := range rec.vals {
 		size += valueBytes(v, r.cols[i].kind == frame.JSON)
 	}
@@ -318,7 +321,7 @@ func (r *run) keep(rec record, added int) error {
 				if strict {
 					return rowError(CodeValueInvalid, rec.row, c.path, "value does not convert to string")
 				}
-				r.countInvalid(i)
+				invalid = append(invalid, i)
 				*v = value{kind: vNull}
 			}
 			continue
@@ -337,13 +340,16 @@ func (r *run) keep(rec record, added int) error {
 			if strict {
 				return rowError(CodeValueInvalid, rec.row, c.path, "value does not convert to "+c.kind.String())
 			}
-			r.countInvalid(i)
+			invalid = append(invalid, i)
 			cell = nil
 		}
 		if (cell == nil || cell == frame.Missing) && !c.nullable && strict {
 			return rowError(CodeValueInvalid, rec.row, c.path, "no value for a non-nullable column")
 		}
 		*v = value{kind: vCell, c: cell}
+	}
+	for _, i := range invalid {
+		r.countInvalid(i)
 	}
 	r.held += size
 	r.recs = append(r.recs, rec)
