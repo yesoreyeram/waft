@@ -126,3 +126,20 @@ func TestPaddedTextJSONCharged(t *testing.T) {
 		t.Fatalf("rows = %d, want the padded record refused by the byte budget", f.Len())
 	}
 }
+
+// A string in an inferred column is charged its JSON encoding, since the
+// column may later become JSON and then retain that form.
+func TestInferredStringChargedEncoded(t *testing.T) {
+	x, err := NewNDJSON(Spec{Limits: Limits{MaxFrameBytes: 200}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"v":{}}` + "\n" + `{"v":"` + strings.Repeat("<", 30) + `"}` + "\n" + "{bad\n"
+	f, err := x.Extract(context.Background(), strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("malformed line after the byte cap was reported: %v", err)
+	}
+	if f.Len() > 1 {
+		t.Fatalf("rows = %d, want the string row refused by the byte budget", f.Len())
+	}
+}

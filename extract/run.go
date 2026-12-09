@@ -307,7 +307,7 @@ func (r *run) keep(rec record, added int) error {
 	// skipped or refused leaves none behind.
 	var invalid []int
 	for i, v := range rec.vals {
-		size += valueBytes(v, r.cols[i].kind == frame.JSON)
+		size += valueBytes(v, mayBeJSON(r.cols[i].kind))
 	}
 	size += int64(added) * int64(len(r.recs)) * heldCellBytes
 	if r.held+size > r.x.limits.MaxFrameBytes {
@@ -371,6 +371,13 @@ func valueBytes(v value, jsonCol bool) int64 {
 		return int64(len(appendJSON(nil, v)))
 	}
 	return int64(len(v.s))
+}
+
+// mayBeJSON reports whether a column may hold JSON: a JSON column, or an
+// inferred one, which becomes JSON if a value later needs it. Values in such a
+// column are charged by their JSON encoding, since that is what they may take.
+func mayBeJSON(k frame.Kind) bool {
+	return k == frame.JSON || k == frame.KindInvalid
 }
 
 // canonicalJSONLen is the stored size of the valid JSON text s in the form a
