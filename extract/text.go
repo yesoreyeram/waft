@@ -94,7 +94,7 @@ func (r *run) readCSV(rd io.Reader) error {
 		}
 		vals := make([]value, len(row))
 		for i, s := range row {
-			vals[i] = value{kind: vText, s: s}
+			vals[i] = value{kind: vText, s: strings.Clone(s)}
 		}
 		if err := r.add(kvSource{keys: keys, vals: vals, index: index}); err != nil {
 			return err

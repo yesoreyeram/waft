@@ -240,7 +240,7 @@ func (r *run) add(src source) error {
 		for i := range r.cols {
 			rec.vals[i] = src.get(&r.cols[i])
 		}
-		return r.keep(rec, 0)
+		return r.admit(rec, 0)
 	}
 	ms, msg := src.members()
 	if msg != "" {
@@ -266,13 +266,27 @@ func (r *run) add(src source) error {
 		}
 		rec.vals[i] = m.v
 	}
-	err := r.keep(rec, len(r.cols)-ncols)
+	err := r.admit(rec, len(r.cols)-ncols)
 	if errors.Is(err, errFrameLimit) {
 		// The record does not fit: it leaves no column behind.
 		for _, c := range r.cols[ncols:] {
 			delete(r.index, c.name)
 		}
 		r.cols = r.cols[:ncols]
+	}
+	return err
+}
+
+// errSkipRow reports a record the frame would refuse, which a lenient read
+// drops. It is decided before the record is held, so it does not count
+// toward the row limit.
+var errSkipRow = errors.New("extract: row does not fit the frame")
+
+// admit holds rec, and turns a lenient refusal into a skipped row.
+func (r *run) admit(rec record, added int) error {
+	err := r.keep(rec, added)
+	if errors.Is(err, errSkipRow) {
+		return r.malformed("row does not fit the frame rules")
 	}
 	return err
 }
@@ -286,9 +300,11 @@ func (r *run) add(src source) error {
 // added is the number of columns this record adds. Every record held so far
 // gets a cell in each of them, so that width is charged too.
 func (r *run) keep(rec record, added int) error {
-	var size int64
-	for _, v := range rec.vals {
-		size += heldCellBytes + valueBytes(v)
+	// Every record holds a cell for each column, including the trailing
+	// columns a short record leaves absent.
+	size := int64(len(r.cols)) * heldCellBytes
+	for i, v := range rec.vals {
+		size += valueBytes(v, r.cols[i].kind == frame.JSON)
 	}
 	size += int64(added) * int64(len(r.recs)) * heldCellBytes
 	if r.held+size > r.x.limits.MaxFrameBytes {
@@ -306,6 +322,15 @@ func (r *run) keep(rec record, added int) error {
 				*v = value{kind: vNull}
 			}
 			continue
+		}
+		// A JSON text that is valid but holds an unpaired surrogate escape is
+		// refused by the frame. It is refused here, before the row is held.
+		if c.kind == frame.JSON && v.kind == vText && json.Valid([]byte(v.s)) &&
+			utf8.ValidString(v.s) && !pairedSurrogates([]byte(v.s)) {
+			if strict {
+				return rowError(CodeValueInvalid, rec.row, "", "row does not fit the frame rules")
+			}
+			return errSkipRow
 		}
 		cell, ok := convert(c.kind, *v)
 		if !ok {
@@ -327,8 +352,11 @@ func (r *run) keep(rec record, added int) error {
 
 // valueBytes is the retained size of a value's text. A composite JSON value
 // keeps its contents in c, so its encoded size is charged instead.
-func valueBytes(v value) int64 {
-	if v.kind == vComposite {
+//
+// In a JSON column, a value is stored as its JSON encoding, which can be much
+// longer than its text (escaping), so the encoding is charged there.
+func valueBytes(v value, jsonCol bool) int64 {
+	if v.kind == vComposite || (jsonCol && v.kind != vText) {
 		return int64(len(appendJSON(nil, v)))
 	}
 	return int64(len(v.s))
@@ -598,13 +626,56 @@ func convert(k frame.Kind, v value) (cell any, ok bool) {
 		if v.kind == vText {
 			// JSON null is a null value, not a JSON document, so a non-nullable
 			// column rejects it at its row.
-			if strings.TrimSpace(v.s) == "null" {
+			if strings.Trim(v.s, " \t\r\n") == "null" {
 				return nil, true
 			}
-			ok := json.Valid([]byte(v.s)) && utf8.ValidString(v.s)
+			ok := json.Valid([]byte(v.s)) && utf8.ValidString(v.s) && pairedSurrogates([]byte(v.s))
 			return json.RawMessage(v.s), ok
 		}
 		return json.RawMessage(appendJSON(nil, v)), true
 	}
 	return nil, false
+}
+
+// pairedSurrogates reports whether every \u escape of a UTF-16 surrogate in
+// valid JSON text is a high surrogate directly followed by a low one, the
+// rule the frame applies to JSON values. An unpaired escape is rejected here,
+// so no row is later dropped for it.
+func pairedSurrogates(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' || i+1 >= len(raw) || raw[i+1] != 'u' {
+			if raw[i] == '\\' {
+				i += 2 // an escaped backslash or other escape, not \u
+			} else {
+				i++
+			}
+			continue
+		}
+		u, ok := hex4(raw, i+2)
+		if !ok {
+			return false
+		}
+		switch {
+		case u >= 0xDC00 && u <= 0xDFFF:
+			return false
+		case u >= 0xD800 && u <= 0xDBFF:
+			lo, ok := hex4(raw, i+8)
+			if !ok || i+7 >= len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' || lo < 0xDC00 || lo > 0xDFFF {
+				return false
+			}
+			i += 12
+		default:
+			i += 6
+		}
+	}
+	return true
+}
+
+// hex4 reads the four hex digits at raw[i:i+4].
+func hex4(raw []byte, i int) (int, bool) {
+	if i+4 > len(raw) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(raw[i:i+4]), 16, 16)
+	return int(n), err == nil
 }
