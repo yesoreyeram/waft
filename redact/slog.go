@@ -356,12 +356,19 @@ func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
 }
 
 // maskValue returns the mask for the resolved value v of a sensitive key,
-// found at the given depth. Without a hash key it is [Mask], and v is not
-// looked into at all. With one, it is the hash of the text of v, written
-// by a [formatter] that uses up budget b; if some part of v was not
-// looked into (a cycle, or a value past the depth or the budget) it is
-// [Mask], since that text does not stand for v alone.
+// found at the given depth. A string that is a mask already, plain or
+// hashed, is kept as it is, with or without a hash key, as
+// [Redactor.String], Header and URL keep one: a hashed mask is the
+// correlation token of an earlier redaction, and redacting the record
+// again must not lose it. Otherwise, without a hash key it is [Mask], and
+// v is not looked into at all. With one, it is the hash of the text of v,
+// written by a [formatter] that uses up budget b; if some part of v was
+// not looked into (a cycle, or a value past the depth or the budget) it
+// is [Mask], since that text does not stand for v alone.
 func (r *Redactor) maskValue(v slog.Value, b *budget, depth int) string {
+	if v.Kind() == slog.KindString && isMask(v.String()) {
+		return v.String() // as long as a mask: nothing to charge
+	}
 	if r.hashKey == nil {
 		return Mask
 	}

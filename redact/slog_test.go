@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -403,5 +404,55 @@ func TestUserCodePanics(t *testing.T) {
 	// A typed nil error is passed on as a mask, the way a panic is.
 	if v := newDefault(t).Attr(slog.Any("err", (*derefError)(nil))).Value; v.String() != Mask {
 		t.Errorf("Attr(nil error) = %q, want %q", v.String(), Mask)
+	}
+}
+
+// TestSensitiveMaskKept checks that the value of a sensitive key that is
+// a mask already is kept as it is, with or without a hash key: a hashed
+// mask is a correlation token, made by an earlier redaction with a key,
+// and redacting the record again (a second handler, a redactor without
+// the key) must not lose it. Without a hash key, the value of a sensitive
+// key was the plain mask whatever it held, while String, Header and URL
+// keep a mask that is there; with a key, it was kept.
+func TestSensitiveMaskKept(t *testing.T) {
+	const token = "[redacted:0123abcd]"
+	for _, r := range []*Redactor{newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		hashed := r.hashKey != nil
+		for _, a := range []slog.Attr{
+			slog.String("password", token),
+			slog.String("password", Mask),
+			slog.Any("password", slog.StringValue(token)),
+		} {
+			if got := r.Attr(a); got.Value.String() != a.Value.String() {
+				t.Errorf("hashed=%v: Attr(%v) = %v, want the mask kept", hashed, a, got)
+			}
+			// Through a handler, twice, and under a sensitive group.
+			for _, h := range []func(slog.Handler) *slog.Logger{
+				func(next slog.Handler) *slog.Logger { return slog.New(NewHandler(next, r)) },
+				func(next slog.Handler) *slog.Logger { return slog.New(NewHandler(NewHandler(next, r), r)) },
+			} {
+				var c capture
+				h(&c).Info("m", a)
+				if got := c.attrs[0].Value.String(); got != a.Value.String() {
+					t.Errorf("hashed=%v: handler wrote %q, want %q", hashed, got, a.Value.String())
+				}
+			}
+		}
+		// Under a sensitive group, whose every attribute is masked.
+		var c capture
+		slog.New(NewHandler(&c, r)).WithGroup("password").Info("m", "k", token)
+		if got := c.attrs[0].Value.String(); got != token { // capture keeps no group
+			t.Errorf("hashed=%v: under a sensitive group: %q", hashed, got)
+		}
+		// A value that is not a mask is still masked, and hashed with a
+		// key.
+		got := r.Attr(slog.String("password", "hunter2")).Value.String()
+		if hashed && (got == Mask || !isMask(got)) || !hashed && got != Mask {
+			t.Errorf("hashed=%v: password = %q", hashed, got)
+		}
+		// Header and URL keep a mask that is there, as before.
+		if h := r.Header(http.Header{"Authorization": {token}}); h["Authorization"][0] != token {
+			t.Errorf("hashed=%v: Header = %q", hashed, h["Authorization"])
+		}
 	}
 }

@@ -337,6 +337,13 @@ All notable changes to this module are documented here. The format follows
   replaced by the mask whatever the rules; the URL of a `*url.Error` too.
   `TestURLHandBuilt`, `TestFormattedURLPasswordMasked` and `FuzzURLFields`
   cover these paths.
+- The value of a sensitive key that is a mask already is kept, with or
+  without a hash key. Without one, a sensitive attribute was the plain
+  mask whatever it held, so a hashed mask, the correlation token of an
+  earlier redaction with a key, was lost when the record was redacted
+  again, while `String`, `Header` and `URL` kept it (and so did `Attr`
+  with a key). `TestSensitiveMaskKept` covers `Attr`, one and two
+  handlers and a sensitive `WithGroup`.
 - Method text is masked for userinfo in every form a URL takes, not only
   after `://`. A `*url.Error` wrapped by `fmt.Errorf` is written by its
   wrapper's `Error`, not by the formatter, and a URL with no scheme
