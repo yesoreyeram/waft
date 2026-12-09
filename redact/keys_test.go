@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +84,7 @@ func FuzzErrorURLRules(f *testing.F) {
 	f.Add(`{'password':'a:b@c hunter2'}`, "x:y@z")
 	f.Add("dial postgres://u:p@ss@db/x password=a@b", "//[redacted:0123abcd]:x@h")
 	f.Add(Mask+":"+Mask+"@h", "a:"+Mask+Mask+"@b")
+	f.Add("x", "\nhunter2") // a line end ends a quoted value: not planted
 	rs := []*Redactor{newDefault(f), newDefault(f, WithHashKey([]byte("k")))}
 	f.Fuzz(func(t *testing.T, s, pw string) {
 		for _, r := range rs {
@@ -88,7 +92,10 @@ func FuzzErrorURLRules(f *testing.F) {
 			if twice := r.Error(errors.New(once)); twice != once {
 				t.Fatalf("not idempotent: %q -> %q -> %q", s, once, twice)
 			}
-			if strings.ContainsAny(pw, `"\ `) || len(pw) < 4 || strings.Contains(Mask, pw) {
+			// A quoted value ends at a line end, by design (see the
+			// unterminated assignment in TestString): a password with
+			// one is not planted.
+			if strings.ContainsAny(pw, "\"\\ \n") || len(pw) < 4 || strings.Contains(Mask, pw) {
 				continue
 			}
 			in := `{"password":"alice@example.com ` + pw + `"}`
@@ -100,6 +107,62 @@ func FuzzErrorURLRules(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestNestedStdErrorURLPassword checks that the text the formatter writes
+// for a standard library error that wraps another (*fs.PathError,
+// *os.LinkError, *os.SyscallError, *net.OpError), and for errors.Join,
+// is looked at for URL passwords as an Error method's text is, wherever
+// the error is found: inside a slice, a struct, a map or a join, not only
+// at the top. The formatter writes that text itself, field by field, and
+// it was not marked as an error's message, so a password in a path with
+// no scheme, which the url-credentials rule does not match, was logged.
+func TestNestedStdErrorURLPassword(t *testing.T) {
+	x := errors.New("denied")
+	pe := &fs.PathError{Op: "open", Path: "//u:hunter2@db/x", Err: x}
+	errs := map[string]error{
+		"path":    pe,
+		"opaque":  &fs.PathError{Op: "open", Path: "https:u:hunter2@db", Err: x},
+		"link":    &os.LinkError{Op: "link", Old: "//u:hunter2@a/x", New: "b", Err: x},
+		"syscall": &os.SyscallError{Syscall: "u:hunter2@db", Err: x},
+		"join":    errors.Join(errors.New("a"), pe),
+		"nested":  &fs.PathError{Op: "open", Path: "p", Err: pe},
+		"url":     &url.Error{Op: "Get", URL: "x", Err: pe},
+	}
+	type holder struct {
+		Name string
+		Err  error
+	}
+	for _, r := range []*Redactor{newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+		hashed := r.hashKey != nil
+		for name, err := range errs {
+			for vname, v := range map[string]any{
+				"error":  err,
+				"slice":  []error{err},
+				"struct": holder{"n", err},
+				"ptr":    &holder{"n", err},
+				"map":    map[string]error{"k": err},
+				"any":    []any{1, err},
+			} {
+				a := r.Attr(slog.Any("v", v)).Value.String()
+				if strings.Contains(a, "hunter2") {
+					t.Errorf("hashed=%v %s in %s: Attr = %q", hashed, name, vname, a)
+				}
+				var buf bytes.Buffer
+				slog.New(NewHandler(slog.NewJSONHandler(&buf, nil), r)).Info("m", "v", v)
+				if strings.Contains(buf.String(), "hunter2") {
+					t.Errorf("hashed=%v %s in %s: handler wrote %s", hashed, name, vname, buf.String())
+				}
+			}
+			if got := r.Error(err); strings.Contains(got, "hunter2") {
+				t.Errorf("hashed=%v %s: Error = %q", hashed, name, got)
+			}
+		}
+	}
+	// A struct of plain strings is still not looked at for URLs.
+	if got := newDefault(t).Attr(slog.Any("v", holder{"a:b@c", nil})).Value.String(); got != "{Name:a:b@c Err:<nil>}" {
+		t.Errorf("plain struct = %q", got)
+	}
 }
 
 // TestKeysRedacted checks that attribute keys and group names are

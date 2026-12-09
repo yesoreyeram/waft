@@ -435,3 +435,14 @@ All notable changes to this module are documented here. The format follows
   `TestKeysRedacted` covers each branch through `Attr` and a handler;
   `TestKeyGrowthCharged` the budget; `FuzzAttrIdempotent` now uses the
   fuzzed text as keys and group names.
+- The message of an error that the formatter writes itself, instead of
+  calling its `Error` method (an `errors.Join`, or a `*fs.PathError`,
+  `*os.LinkError`, `*os.SyscallError`, `*url.Error` or `*net.OpError`),
+  is looked at for URL passwords as a method's text is, wherever the error
+  is found. Only the message of an error logged at the top was:
+  `[]error{&fs.PathError{Op: "open", Path: "//u:hunter2@db/x", ...}}`
+  logged `hunter2` under the default rules, whose URL rule needs a scheme.
+  `TestNestedStdErrorURLPassword` covers each such type and a join, in a
+  slice, struct, pointer, map and `[]any`, through `Attr` and a handler.
+  `FuzzErrorURLRules` no longer plants a password with a line end in a
+  quoted JSON value, which the assignment rule ends at by design.

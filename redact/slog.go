@@ -32,7 +32,9 @@ import (
 //   - other values of kind [slog.KindAny] are written as text by the
 //     package's own formatter and passed on as that string, replaced with
 //     the mask as a whole if it contains a pattern match, or the password
-//     of a URL in the text of an Error or String method; the value itself
+//     of a URL in the text of an Error or String method or of an error
+//     message the formatter writes (a join, or a standard library error
+//     that wraps another, wherever it is found); the value itself
 //     never reaches the next handler, so its MarshalJSON or MarshalText
 //     output cannot leak. Implement [slog.LogValuer] to control how a type
 //     is logged;
@@ -235,7 +237,10 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		// footer that the rule needs, and would pass the check. So is a
 		// value whose text holds the password of a URL in what an Error
 		// or String method wrote (see [urlPasswordSpans]): that method
-		// is user code, which may write a URL itself. Text the formatter
+		// is user code, which may write a URL itself. So is one whose
+		// error message, written by the formatter (see
+		// [formatter.message]), holds one, as in the path of a nested
+		// *fs.PathError. Text the formatter
 		// wrote, such as a struct's fields, is not looked at for URLs:
 		// "{Name:a Addr:b@c}" holds no password.
 		s, methods, cut := formatText(v.Any(), b, depth)

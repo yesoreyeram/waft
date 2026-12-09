@@ -137,7 +137,8 @@ type formatter struct {
 	cut  bool    // some part was written as the mask
 	full bool    // a write did not fit: the rest of the text is masked
 	// methods holds the [start, end) ranges of buf written by Error and
-	// String methods (see [formatter.method]), in order.
+	// String methods (see [formatter.method]), and of the error messages
+	// the formatter writes itself (see [formatter.message]).
 	methods [][2]int
 }
 
@@ -285,6 +286,18 @@ func (f *formatter) method(m func() string) {
 	default:
 		start := len(f.buf)
 		f.write(s)
+		f.methods = append(f.methods, [2]int{start, len(f.buf)})
+	}
+}
+
+// message records the text written since start, the message of an error
+// that the formatter writes itself instead of calling its Error method (a
+// join, or a standard library error that wraps another), as text an Error
+// method wrote: it is looked at for URL passwords as a method's result is
+// (see [formatter.method]). A path or a syscall name may hold a URL, and
+// the url-credentials rule finds only those with a scheme.
+func (f *formatter) message(start int) {
+	if len(f.buf) > start {
 		f.methods = append(f.methods, [2]int{start, len(f.buf)})
 	}
 }
@@ -526,6 +539,9 @@ func (f *formatter) special(v reflect.Value, depth int) bool {
 			f.mask() // its Error method would panic
 			return true
 		}
+		// The text is what its Error method would write: look at it
+		// for URL passwords as at a method's (see [formatter.message]).
+		defer f.message(len(f.buf))
 		if !f.push(v) {
 			return true
 		}
@@ -542,6 +558,7 @@ func (f *formatter) special(v reflect.Value, depth int) bool {
 		}
 		f.pop()
 	case pathErrorType, linkErrorType, syscallErrorType, urlErrorType, opErrorType:
+		defer f.message(len(f.buf)) // as for a join
 		f.wrapper(v, depth)
 	case bigIntType, bigRatType:
 		if v.IsNil() {

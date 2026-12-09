@@ -106,8 +106,9 @@ error messages before anything leaves the process. Standard library only.
   passwords and the rules' matches are found in the same original text and
   masked in one rewrite, so neither hides the other's secret:
   `{"password":"alice@example.com hunter2"}` loses the whole value. Any
-  other value whose `String()` text holds such a password is masked whole,
-  as one a rule matches is. Values are written with
+  other value whose `String()` text, or the message of an error it holds
+  (a `*fs.PathError` in a slice or struct, say), holds such a password is
+  masked whole, as one a rule matches is. Values are written with
   structs as `{Name:value}`, slices as `[a b]`, maps as `map[k:v]` with
   sorted keys, pointers as `&` and what they point to. A value with a part
   the formatter could not write (a cycle, a channel or function, a part past
