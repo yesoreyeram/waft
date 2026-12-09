@@ -1,15 +1,13 @@
 # `extract/jsonata`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#27](https://github.com/yesoreyeram/waft/issues/27). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#27](https://github.com/yesoreyeram/waft/issues/27).
 
-JSONata extractor in its own module (the Infinity-style default).
+A JSONata extractor, in its own module. It is the default choice for manifest-driven extraction.
 
-## Scope
+## When to use
 
-- Wrap a Go JSONata implementation; document and test the conformance gaps; time limits
+- A manifest selects and reshapes JSON with JSONata expressions.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/extract/jsonata`
-- **Depends on:** `extract`, a JSONata library chosen in an ADR
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

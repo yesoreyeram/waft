@@ -1,17 +1,13 @@
 # `server`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#48](https://github.com/yesoreyeram/waft/issues/48). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#48](https://github.com/yesoreyeram/waft/issues/48).
 
 The deployable Waft server.
 
-## Scope
+## When to use
 
-- Wires config, providers, store, registry, engine, API and MCP
-- `/livez`, `/readyz`, metrics endpoint, build info; graceful shutdown
-- Container image (distroless, non-root), SBOM, signed releases
+- You run Waft as a service for a team.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/server`
-- **Depends on:** all modules
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

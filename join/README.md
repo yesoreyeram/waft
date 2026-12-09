@@ -1,17 +1,13 @@
 # `join`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#30](https://github.com/yesoreyeram/waft/issues/30). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#30](https://github.com/yesoreyeram/waft/issues/30).
 
-Join frames from different sources.
+Joins frames from different sources on keys.
 
-## Scope
+## When to use
 
-- Inner, left and as-of (backward, with tolerance) joins on one or more keys
-- Hash join; null keys never match; right-side fields nullable on left join; name collision suffixes
-- Row caps mark the result `truncated`; status and lineage merged from inputs
+- You need to combine rows from two connectors, such as orders and customers.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/join`
-- **Depends on:** `frame`, `faults`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

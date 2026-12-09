@@ -1,15 +1,13 @@
 # `sdk-go`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#46](https://github.com/yesoreyeram/waft/issues/46). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#46](https://github.com/yesoreyeram/waft/issues/46).
 
-Typed Go client for the API (Apache-2.0).
+A typed Go client for the Waft API (Apache-2.0), for embedding Waft in other Go programs.
 
-## Scope
+## When to use
 
-- Generated from or checked against the OpenAPI spec; retries via `resilience`; typed errors via `faults`; examples
+- Your Go program calls a Waft server.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/sdk-go`
-- **Depends on:** `faults`, `resilience`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

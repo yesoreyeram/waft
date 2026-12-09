@@ -1,16 +1,13 @@
 # `nodes`
 
-> **Status: planned, not implemented yet.** Layer 4 (Workflow engine). Tracked in [#39](https://github.com/yesoreyeram/waft/issues/39). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 4. Tracked in [#39](https://github.com/yesoreyeram/waft/issues/39).
 
-Standard node library.
+The standard library of workflow nodes.
 
-## Scope
+## When to use
 
-- `NodeKind` interface with config validation
-- Kinds: source (connector, SQL, HTTP), extract, transform, combine (join, as-of, union), flow (loop, if, switch, merge), output, approval, action
+- You build a workflow out of standard steps such as query, filter, join or write.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/nodes`
-- **Depends on:** `engine`, `connector`, `sqlsource`, `extract`, `transform`, `join`, `actions`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

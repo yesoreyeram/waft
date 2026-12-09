@@ -1,18 +1,13 @@
 # `policy`
 
-> **Status: planned, not implemented yet.** Layer 4 (Workflow engine). Tracked in [#40](https://github.com/yesoreyeram/waft/issues/40). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 4. Tracked in [#40](https://github.com/yesoreyeram/waft/issues/40).
 
-Authorization and data policy.
+Authorization and data policy: role and attribute rules, field classification (block or mask per destination), tenant quotas and approvals for actions.
 
-## Scope
+## When to use
 
-- Caller identity model: user, service, agent acting for a user
-- Results limited to the intersection of the caller's permissions across sources
-- RBAC plus attribute rules in CEL; classification rules (block or mask fields per destination); quotas per tenant
-- Approval requirements for actions; every decision explained and sent to `audit`
+- A workflow or query must be allowed or limited by policy.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/policy`
-- **Depends on:** `frame`, `audit`, `faults`, `github.com/google/cel-go`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

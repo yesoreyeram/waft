@@ -1,17 +1,13 @@
 # `mcp`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#45](https://github.com/yesoreyeram/waft/issues/45). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#45](https://github.com/yesoreyeram/waft/issues/45).
 
-MCP server for agents.
+An MCP server, so AI agents can run and inspect Waft through the same governed interface.
 
-## Scope
+## When to use
 
-- Tools: search catalog, describe connector, run query-mode workflow, propose action (never executes without approval)
-- Resources for manifests and workflows; stdio and streamable HTTP
-- Same authorization and audit as the API
+- An agent needs to query data or run workflows through Waft.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/mcp`
-- **Depends on:** `engine`, `registry`, `policy`, `actions`, `github.com/modelcontextprotocol/go-sdk`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

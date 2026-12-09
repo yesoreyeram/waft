@@ -1,18 +1,13 @@
 # `store`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#43](https://github.com/yesoreyeram/waft/issues/43). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#43](https://github.com/yesoreyeram/waft/issues/43).
 
-Persistence for registry, runs, actions, approvals and the audit index.
+Persistence for the registry, runs, actions, approvals and the audit index.
 
-## Scope
+## When to use
 
-- Implements the repository interfaces defined by `registry`, `engine` and `actions`
-- SQLite (`store/sqlite`, pure Go) and Postgres (`store/postgres`, pgx) in separate modules
-- Embedded, versioned migrations; transactions; optional encryption of sensitive columns
-- One shared contract test suite run against every implementation
+- The server must keep state between restarts.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/store`
-- **Depends on:** `registry`, `engine`, `actions`, `faults`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

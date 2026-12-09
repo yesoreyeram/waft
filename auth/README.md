@@ -1,18 +1,14 @@
 # `auth`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#23](https://github.com/yesoreyeram/waft/issues/23). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#23](https://github.com/yesoreyeram/waft/issues/23).
 
-Apply credentials to requests.
+Applies credentials to outgoing requests, without the caller handling secret values.
 
-## Scope
+## When to use
 
-- Credential types using the Nango auth vocabulary: API key (header or query), bearer, basic, OAuth2 client credentials, OAuth2 refresh token
-- Auth entries as alternatives (OR) and combined credentials (AND), as the manifest declares
-- Token cache with refresh before expiry, de-duplicated concurrent refreshes
-- Credentials resolved through `secrets`; tokens never logged
+- A connector needs a token, key or signed header on its requests.
+- Credentials must come from `secrets`, never from manifests or logs.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/auth`
-- **Depends on:** `faults`, `secrets`, `golang.org/x/oauth2`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

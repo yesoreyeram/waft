@@ -1,15 +1,13 @@
 # `extract/xml`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#28](https://github.com/yesoreyeram/waft/issues/28). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#28](https://github.com/yesoreyeram/waft/issues/28).
 
 XPath for XML and CSS selectors for HTML, in their own module.
 
-## Scope
+## When to use
 
-- XPath 1.0 over XML; CSS selectors over HTML; same mapping spec and limits as `extract`
+- A source returns XML or HTML and you need rows from it.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/extract/xml`
-- **Depends on:** `extract`, `github.com/antchfx/xmlquery`, `github.com/antchfx/htmlquery`, `github.com/andybalholm/cascadia`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

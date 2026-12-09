@@ -1,17 +1,13 @@
 # `store/postgres`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#43](https://github.com/yesoreyeram/waft/issues/43). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#43](https://github.com/yesoreyeram/waft/issues/43).
 
-PostgreSQL implementation of the `store` interfaces, for production and high-availability deployments.
+The PostgreSQL implementation of `store`, for production and high-availability deployments.
 
-## Scope
+## When to use
 
-- Implements the `store` repositories with embedded, versioned migrations
-- Bounded pool, statement timeouts, context on every query
-- Row-level locking for approvals and run state
+- Waft runs in production on PostgreSQL.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/store/postgres`
-- **Depends on:** `store`, a PostgreSQL driver chosen in an ADR
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.
