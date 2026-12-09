@@ -362,10 +362,52 @@ func (r *run) keep(rec record, added int) error {
 // In a JSON column, a value is stored as its JSON encoding, which can be much
 // longer than its text (escaping), so the encoding is charged there.
 func valueBytes(v value, jsonCol bool) int64 {
-	if v.kind == vComposite || (jsonCol && v.kind != vText) {
+	switch {
+	case jsonCol && v.kind == vText:
+		return int64(canonicalJSONLen(v.s))
+	case v.kind == vComposite || (jsonCol && v.kind != vText):
 		return int64(len(appendJSON(nil, v)))
 	}
 	return int64(len(v.s))
+}
+
+// canonicalJSONLen is the stored size of the valid JSON text s in the form a
+// frame keeps it: whitespace outside strings is dropped, and <, >, &, U+2028
+// and U+2029 take six bytes each. It mirrors the frame's own measure, so
+// text JSON is charged for what it will occupy.
+func canonicalJSONLen(s string) int {
+	n := 0
+	inString, escaped := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case !inString:
+			switch c {
+			case ' ', '\t', '\n', '\r':
+				continue
+			case '"':
+				inString = true
+			}
+			n++
+		case escaped:
+			escaped = false
+			n++
+		case c == '\\':
+			escaped = true
+			n++
+		case c == '"':
+			inString = false
+			n++
+		case c == '<' || c == '>' || c == '&':
+			n += 6
+		case c == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9):
+			n += 6
+			i += 2
+		default:
+			n++
+		}
+	}
+	return n
 }
 
 func (r *run) countInvalid(i int) {

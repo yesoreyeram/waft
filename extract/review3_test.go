@@ -101,3 +101,12 @@ func mustField(t *testing.T, f *frame.Frame, name string) *frame.Field {
 	}
 	return fd
 }
+
+// Text JSON is charged for its canonical form: whitespace dropped, and <
+// written as a six-byte escape. {"a":"\u003c"} is 14 bytes.
+func TestCanonicalJSONLen(t *testing.T) {
+	const want = 14
+	if got := canonicalJSONLen(`{ "a" : "<" }`); got != want {
+		t.Fatalf("canonical length %d, want %d", got, want)
+	}
+}
