@@ -232,7 +232,12 @@ func (j *jsonReader) skip(depth int) error {
 // context and errors already classified pass through.
 func (r *run) jsonError(err error, offset int64) error {
 	var syn *json.SyntaxError
+	var rf readFailure
 	switch {
+	case errors.As(err, &rf):
+		// The caller's reader failed. Its own faults keep their text but are
+		// reported as a read failure, not passed through with their code.
+		return readError(rf.err)
 	case errors.Is(err, errByteLimit), errors.Is(err, errDepthLimit), errors.Is(err, errRowLimit),
 		errors.Is(err, errLineLimit), r.ctx.Err() != nil:
 		return err
@@ -247,9 +252,28 @@ func (r *run) jsonError(err error, offset int64) error {
 	return readError(err)
 }
 
+// readFailure marks an error returned by the caller's reader, so it can be
+// told apart from errors the decoder and the limits produce.
+type readFailure struct{ err error }
+
+func (e readFailure) Error() string { return e.err.Error() }
+func (e readFailure) Unwrap() error { return e.err }
+
+// failingReader marks reads that failed in the caller's reader. Limit
+// errors pass through unmarked.
+type failingReader struct{ r io.Reader }
+
+func (f failingReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err != nil && err != io.EOF && !errors.Is(err, errByteLimit) {
+		err = readFailure{err}
+	}
+	return n, err
+}
+
 // readJSON reads one JSON document and the records at the root path.
 func (r *run) readJSON(rd io.Reader) error {
-	j := newJSONReader(rd, r.x.limits.MaxDepth)
+	j := newJSONReader(failingReader{rd}, r.x.limits.MaxDepth)
 	found := false
 	if err := r.walk(j, r.x.root, 0, &found); err != nil {
 		return r.jsonError(err, j.dec.InputOffset())

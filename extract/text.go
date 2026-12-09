@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/yesoreyeram/waft/faults"
@@ -71,8 +72,11 @@ func (r *run) readCSV(rd io.Reader) error {
 			if err == io.EOF {
 				return nil
 			}
+			var perr *csv.ParseError
 			if err != nil && !errors.Is(err, csv.ErrFieldCount) {
-				if r.full() { // the frame is complete up to the row limit
+				// Only a parse error after the row cap proves another record
+				// exists; a failing reader must still be reported as such.
+				if r.full() && errors.As(err, &perr) {
 					return errRowLimit
 				}
 				return r.csvError(err)
@@ -134,7 +138,7 @@ func (r *run) readRegex(rd io.Reader) error {
 		vals := make([]value, len(idx))
 		for i, g := range idx {
 			if m[2*g] >= 0 {
-				vals[i] = value{kind: vText, s: line[m[2*g]:m[2*g+1]]}
+				vals[i] = value{kind: vText, s: strings.Clone(line[m[2*g]:m[2*g+1]])}
 			}
 		}
 		if err := r.add(kvSource{keys: r.x.groups, vals: vals, index: index}); err != nil {
@@ -155,6 +159,12 @@ func (r *run) readLogfmt(rd io.Reader) error {
 			return lineError(err)
 		}
 		ms, msg := parseLogfmt(string(b))
+		// Clone the keys and values so none keeps the whole line alive, since
+		// only their own length is charged to the budget.
+		for i := range ms {
+			ms[i].key = strings.Clone(ms[i].key)
+			ms[i].v.s = strings.Clone(ms[i].v.s)
+		}
 		if msg == "" && len(ms) == 0 {
 			continue // empty line
 		}

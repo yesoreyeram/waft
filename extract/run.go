@@ -240,7 +240,7 @@ func (r *run) add(src source) error {
 		for i := range r.cols {
 			rec.vals[i] = src.get(&r.cols[i])
 		}
-		return r.keep(rec)
+		return r.keep(rec, 0)
 	}
 	ms, msg := src.members()
 	if msg != "" {
@@ -266,7 +266,7 @@ func (r *run) add(src source) error {
 		}
 		rec.vals[i] = m.v
 	}
-	err := r.keep(rec)
+	err := r.keep(rec, len(r.cols)-ncols)
 	if errors.Is(err, errFrameLimit) {
 		// The record does not fit: it leaves no column behind.
 		for _, c := range r.cols[ncols:] {
@@ -282,11 +282,15 @@ func (r *run) add(src source) error {
 // at its row, before any later malformed record: an error in strict mode,
 // a null counted as invalid in lenient mode. Text that is not valid UTF-8
 // can only be a string, so it is checked now in inferred columns too.
-func (r *run) keep(rec record) error {
+//
+// added is the number of columns this record adds. Every record held so far
+// gets a cell in each of them, so that width is charged too.
+func (r *run) keep(rec record, added int) error {
 	var size int64
 	for _, v := range rec.vals {
-		size += heldCellBytes + int64(len(v.s))
+		size += heldCellBytes + valueBytes(v)
 	}
+	size += int64(added) * int64(len(r.recs)) * heldCellBytes
 	if r.held+size > r.x.limits.MaxFrameBytes {
 		return errFrameLimit
 	}
@@ -319,6 +323,15 @@ func (r *run) keep(rec record) error {
 	r.held += size
 	r.recs = append(r.recs, rec)
 	return nil
+}
+
+// valueBytes is the retained size of a value's text. A composite JSON value
+// keeps its contents in c, so its encoded size is charged instead.
+func valueBytes(v value) int64 {
+	if v.kind == vComposite {
+		return int64(len(appendJSON(nil, v)))
+	}
+	return int64(len(v.s))
 }
 
 func (r *run) countInvalid(i int) {
@@ -583,6 +596,11 @@ func convert(k frame.Kind, v value) (cell any, ok bool) {
 		}
 	case frame.JSON:
 		if v.kind == vText {
+			// JSON null is a null value, not a JSON document, so a non-nullable
+			// column rejects it at its row.
+			if strings.TrimSpace(v.s) == "null" {
+				return nil, true
+			}
 			ok := json.Valid([]byte(v.s)) && utf8.ValidString(v.s)
 			return json.RawMessage(v.s), ok
 		}
