@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"unicode/utf8"
 
 	"github.com/yesoreyeram/waft/faults"
@@ -147,13 +148,26 @@ func appendJSON(b []byte, v value) []byte {
 type jsonReader struct {
 	dec      *json.Decoder
 	maxDepth int
-	dup      bool // a duplicate key was seen since the last reset
+	dup      bool  // a duplicate key was seen since the last reset
+	left     int64 // bytes the current record may still take; see charge
 }
 
 func newJSONReader(r io.Reader, maxDepth int) *jsonReader {
 	dec := json.NewDecoder(r)
 	dec.UseNumber()
-	return &jsonReader{dec: dec, maxDepth: maxDepth}
+	return &jsonReader{dec: dec, maxDepth: maxDepth, left: math.MaxInt64}
+}
+
+// charge takes n bytes from the current record's budget as its value is
+// decoded, so a record past MaxFrameBytes stops before its storage grows. The
+// costs are lower bounds of decodedBytes for the same value, so a record that
+// fits here is never refused by the record check for being too large.
+func (j *jsonReader) charge(n int64) error {
+	j.left -= n
+	if j.left < 0 {
+		return errFrameLimit
+	}
+	return nil
 }
 
 // value reads one value; depth is the nesting depth of its container.
@@ -162,11 +176,23 @@ func (j *jsonReader) value(depth int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return j.from(tok, depth)
+	return j.from(tok, depth, true)
 }
 
-// from finishes reading the value that starts with tok.
-func (j *jsonReader) from(tok json.Token, depth int) (any, error) {
+// recordValue reads one record. The record's own container and its keys are
+// not held as a value (its fields become cells), so only what is inside them
+// is charged.
+func (j *jsonReader) recordValue(depth int) (any, error) {
+	tok, err := j.dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	return j.from(tok, depth, false)
+}
+
+// from finishes reading the value that starts with tok. charged says whether
+// the value itself is held as one cell, so its container and keys count.
+func (j *jsonReader) from(tok json.Token, depth int, charged bool) (any, error) {
 	d, ok := tok.(json.Delim)
 	if !ok {
 		return tok, nil
@@ -176,6 +202,11 @@ func (j *jsonReader) from(tok json.Token, depth int) (any, error) {
 		return nil, errDepthLimit
 	}
 	if d == '{' {
+		if charged {
+			if err := j.charge(64); err != nil {
+				return nil, err
+			}
+		}
 		o := &object{}
 		for j.dec.More() {
 			kt, err := j.dec.Token()
@@ -183,6 +214,11 @@ func (j *jsonReader) from(tok json.Token, depth int) (any, error) {
 				return nil, err
 			}
 			key, _ := kt.(string) // json.Decoder only returns strings in key position
+			if charged {
+				if err := j.charge(32 + int64(len(key))); err != nil {
+					return nil, err
+				}
+			}
 			v, err := j.value(depth)
 			if err != nil {
 				return nil, err
@@ -194,8 +230,16 @@ func (j *jsonReader) from(tok json.Token, depth int) (any, error) {
 		_, err := j.dec.Token() // }
 		return o, err
 	}
+	if charged {
+		if err := j.charge(24); err != nil {
+			return nil, err
+		}
+	}
 	a := []any{}
 	for j.dec.More() {
+		if err := j.charge(16); err != nil {
+			return nil, err
+		}
 		v, err := j.value(depth)
 		if err != nil {
 			return nil, err
@@ -243,7 +287,7 @@ func (r *run) jsonError(err error, offset int64) error {
 	case errors.As(err, &raw):
 		return rowError(CodeSyntax, r.row, "", raw.msg)
 	case errors.Is(err, errByteLimit), errors.Is(err, errDepthLimit), errors.Is(err, errRowLimit),
-		errors.Is(err, errLineLimit), r.ctx.Err() != nil:
+		errors.Is(err, errLineLimit), errors.Is(err, errFrameLimit), r.ctx.Err() != nil:
 		return err
 	case errors.As(err, &syn):
 		return rowError(CodeSyntax, r.row, "", fmt.Sprintf("malformed JSON at byte %d", syn.Offset))
@@ -360,7 +404,8 @@ func (r *run) records(j *jsonReader, depth int) error {
 		if err := r.begin(); err != nil {
 			return err
 		}
-		v, err := j.from(tok, depth)
+		j.left = r.x.limits.MaxFrameBytes - r.held - int64(len(r.cols))*heldCellBytes
+		v, err := j.from(tok, depth, false)
 		if err != nil {
 			return err
 		}
@@ -374,7 +419,8 @@ func (r *run) records(j *jsonReader, depth int) error {
 			return err
 		}
 		j.dup = false
-		v, err := j.value(depth + 1)
+		j.left = r.x.limits.MaxFrameBytes - r.held - int64(len(r.cols))*heldCellBytes
+		v, err := j.recordValue(depth + 1)
 		if err != nil {
 			return err
 		}

@@ -272,3 +272,17 @@ func TestJSONRawTextAcrossReads(t *testing.T) {
 		t.Fatalf("code = %q, want %q (err %v)", faults.CodeOf(err), CodeSyntax, err)
 	}
 }
+
+// A record whose nested values exceed MaxFrameBytes stops while decoding with
+// byte_cap, rather than being fully decoded first.
+func TestJSONRecordBudgetWhileDecoding(t *testing.T) {
+	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}}, "")
+	payload := `[{"a":[` + strings.Repeat("{},", 5000) + `{}]}]`
+	f := mustExtract(t, x, err, payload)
+	if f.Len() != 0 {
+		t.Fatalf("rows %d, want 0 (%s)", f.Len(), reasons(f))
+	}
+	if !strings.Contains(reasons(f), frame.ReasonByteCap) {
+		t.Fatalf("want %s, got %s", frame.ReasonByteCap, reasons(f))
+	}
+}
