@@ -198,6 +198,9 @@ func Collect[T any](ctx context.Context, s Strategy, fetch Fetch[T], opts ...Opt
 	if s == nil || fetch == nil {
 		return Result[T]{}, invalidConfig("a strategy and a fetch function are required")
 	}
+	if l, ok := s.(*Link); ok && (l == nil || l.start == nil) {
+		return Result[T]{}, invalidConfig("use NewLink to create a Link strategy")
+	}
 
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, lim.MaxDuration)
@@ -254,6 +257,11 @@ func Collect[T any](ctx context.Context, s Strategy, fetch Fetch[T], opts ...Opt
 		res.Items = append(res.Items, kept...)
 		res.Pages++
 		res.Bytes += page.Bytes
+		// A successful fetch can still race with cancellation or the deadline.
+		// Recheck after the page is kept, so completion is never reported late.
+		if ctx.Err() != nil {
+			return expired()
+		}
 		if len(page.Items) == 0 {
 			return stop(ReasonEmptyPage)
 		}

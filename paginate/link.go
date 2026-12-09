@@ -145,10 +145,12 @@ func parseLink(s string) ([]link, error) {
 // rel parameter includes "next".
 func parseParams(s string, i int) (bool, int, error) {
 	next := false
+	relSeen := false
+	anchored := false
 	for {
 		i = skipBlanks(s, i)
 		if i == len(s) || s[i] == ',' {
-			return next, i, nil
+			return next && !anchored, i, nil
 		}
 		if s[i] != ';' {
 			return false, i, badLink(fmt.Sprintf("expected ';' or ',' at byte %d", i))
@@ -180,12 +182,19 @@ func parseParams(s string, i int) (bool, int, error) {
 				value = s[start:i]
 			}
 		}
-		if strings.EqualFold(name, "rel") {
+		// RFC 8288: only the first rel parameter counts; later ones are ignored.
+		// An anchor parameter changes the context, so the link is not usable
+		// as the current page's next link and the whole link is excluded.
+		switch {
+		case strings.EqualFold(name, "rel") && !relSeen:
+			relSeen = true
 			for _, rel := range strings.Fields(value) {
 				if strings.EqualFold(rel, "next") {
 					next = true
 				}
 			}
+		case strings.EqualFold(name, "anchor"):
+			anchored = true
 		}
 	}
 }
