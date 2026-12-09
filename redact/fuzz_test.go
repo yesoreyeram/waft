@@ -219,7 +219,7 @@ func FuzzString(f *testing.F) {
 			// touched exactly when a range reaches into it or the
 			// separator.
 			whole := before + ":" + after
-			covered, rendered, all := rd.coverage(whole)
+			covered, rendered, all := rd.coverage(whole, false)
 			if !all {
 				if got, _ := rd.render(whole, covered); got != rendered || rendered != rd.String(whole) {
 					t.Fatalf("coverage of %q renders %q, String gives %q", whole, got, rd.String(whole))

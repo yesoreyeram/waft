@@ -14,6 +14,10 @@ import (
 // typed nil pointer, the value is replaced with the mask, and the panic
 // message is not passed on. Then:
 //
+//   - every key and group name passed on is redacted with
+//     [Redactor.String], as a value is, since the next handler writes it:
+//     an email address used as a key is masked. Whether the key is
+//     sensitive is found from the key as given;
 //   - if the key is sensitive, the whole value (a group included) is
 //     replaced with the mask, without being looked into. With
 //     [WithHashKey] the mask is the hash of the value's text, written by
@@ -22,12 +26,13 @@ import (
 //     budget), the plain [Mask] is used instead;
 //   - strings are redacted with [Redactor.String];
 //   - groups are redacted attribute by attribute;
-//   - errors are replaced with their redacted message, a string, so the next
-//     handler never sees another form of the error (MarshalText, MarshalJSON
-//     or Format output);
+//   - errors are replaced with their redacted message, a string, as
+//     [Redactor.Error] gives it, so the next handler never sees another
+//     form of the error (MarshalText, MarshalJSON or Format output);
 //   - other values of kind [slog.KindAny] are written as text by the
 //     package's own formatter and passed on as that string, replaced with
-//     the mask as a whole if it contains a pattern match; the value itself
+//     the mask as a whole if it contains a pattern match, or the password
+//     of a URL in the text of an Error or String method; the value itself
 //     never reaches the next handler, so its MarshalJSON or MarshalText
 //     output cannot leak. Implement [slog.LogValuer] to control how a type
 //     is logged;
@@ -135,24 +140,45 @@ func (r *Redactor) attr(a slog.Attr, b *budget, depth int) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	// Checking and passing on the key reads all of it: charge it like
-	// any other text. A key that costs more than is left is neither
-	// checked nor passed on (see [chargeKey]). An attribute too deep to
-	// look into uses up its visit too.
-	if !chargeKey(a.Key, b) {
+	// Checking, redacting and passing on the key reads all of it:
+	// charge it like any other text. A key that costs more than is left
+	// is neither checked nor passed on (see [Redactor.key]). An
+	// attribute too deep to look into uses up its visit too.
+	key, ok := r.key(a.Key, b)
+	if !ok {
 		return restAttr
 	}
 	if depth > maxDepth {
-		return slog.String(a.Key, Mask)
+		return slog.String(key, Mask)
 	}
 	v, depth, _ := resolve(a.Value, b, depth)
 	if isEmptyGroup(v) {
-		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+		return slog.Attr{Key: key, Value: v} // handlers omit empty groups
 	}
 	if r.SensitiveKey(a.Key) {
-		return slog.String(a.Key, r.maskValue(v, b, depth))
+		return slog.String(key, r.maskValue(v, b, depth))
 	}
-	return slog.Attr{Key: a.Key, Value: r.value(v, b, depth)}
+	return slog.Attr{Key: key, Value: r.value(v, b, depth)}
+}
+
+// key returns the key of an attribute, or the name of a group, redacted
+// as [Redactor.String] redacts text, having charged budget b for it (see
+// [chargeKey]), and for the result too if it is longer: the next handler
+// writes the key as it writes a value, so an email address or a token
+// used as a key is masked as it would be in a value. It reports false,
+// the budget spent, if b does not have the charges. Whether the key is
+// sensitive is found from the key itself, not from the result: a mask
+// would hide the name a key rule looks for, as in "password" in
+// "alice@example.com.password".
+func (r *Redactor) key(key string, b *budget) (string, bool) {
+	if !chargeKey(key, b) {
+		return "", false
+	}
+	red := r.String(key)
+	if !b.takeN(max(textCost(len(red))-textCost(len(key)), 0)) {
+		return "", false
+	}
+	return red, true
 }
 
 // value redacts a resolved value whose key is not sensitive, found at the
@@ -189,9 +215,10 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 			if cut {
 				return slog.StringValue(Mask)
 			}
-			// The message is then redacted as a string is: writing it
-			// was charged, and so is reading it to redact it.
-			red, ok := r.redactText(s, b)
+			// The message is then redacted as Error redacts it, URL
+			// passwords included: writing it was charged, and so is
+			// reading it to redact it.
+			red, ok := r.redactMessage(s, b)
 			if !ok {
 				return slog.StringValue(Mask)
 			}
@@ -205,18 +232,34 @@ func (r *Redactor) value(v slog.Value, b *budget, depth int) slog.Value {
 		// limit, an unsupported kind or a panic), the whole value is the
 		// plain mask: the parts written could hold the start of a secret
 		// whose end was cut, such as a PEM header and body without the
-		// footer that the rule needs, and would pass the check.
-		s, cut := formatAny(v.Any(), b, depth)
+		// footer that the rule needs, and would pass the check. So is a
+		// value whose text holds the password of a URL in what an Error
+		// or String method wrote (see [urlPasswordSpans]): that method
+		// is user code, which may write a URL itself. Text the formatter
+		// wrote, such as a struct's fields, is not looked at for URLs:
+		// "{Name:a Addr:b@c}" holds no password.
+		s, methods, cut := formatText(v.Any(), b, depth)
 		// Checking the text reads it again: charge it as a string.
 		if cut || !b.takeN(textCost(len(s))) {
 			return slog.StringValue(Mask)
 		}
-		if r.matched(s) {
+		if r.matched(s) || hasURLPassword(s, methods) {
 			return slog.StringValue(r.mask(s))
 		}
 		return slog.StringValue(s)
 	}
 	return v
+}
+
+// hasURLPassword reports whether one of the ranges of s holds the password
+// of a URL (see [urlPasswordSpans]).
+func hasURLPassword(s string, ranges [][2]int) bool {
+	for _, m := range ranges {
+		if len(urlPasswordSpans(s[m[0]:m[1]])) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // restAttr stands for the attributes of a group, record or WithAttrs call
@@ -316,21 +359,24 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 // name is a sensitive key, every attribute added to the group is masked as
 // the value of a sensitive key is by [Redactor.Attr].
 //
-// The name is charged like a key, under a budget of its own: one visit,
-// and one more per KiB. A name that costs more than the budget is neither
-// checked nor passed on, since the next handler writes it with every
-// record: the group is opened as [Mask] instead, and every attribute
-// added to it is masked, as in a sensitive group.
+// The name is redacted and charged like a key, under a budget of its own:
+// one visit, and one more per KiB, of the name and of what it grows to.
+// The next handler is given the redacted name; whether the group is
+// sensitive is found from the name itself. A name that costs more than
+// the budget is neither checked nor passed on, since the next handler
+// writes it with every record: the group is opened as [Mask] instead, and
+// every attribute added to it is masked, as in a sensitive group.
 func (h *Handler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
 	b := budget{left: maxVisits}
-	if !chargeKey(name, &b) {
+	red, ok := h.r.key(name, &b)
+	if !ok {
 		return &Handler{next: h.next.WithGroup(Mask), r: h.r, maskAll: true}
 	}
 	return &Handler{
-		next:    h.next.WithGroup(name),
+		next:    h.next.WithGroup(red),
 		r:       h.r,
 		maskAll: h.maskAll || h.r.SensitiveKey(name),
 	}
@@ -345,14 +391,15 @@ func (h *Handler) attr(a slog.Attr, b *budget) slog.Attr {
 	if a.Equal(slog.Attr{}) {
 		return a // the zero Attr tells handlers to omit it
 	}
-	if !chargeKey(a.Key, b) {
+	key, ok := h.r.key(a.Key, b)
+	if !ok {
 		return restAttr
 	}
 	v, depth, _ := resolve(a.Value, b, 0)
 	if isEmptyGroup(v) {
-		return slog.Attr{Key: a.Key, Value: v} // handlers omit empty groups
+		return slog.Attr{Key: key, Value: v} // handlers omit empty groups
 	}
-	return slog.String(a.Key, h.r.maskValue(v, b, depth))
+	return slog.String(key, h.r.maskValue(v, b, depth))
 }
 
 // maskValue returns the mask for the resolved value v of a sensitive key,

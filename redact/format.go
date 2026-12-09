@@ -136,6 +136,9 @@ type formatter struct {
 	path []visit // the pointers, maps and slices being written
 	cut  bool    // some part was written as the mask
 	full bool    // a write did not fit: the rest of the text is masked
+	// methods holds the [start, end) ranges of buf written by Error and
+	// String methods (see [formatter.method]), in order.
+	methods [][2]int
 }
 
 // visit names a pointer, map or slice by its address and type.
@@ -147,9 +150,17 @@ type visit struct {
 // formatAny returns the text of x at the given depth, using up budget b,
 // and whether some part of it was written as the mask.
 func formatAny(x any, b *budget, depth int) (s string, cut bool) {
+	s, _, cut = formatText(x, b, depth)
+	return s, cut
+}
+
+// formatText is [formatAny], and also returns the ranges of s written by
+// Error and String methods, sorted and disjoint, ranges that touch joined
+// (see [formatter.method]).
+func formatText(x any, b *budget, depth int) (s string, methods [][2]int, cut bool) {
 	f := formatter{b: b}
 	f.any(x, depth)
-	return string(f.buf), f.cut
+	return string(f.buf), merge(f.methods), f.cut
 }
 
 // takeN uses up n visits, or reports false if fewer are left. A charge
@@ -255,12 +266,13 @@ func (f *formatter) pop() { f.path = f.path[:len(f.path)-1] }
 // and the budget before it is read at all: a method may return the same
 // long string each time it is called, at no cost to itself.
 //
-// The password of every URL in the result, "scheme://user:pass@host", is
-// replaced by the mask before it is written (see [maskURLPasswords]): the
+// The result is written as it is, and its range in the text recorded: the
 // method is user code that may write a URL itself (an error that wraps a
 // *url.Error and writes its message, or a Stringer that writes a URL), so
-// its password is masked as the formatter masks that of a url.URL value,
-// whatever the rules.
+// the caller finds the password of a URL in it (see [urlPasswordSpans])
+// and masks it together with what the rules match in the same text. Text
+// masked here first would hide from the rules what they match, such as
+// the opening quote of a JSON value taken for part of a password.
 func (f *formatter) method(m func() string) {
 	s := guard(m, Mask)
 	switch {
@@ -271,28 +283,29 @@ func (f *formatter) method(m func() string) {
 		f.b.left -= textCost(len(s)) // it was read
 		f.mask()
 	default:
-		// Checked against the limit again as it is written: a
-		// password shorter than the mask makes the text longer.
-		f.write(maskURLPasswords(s))
+		start := len(f.buf)
+		f.write(s)
+		f.methods = append(f.methods, [2]int{start, len(f.buf)})
 	}
 }
 
-// maskURLPasswords returns s with every password of a userinfo in it
-// replaced by [Mask], in whatever form a URL is written: "scheme://u:p@h",
-// "//u:p@h" (no scheme) and "scheme:u:p@h" (opaque) alike. It does not look
-// for "://": s is cut into runs at the characters that end a URL's
-// authority, '/', '?' and '#', and at white space, none of which a
-// userinfo holds unescaped; in each run that holds an '@', the text
-// between the first ':' (not that of a hashed mask) and the last '@' is
-// the password (with the scheme
-// of an opaque URL before it, it takes the user name too). Any other
-// character, quotes and '@' included, may be part of a password, so none
-// of it is left. A password that is a mask already is kept, so the result
-// is a fixed point. It reads s once.
-func maskURLPasswords(s string) string {
+// urlPasswordSpans returns the [start, end) ranges of s that hold the
+// password of a userinfo, in whatever form a URL is written:
+// "scheme://u:p@h", "//u:p@h" (no scheme) and "scheme:u:p@h" (opaque)
+// alike, in order. It does not look for "://": s is cut into runs at the
+// characters that end a URL's authority, '/', '?' and '#', and at white
+// space, none of which a userinfo holds unescaped; in each run that holds
+// an '@', the text between the first ':' (not that of a hashed mask) and
+// the last '@' is the password (with the scheme of an opaque URL before
+// it, it takes the user name too). Any other character, quotes and '@'
+// included, may be part of a password, so none of it is left. An empty
+// password, and one that lies within a run of masks (see [maskSpans]),
+// are left out, so text with every range masked gives none again. It
+// reads s once.
+func urlPasswordSpans(s string) [][2]int {
 	meter(len(s))
-	var b strings.Builder
-	done := 0
+	var spans, masks [][2]int
+	masksFound := false
 	for start := 0; start < len(s); {
 		end := start + strings.IndexFunc(s[start:], isAuthorityEnd)
 		if end < start {
@@ -300,19 +313,19 @@ func maskURLPasswords(s string) string {
 		}
 		run := s[start:end]
 		if at := strings.LastIndexByte(run, '@'); at >= 0 {
-			if colon := userColon(run[:at]); colon >= 0 && !isMask(run[colon+1:at]) {
-				b.WriteString(s[done : start+colon+1])
-				b.WriteString(Mask)
-				done = start + at
+			if colon := userColon(run[:at]); colon >= 0 && colon+1 < at {
+				if !masksFound {
+					masks, masksFound = maskSpans(s), true
+				}
+				p0, p1 := start+colon+1, start+at
+				if i := maskAt(masks, p0); i < 0 || p1 > masks[i][1] {
+					spans = append(spans, [2]int{p0, p1})
+				}
 			}
 		}
 		start = end + 1
 	}
-	if done == 0 {
-		return s
-	}
-	b.WriteString(s[done:])
-	return b.String()
+	return spans
 }
 
 // userColon returns the index of the first ':' in the userinfo u that is
@@ -335,7 +348,7 @@ func userColon(u string) int {
 }
 
 // isAuthorityEnd reports whether c ends the authority of a URL, or is
-// white space (see [maskURLPasswords]).
+// white space (see [urlPasswordSpans]).
 func isAuthorityEnd(c rune) bool {
 	switch c {
 	case '/', '?', '#', ' ', '\t', '\n', '\r', '\v', '\f':

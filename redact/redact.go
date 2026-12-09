@@ -305,7 +305,14 @@ func New(rules Rules, opts ...Option) (*Redactor, error) {
 // match, fails closed instead of taking time quadratic in the length. Every decision depends only on s and
 // the set of rules, not on their order, so the result does not either.
 func (r *Redactor) String(s string) string {
-	_, t, all := r.coverage(s)
+	return r.text(s, false)
+}
+
+// text is [Redactor.String] of s, with the password of every URL in s
+// masked too if urls is set (see [urlPasswordSpans]): the message of an
+// error, written by user code.
+func (r *Redactor) text(s string, urls bool) string {
+	_, t, all := r.coverage(s, urls)
 	if all {
 		return r.mask(s)
 	}
@@ -317,13 +324,24 @@ func (r *Redactor) String(s string) string {
 // masked. It reports all if String masks s as a whole instead. Code that
 // needs to know which part of s a match covered reads these ranges, never
 // the rendered text: a mask in the result can look like the input.
-func (r *Redactor) coverage(s string) (covered [][2]int, t string, all bool) {
+//
+// If urls is set, the passwords of URLs (see [urlPasswordSpans]) are
+// covered too. They are found in the same text as the matches, at every
+// pass, and their ranges joined with those of the matches before any is
+// masked: masking one first could hide from the other what it needs,
+// such as the opening quote of `"password":"alice@example.com hunter2"`,
+// taken for part of a password, without which the rule that matches the
+// quoted value stops at the space.
+func (r *Redactor) coverage(s string, urls bool) (covered [][2]int, t string, all bool) {
 	t = s              // s with covered masked
 	var segs []segment // the masks in t that replace ranges of s
 	for pass := 0; ; pass++ {
 		found, ok := r.matches(t)
 		if !ok {
 			return nil, "", true
+		}
+		if urls {
+			found = append(found, urlPasswordSpans(t)...)
 		}
 		grew := false
 		for _, m := range found {
@@ -347,7 +365,7 @@ func (r *Redactor) coverage(s string) (covered [][2]int, t string, all bool) {
 // matched reports whether [Redactor.String] masks any part of s, from the
 // ranges it masks rather than by comparing its result with s.
 func (r *Redactor) matched(s string) bool {
-	covered, _, all := r.coverage(s)
+	covered, _, all := r.coverage(s, false)
 	return all || len(covered) > 0
 }
 
@@ -728,6 +746,14 @@ func target(m []int) (int, int) {
 // hold the start of a secret whose end was cut, which the rules would not
 // match.
 //
+// Besides what the rules match, the password of every URL in the message
+// is masked, whatever the rules, in any form: "scheme://user:pass@host",
+// "//user:pass@host" or "scheme:user:pass@host" (see [urlPasswordSpans]).
+// An Error method is user code that may write a URL itself, such as that
+// of a *url.Error it wraps. The passwords and the matches are found in the
+// same original text and masked in one rewrite, so neither can hide the
+// other's secret.
+//
 // The result is a fixed point: as the message of an error, it gives
 // itself again. So it is [Mask] too if redacting the message would take
 // it past the text limit of the formatter (masks can be longer than what
@@ -743,7 +769,7 @@ func (r *Redactor) Error(err error) string {
 	if cut {
 		return Mask
 	}
-	red, ok := r.redactText(s, &b)
+	red, ok := r.redactMessage(s, &b)
 	if !ok || len(red) > maxFormatLen || panicked(red) {
 		return Mask
 	}
@@ -758,10 +784,25 @@ func (r *Redactor) Error(err error) string {
 // does not have either charge. So redacting the result again never costs
 // more than redacting s did.
 func (r *Redactor) redactText(s string, b *budget) (string, bool) {
+	return r.redact(s, false, b)
+}
+
+// redactMessage is [Redactor.redactText] for the message of an error: the
+// password of every URL in it is masked too, whatever the rules, in the
+// same rewrite (see [Redactor.coverage]). The message is user code's
+// text, and may hold the URL of a *url.Error that it wraps. All of it is
+// looked at, not only the parts that Error methods wrote, since redacting
+// the result again reads it as the message of one error.
+func (r *Redactor) redactMessage(s string, b *budget) (string, bool) {
+	return r.redact(s, true, b)
+}
+
+// redact is redactText, or redactMessage if urls is set.
+func (r *Redactor) redact(s string, urls bool, b *budget) (string, bool) {
 	if !b.takeN(textCost(len(s))) {
 		return "", false
 	}
-	red := r.String(s)
+	red := r.text(s, urls)
 	if !b.takeN(max(textCost(len(red))-textCost(len(s)), 0)) {
 		return "", false
 	}

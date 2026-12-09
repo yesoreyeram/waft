@@ -60,6 +60,12 @@ error messages before anything leaves the process. Standard library only.
   name and the number of values under it.
 - A `WithGroup` name is charged like a key; one too long for the budget is
   not passed on: the group is opened as `[redacted]`, its attributes masked.
+- Attribute keys and group names (in `Attr`, records, `WithAttrs` and
+  `WithGroup`) are redacted by the pattern rules as values are, since the
+  next handler writes them: `slog.String("alice@example.com", "ok")` is
+  passed on as `[redacted]=ok`. Whether a key is sensitive is found from
+  the key as given. A key whose masks make it longer is charged for what it
+  grows to, as a string value is.
 - Values are never handed to `fmt` or to `slog.Value.String`, whose
   recursion has no bound and no cycle check. Under a sensitive key (or in a
   sensitive `WithGroup`) a value is masked without being looked into; with
@@ -88,15 +94,20 @@ error messages before anything leaves the process. Standard library only.
   values of kind `slog.KindAny` as checked text close to `%+v`, so the next
   handler never sees another form of the value such as its `MarshalText` or
   `MarshalJSON` output. The text is written by the package's own formatter:
-  `Error()` or `String()` if the type has one (`Format` is never called),
-  with the password of every userinfo in that text replaced by the mask
+  `Error()` or `String()` if the type has one (`Format` is never called).
+  The password of every userinfo in the message of an error is masked
   whatever the rules, in any form (`scheme://user:password@host`,
   `//user:password@host`, `scheme:user:password@host`, which loses the
   user name too), since a method may write a URL itself (a custom error
   wrapping a `*url.Error`). The text is cut at `/`, `?`, `#` and white
   space, and in each piece with an `@`, everything from the first `:` to
   the last `@` is masked, quotes and `@` included; the rest of the message
-  is kept, and a `user@host` with no `:` is left to the rules;
+  is kept, and a `user@host` with no `:` is left to the rules. These
+  passwords and the rules' matches are found in the same original text and
+  masked in one rewrite, so neither hides the other's secret:
+  `{"password":"alice@example.com hunter2"}` loses the whole value. Any
+  other value whose `String()` text holds such a password is masked whole,
+  as one a rule matches is. Values are written with
   structs as `{Name:value}`, slices as `[a b]`, maps as `map[k:v]` with
   sorted keys, pointers as `&` and what they point to. A value with a part
   the formatter could not write (a cycle, a channel or function, a part past

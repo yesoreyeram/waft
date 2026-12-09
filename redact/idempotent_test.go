@@ -376,7 +376,8 @@ func TestMessageCharged(t *testing.T) {
 // points on their own results, for values of every shape built from the
 // fuzzed text, repeated n times so that the budget runs out at varying
 // points: strings, errors, joined errors, maps, slices, structs, pointers,
-// LogValuers, nested and sensitive groups, and the masks themselves.
+// LogValuers, nested and sensitive groups, and the masks themselves, with
+// the fuzzed text as keys and group names too.
 func FuzzAttrIdempotent(f *testing.F) {
 	f.Add("password=hunter2 x", uint16(3), uint8(0))
 	f.Add("x x x x", uint16(2_000), uint8(1))
@@ -410,12 +411,15 @@ func FuzzAttrIdempotent(f *testing.F) {
 		attrs := make([]slog.Attr, n)
 		for i := range attrs {
 			key := "k"
-			if (i+int(shape))%5 == 0 {
+			switch (i + int(shape)) % 5 {
+			case 0:
 				key = "password"
+			case 3:
+				key = s // keys are redacted too
 			}
 			attrs[i] = slog.Any(key, values[(i+int(shape))%len(values)]())
 		}
-		a := slog.Group("g", slog.Group("h", attrsAny(attrs)...), slog.String("s", s))
+		a := slog.Group("g", slog.Group("h", attrsAny(attrs)...), slog.String("s", s), slog.Group(s, slog.String(s, s)))
 		for _, r := range []*Redactor{plain, hashed, def} {
 			once := r.Attr(a)
 			if twice := r.Attr(once); !twice.Equal(once) {

@@ -408,4 +408,30 @@ All notable changes to this module are documented here. The format follows
   `*os.LinkError`, `*os.SyscallError`, `*url.Error`, `*net.OpError`,
   `*net.DNSError`, `*net.AddrError`, `*net.ParseError`,
   `*strconv.NumError` and `*exec.Error`.
-
+- URL passwords in the message of an error and the pattern rules' matches
+  are found in the same original text and masked in one rewrite. The
+  formatter masked the password of each Error or String result before the
+  rules ran, and took the `:` of a JSON key for a userinfo separator: with
+  the default rules, `{"password":"alice@example.com hunter2"}` became
+  `{"password":[redacted] hunter2"}`, the opening quote masked with
+  `alice`, so the rule for a quoted value no longer saw it and stopped at
+  the space. Now the formatter writes method results as they are, and
+  `Error` and the handler mask the union of the rules' ranges and the
+  passwords' ranges, at every pass, over the whole message; a `KindAny`
+  value whose `String` text holds a password is masked whole, as one a
+  rule matches is (its text is no longer passed on with the password
+  masked in place). `TestURLPasswordWithRules` covers JSON with double and
+  single quotes, `key:"..."`, `key="..."`, a URL beside the JSON, and a
+  wrapped error, through `Error`, `Attr`, a Stringer and the handler;
+  `FuzzErrorURLRules` checks the fixed point.
+- Attribute keys and group names are redacted by the pattern rules.
+  `slog.String("alice@example.com", "ok")` and `WithGroup("alice@...")`
+  passed the address on unchanged under the default rules, since only
+  values were redacted. Every key the handler or `Attr` passes on is now
+  redacted: plain and group attributes, empty groups, values past the
+  depth limit, sensitive keys and the attributes of a sensitive group,
+  and `WithGroup` names. Sensitivity is still found from the original
+  key, and a key that grows when masked is charged for its growth.
+  `TestKeysRedacted` covers each branch through `Attr` and a handler;
+  `TestKeyGrowthCharged` the budget; `FuzzAttrIdempotent` now uses the
+  fuzzed text as keys and group names.

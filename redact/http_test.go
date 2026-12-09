@@ -527,6 +527,20 @@ func FuzzURLFields(f *testing.F) {
 }
 
 // urlStringer is a Stringer that writes a URL with its password.
+// maskURLPasswords returns s with the ranges urlPasswordSpans finds
+// replaced by Mask.
+func maskURLPasswords(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range urlPasswordSpans(s) {
+		b.WriteString(s[last:m[0]])
+		b.WriteString(Mask)
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
 type urlStringer struct{}
 
 func (urlStringer) String() string { return "conn https://u:hunter2@example.com/db" }
@@ -535,8 +549,10 @@ func (urlStringer) String() string { return "conn https://u:hunter2@example.com/
 // text of an Error or String method is masked whatever the rules: an
 // error from outside the standard library that wraps a *url.Error writes
 // its message, URL and password, itself, where the formatter cannot mask
-// the url.URL it came from. Only the password is replaced; the rest of
-// the message, and the error, are kept.
+// the url.URL it came from. In the message of an error only the password
+// is replaced; the rest of the message, and the error, are kept. Other
+// values whose text holds one, through a String method, are masked whole,
+// as a value the rules match is.
 func TestMethodURLPasswordMasked(t *testing.T) {
 	ue := &url.Error{Op: "Get", URL: "https://u:hunter2@example.com/p", Err: errors.New("timeout")}
 	cases := map[string]struct {
@@ -547,18 +563,22 @@ func TestMethodURLPasswordMasked(t *testing.T) {
 		"wrapped twice":     {userWrapper{userWrapper{ue}}, `user: user: Get "https://u:[redacted]@example.com/p": timeout`},
 		"joined":            {userWrapper{errors.Join(ue, errors.New("x"))}, "user: Get \"https://u:[redacted]@example.com/p\": timeout\nx"},
 		"message":           {errors.New("dial postgres://app:hunter2@db:5432/app and ftp://a:b%40c@h/"), "dial postgres://app:[redacted]@db:5432/app and ftp://a:[redacted]@h/"},
-		"stringer":          {urlStringer{}, "conn https://u:[redacted]@example.com/db"},
+		"stringer":          {urlStringer{}, Mask},
 		"at in path":        {errors.New("see https://example.com/u:hunter2@x"), "see https://example.com/u:[redacted]@x"},
 		"no password":       {errors.New("https://u@example.com/"), "https://u@example.com/"},
 	}
-	// Rules of ClassPII only: none of them matches a URL password.
-	for _, r := range []*Redactor{newDefault(t, WithClasses(ClassPII)), newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
+	// No rules at all first, so that what is masked is the password
+	// alone (the email rule of ClassPII matches "hunter2@example.com").
+	none, err := New(Rules{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range []*Redactor{none, newDefault(t, WithClasses(ClassPII)), newDefault(t), newDefault(t, WithHashKey([]byte("k")))} {
 		for name, tt := range cases {
-			got := formatTest(tt.v)
-			if got != tt.want {
-				t.Errorf("%s: format = %q, want %q", name, got, tt.want)
-			}
 			a := r.Attr(slog.Any("e", tt.v)).Value.String()
+			if i == 0 && a != tt.want {
+				t.Errorf("%s: Attr = %q, want %q", name, a, tt.want)
+			}
 			if strings.Contains(a, "hunter2") {
 				t.Errorf("%s: Attr = %q", name, a)
 			}

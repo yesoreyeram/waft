@@ -363,7 +363,7 @@ func (r *Redactor) paramOnce(part string, unescape func(string) (string, error))
 // masked range intersects it or sep: a match that reaches into sep counts
 // for both. If the whole is masked as one, both are.
 func (r *Redactor) touched(a, sep, b string) (inA, inB bool) {
-	covered, _, all := r.coverage(a + sep + b)
+	covered, _, all := r.coverage(a+sep+b, false)
 	if all {
 		return true, true
 	}
