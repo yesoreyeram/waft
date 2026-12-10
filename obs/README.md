@@ -31,8 +31,10 @@ if err != nil {
 tracer := providers.Tracer("connectors")
 ctx, span := obs.StartSpan(ctx, tracer, "connector.query")
 rows, err := runQuery(ctx)
-obs.SetResultStatus(span, "complete", rows)
-obs.End(span, err)
+if err == nil {
+	obs.SetResultStatus(span, "complete", rows) // only a successful run is complete
+}
+obs.End(span, err) // records the error on the span
 
 // A short-lived tool must shut down before it exits, or batched spans are lost.
 shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
