@@ -482,6 +482,7 @@ func (r *run) build() (*frame.Frame, error) {
 		return nil, faults.Wrap(err, faults.Invalid, CodeSyntax, publicMessage(CodeSyntax))
 	}
 	vals := make([]any, len(r.cols))
+	widened := false // a null reached a declared non-nullable column (lenient)
 	for n, rec := range r.recs {
 		if n%1024 == 0 {
 			if err := r.ctx.Err(); err != nil {
@@ -496,6 +497,9 @@ func (r *run) build() (*frame.Frame, error) {
 			cell, ok := convert(c.kind, rec.at(i))
 			if !ok {
 				cell = nil // defensive: the builder then rejects or widens the row
+			}
+			if cell == nil && lenient && !c.nullable {
+				widened = true
 			}
 			vals[i] = cell
 		}
@@ -514,6 +518,11 @@ func (r *run) build() (*frame.Frame, error) {
 	}
 
 	m := &b.Meta
+	if widened {
+		// The frame adds the nullability_widened reason; the status must
+		// say the data is partial too.
+		m.Status = frame.Worse(m.Status, frame.StatusPartial)
+	}
 	partial := func(code, msg string, count int) {
 		m.Status = frame.Worse(m.Status, frame.StatusPartial)
 		m.Reasons = append(m.Reasons, frame.Reason{Code: code, Message: msg, Count: count})

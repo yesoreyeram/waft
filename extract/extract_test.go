@@ -259,6 +259,9 @@ func TestLenient(t *testing.T) {
 		}, `[{"n":1,"s":"a"},{"n":"x","s":{}},{"s":"c"}]`,
 			"n:int64? s:string?\n1|a\n<null>|<null>\n<missing>|c",
 			"partial nullability_widened:2 nullability_widened:1 value_invalid:1 value_invalid:1"},
+		{"json widening alone is partial", func() (Extractor, error) {
+			return NewJSON(lenient(Column{Name: "n", Type: frame.Int64}), "")
+		}, `[{"n":1},{"n":null}]`, "n:int64?\n1\n<null>", "partial nullability_widened:1"},
 		{"json skipped records", func() (Extractor, error) { return NewJSON(Spec{Mode: Lenient}, "") },
 			`[{"a":1},2,{"a":2,"a":3},{"":1},{"a":4}]`, "a:int64\n1\n4", "partial record_skipped:3"},
 		{"ndjson skipped", func() (Extractor, error) { return NewNDJSON(Spec{Mode: Lenient}) },
