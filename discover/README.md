@@ -1,18 +1,13 @@
 # `discover`
 
-> **Status: planned, not implemented yet.** Layer 3 (Connector runtime). Tracked in [#34](https://github.com/yesoreyeram/waft/issues/34). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 3. Tracked in [#34](https://github.com/yesoreyeram/waft/issues/34).
 
-Draft manifests from specs and well-known endpoints.
+Drafts manifests from API specifications and well-known endpoints, so a person can review and refine them.
 
-## Scope
+## When to use
 
-- OpenAPI 3.x and GraphQL introspection to a draft manifest
-- Well-known probes (RFC 9727 api-catalog, RFC 9728 protected resource, MCP server card, llms.txt, common OpenAPI paths), each response checked against its schema
-- HAR import
-- Every claim carries its basis (detected, discovered, declared), evidence and `verifiedAt`; probes only downgrade claims; all fetching through `httpx`
+- You have an OpenAPI or similar spec and want a starting manifest.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/discover`
-- **Depends on:** `manifest`, `httpx`, `github.com/getkin/kin-openapi`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

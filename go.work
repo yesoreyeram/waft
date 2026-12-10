@@ -7,8 +7,10 @@ use (
 	./frame
 	./netguard
 	./obs
+	./paginate
 	./redact
 	./resilience
 	./testkit
 	./tools/layercheck
+	./transform
 )

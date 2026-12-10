@@ -1,17 +1,13 @@
 # `spec/workflow`
 
-> **Status: planned, not implemented yet.** Tracked in [#10](https://github.com/yesoreyeram/waft/issues/10).
+> **Status: planned.** Tracked in [#10](https://github.com/yesoreyeram/waft/issues/10).
 
-The workflow definition format. A workflow is a graph of nodes that query, join, filter, transform and act across sources.
+The workflow definition format: a graph of nodes across sources.
 
-## Planned contents
+## When to use
 
-- JSON Schema for workflow definitions
-- Node catalogue: each standard node's inputs, outputs and settings
-- Null-propagation rules: how every node treats null values and `partial` results
-- Golden workflows that the Go [`workflow`](../../workflow) module must accept or reject exactly as specified
-- Versioning and compatibility policy
+- You write a workflow definition by hand or generate one.
 
-## License
+## Example
 
-Apache-2.0.
+No example yet: the API is not implemented. An example will be added with the first release of this package.

@@ -1,17 +1,13 @@
 # `semantic`
 
-> **Status: planned, not implemented yet.** Layer 4 (Workflow engine). Tracked in [#42](https://github.com/yesoreyeram/waft/issues/42). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 4. Tracked in [#42](https://github.com/yesoreyeram/waft/issues/42).
 
-Shared meaning across sources.
+Shared meaning across sources: an entity graph of types, identifiers and mappings across connectors, plus metric definitions with an owner and a unit.
 
-## Scope
+## When to use
 
-- Entity graph: entity types, identifiers and mappings across connectors
-- Entity resolution (exact and normalised keys; suggested mappings that a person confirms)
-- Metric definitions as versioned workflows with unit, owner and description
+- Two sources call the same thing by different names and you want one definition.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/semantic`
-- **Depends on:** `frame`, `workflow`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

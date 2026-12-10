@@ -1,15 +1,13 @@
 # `extract/jq`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#26](https://github.com/yesoreyeram/waft/issues/26). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#26](https://github.com/yesoreyeram/waft/issues/26).
 
-jq extractor in its own module, so the dependency stays isolated.
+A jq extractor, in its own module so the jq dependency stays isolated.
 
-## Scope
+## When to use
 
-- Compile cache, step and time limits, frame output through the `extract` mapping spec
+- A manifest selects rows with jq expressions.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/extract/jq`
-- **Depends on:** `extract`, `github.com/itchyny/gojq`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

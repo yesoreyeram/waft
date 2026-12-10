@@ -1,18 +1,13 @@
 # `manifest`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing); moved from layer 3 by [ADR 0002](../docs/adr/0002-sql-connectors.md). Tracked in [#33](https://github.com/yesoreyeram/waft/issues/33). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#33](https://github.com/yesoreyeram/waft/issues/33).
 
-Connector manifest spec in Go.
+The connector manifest specification in Go: a manifest declares a connector instead of code.
 
-## Scope
+## When to use
 
-- Types: connection, credentials, auth entries with basis, entities, operations, pagination, extraction, pushdown, actions, limits, examples, provenance, uid
-- JSON Schema published to `spec/manifest`; `Load` and `Validate` with exact error paths
-- `apiVersion` with migrations between versions; canonical form and hash for signing
-- Derived egress list
+- You load or validate a connector definition in Go code.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/manifest`
-- **Depends on:** `faults`, `config`, `go.yaml.in/yaml/v3`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

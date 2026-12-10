@@ -1,18 +1,31 @@
 # `transform`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#29](https://github.com/yesoreyeram/waft/issues/29). This placeholder is replaced by the module's own README when it is implemented.
+Pure, deterministic operations on frames: filter, sort, limit and dedupe rows; select, rename and cast fields; group and aggregate; and reshape time series between wide and long forms. Each operation takes a frame and returns a new one, and the input is never changed. Output order is stable.
 
-Pure, deterministic operations on frames.
+## When to use
 
-## Scope
+- You have a frame from a connector and need to filter, sort or summarise it before showing or storing it.
+- You need totals, averages or percentiles per group.
+- You need to reshape a table, for example one column per series to one row per point.
 
-- Filter (typed predicates, null rules), select, rename, cast, sort (nulls last), limit/offset, dedupe
-- Group by with count, sum, avg, min, max and percentiles
-- Long to wide and wide to long for time series
-- Every operation is bounded and keeps status, reasons and lineage
+## Example
 
-## Facts
+```go
+f, _ = transform.Filter(ctx, f, transform.Ne("region", "us"))
 
-- **Module path:** `github.com/yesoreyeram/waft/transform`
-- **Depends on:** `frame`, `faults`
-- **License:** Apache-2.0
+g, err := transform.GroupBy(ctx, f, []string{"region"}, []transform.Agg{
+	transform.Count("orders"),
+	transform.Sum("amount", "total"),
+	transform.Percentile("amount", 50, "median"),
+})
+if err != nil {
+	return err
+}
+g, _ = transform.Sort(ctx, g, []transform.SortKey{transform.Desc("total")})
+```
+
+Nulls never match a comparison, so `Ne("region", "us")` drops rows whose region is null. Use `transform.IsNull` or `transform.IsNotNull` to select nulls explicitly. Each operation accepts `transform.WithLimits` to bound rows, bytes, groups and fields.
+
+## Learn more
+
+- `go doc github.com/yesoreyeram/waft/transform` for every operation and aggregate.

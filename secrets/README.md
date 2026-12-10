@@ -1,18 +1,13 @@
 # `secrets`
 
-> **Status: planned, not implemented yet.** Layer 1 (Platform services). Tracked in [#18](https://github.com/yesoreyeram/waft/issues/18). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 1. Tracked in [#18](https://github.com/yesoreyeram/waft/issues/18).
 
-Resolve secret references without ever exposing values.
+Resolves secret references (`env://`, `file://`, `vault://`) without ever exposing the values to logs or manifests.
 
-## Scope
+## When to use
 
-- `Store` interface: `Get(ctx, ref) (Secret, error)`; env and file implementations here; Vault in a separate `secrets/vault` module
-- `Secret` type whose `String`, `Format`, `MarshalJSON` and `LogValue` always print `[redacted]`; `Reveal()` is the only way to the value
-- Caching with TTL and rotation support
-- Audit hook on every access (who, which reference, never the value)
+- A config or manifest names a credential that must be looked up at run time.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/secrets`
-- **Depends on:** `faults`, `obs`, `redact`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

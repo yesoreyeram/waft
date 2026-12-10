@@ -1,16 +1,13 @@
 # `spec/manifest`
 
-> **Status: planned, not implemented yet.** Tracked in [#10](https://github.com/yesoreyeram/waft/issues/10).
+> **Status: planned.** Tracked in [#10](https://github.com/yesoreyeram/waft/issues/10).
 
-The connector manifest format. A manifest declares a connector instead of code: base URL, auth, operations, parameters, pagination and how to extract the payload into frames.
+The connector manifest format: base URL, auth, operations, parameters, pagination and how to extract the payload into frames.
 
-## Planned contents
+## When to use
 
-- JSON Schema for manifests
-- Reference documentation for every field, with examples
-- Golden manifests that the Go [`manifest`](../../manifest) module must accept or reject exactly as specified
-- Versioning and compatibility policy
+- You write a connector as a manifest instead of code.
 
-## License
+## Example
 
-Apache-2.0.
+No example yet: the API is not implemented. An example will be added with the first release of this package.
