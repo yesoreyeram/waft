@@ -27,6 +27,8 @@ res, err := paginate.Collect(ctx, paginate.Cursor{}, fetch,
 fmt.Println(res.Items, res.Pages, res.Partial, res.Reason) // [a b c] 2 false no_next
 ```
 
+`MaxBytes` counts the `Bytes` each page reports, so the fetch function must set `Bytes` to the size of the response it read. A page that reports no size adds nothing to the byte limit.
+
 If a limit stops the run, `res.Partial` is true and `res.Reason` names the limit (for example `max_items`), so callers can report the result as partial.
 
 ## Learn more

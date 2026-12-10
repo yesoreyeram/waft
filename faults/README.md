@@ -14,8 +14,11 @@ The shared error model for Waft. Every module reports failures as a `*faults.Err
 var ErrNotFound = faults.New(faults.NotFound, "store.not_found", "The resource was not found.")
 
 func load(id string) error {
-	err := sqlLookup(id) // low-level error, for logs only
-	return ErrNotFound.WithDetail("dashboard " + id).WithCause(err)
+	err := db.Get(id) // returns sql.ErrNoRows on a genuine miss
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound.WithDetail("dashboard " + id).WithCause(err)
+	}
+	return err // other failures keep their own code
 }
 
 err := fmt.Errorf("load dashboard: %w", load("abc"))

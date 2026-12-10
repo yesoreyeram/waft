@@ -30,6 +30,8 @@ resp, err := client.Get("https://api.example.com/v1/items")
 
 To reach an on-premises service on a private range, list its range in `AllowedPrefixes` (for example `10.20.0.0/16`). Cloud metadata addresses stay blocked whatever the prefixes say.
 
+**Behind a proxy the address checks change.** With `Policy.Proxy` set, the proxy connects to the target, so the address checks apply to the proxy's address, not the target's. The target URL is still checked against `Allow`. Only IP-literal targets are address-checked by this package, and the proxy must enforce its own egress rules. A proxy also needs `TrustProxyEgress`. Treat the proxy as part of your egress policy, not as a substitute for it.
+
 ## Learn more
 
 - `go doc github.com/yesoreyeram/waft/netguard` for the rule syntax and every error code.
