@@ -30,7 +30,7 @@ err = resilience.Retry(ctx, policy, func(ctx context.Context) error {
 })
 ```
 
-Only errors in a retryable category are retried. A rejection by the breaker or bulkhead is itself a classified `faults.Error`, so callers can tell it apart from the upstream failure.
+Only errors in a retryable category are retried, and so is a rate-limit error (`faults.Limit`) that carries a retry-after hint no longer than `MaxRetryAfter`. A rejection by the breaker or bulkhead is itself a classified `faults.Error`, so callers can tell it apart from the upstream failure.
 
 ## Learn more
 

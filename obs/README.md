@@ -33,7 +33,14 @@ ctx, span := obs.StartSpan(ctx, tracer, "connector.query")
 rows, err := runQuery(ctx)
 obs.SetResultStatus(span, "complete", rows)
 obs.End(span, err)
+
+// A short-lived tool must shut down before it exits, or batched spans are lost.
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+_ = providers.Shutdown(shutdownCtx)
 ```
+
+Run, tenant and other context values from `WithRunID`, `WithTenant` and the rest are added to **log records**. Spans carry only the attributes you pass to `StartSpan`, so add the run id to a span explicitly if you need it there.
 
 ## Learn more
 

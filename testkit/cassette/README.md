@@ -13,6 +13,7 @@ Records real HTTP interactions to a JSON file (a cassette) and replays them in l
 tr, err := cassette.New(cassette.Options{
 	Path: "testdata/github-user.json",
 	Mode: cassette.Replay, // use cassette.Record once to create the file
+	RedactHeaders: []string{"X-Api-Key"}, // custom credential headers
 })
 if err != nil {
 	t.Fatal(err)
@@ -21,7 +22,7 @@ client := &http.Client{Transport: tr}
 resp, err := client.Get("https://api.github.com/user")
 ```
 
-Credentials never reach the cassette: the values of `Authorization` and similar headers are replaced with `[redacted]`. In record mode, call `tr.Save()` to write the file.
+The values of `Authorization` and other default credential headers are replaced with `[redacted]`. Add your own credential headers to `RedactHeaders`. Be aware that the **full request URL and both bodies are written to the file unredacted**: a token in a query string or a response body ends up in the cassette. Review cassettes before you commit them. In record mode, call `tr.Save()` to write the file.
 
 ## Learn more
 

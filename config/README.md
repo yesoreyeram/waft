@@ -27,7 +27,7 @@ if err := config.Load(ctx, "waft.yaml", &cfg); err != nil { // file overrides de
 }
 ```
 
-`config.Describe(cfg)` prints the effective settings with secrets masked as `[redacted]`.
+`config.Describe(cfg)` prints the effective settings. Only fields of type `config.Sensitive` are masked as `[redacted]`, and `SecretRef` fields show their reference. Ordinary strings are printed unchanged, even ones named `password`, so declare secrets with `config.Sensitive`.
 
 ## Learn more
 
