@@ -77,6 +77,15 @@
 // [frame.StatusTruncated] with a reason naming the limit. Extract checks
 // its context before every read and record.
 //
+// Known gaps in the frame-bytes budget: [Limits.MaxFrameBytes] charges
+// cell values as they are stored and string tokens once decoded, so memory
+// held before a value is charged is not bounded by it. Top-level JSON
+// fields and the bookkeeping for dropped keys are not charged while they
+// are decoded, and a string token is fully allocated before its length is
+// checked. Callers reading untrusted input should also bound the payload
+// with [Limits.MaxBytes] and [Limits.MaxLineBytes], and set a memory limit
+// on the process. Tracked for a follow-up change.
+//
 // # Errors
 //
 // Errors are [*faults.Error] values with the codes in [Codes]. Their
