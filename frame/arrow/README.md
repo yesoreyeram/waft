@@ -1,15 +1,13 @@
 # `frame/arrow`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#32](https://github.com/yesoreyeram/waft/issues/32). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#32](https://github.com/yesoreyeram/waft/issues/32).
 
-Convert frames to and from Apache Arrow, in its own module.
+Converts frames to and from Apache Arrow, in its own module.
 
-## Scope
+## When to use
 
-- Lossless conversion including nullability and field metadata; Arrow IPC read and write
+- Frames must move to Arrow-based tools or a columnar store.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/frame/arrow`
-- **Depends on:** `frame`, `github.com/apache/arrow-go`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

@@ -1,18 +1,14 @@
 # `extract`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#25](https://github.com/yesoreyeram/waft/issues/25). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#25](https://github.com/yesoreyeram/waft/issues/25).
 
-Turn payloads into frames; the `Extractor` interface plus standard-library extractors.
+Turns payloads (JSON, NDJSON, CSV, TSV, regex and logfmt) into frames, through one `Extractor` interface with standard-library readers.
 
-## Scope
+## When to use
 
-- `Extractor` interface and a column mapping spec (name, path, type, nullable)
-- Extractors: JSON paths, NDJSON, CSV/TSV, regex with named groups, logfmt
-- Schema inference including nullability; strict and lenient modes; size limits
-- Each extraction error names the path and row
+- A connector gets a text payload and needs typed rows from it.
+- Limits on size and row count apply to untrusted input.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/extract`
-- **Depends on:** `frame`, `faults`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

@@ -1,18 +1,13 @@
 # `engine`
 
-> **Status: planned, not implemented yet.** Layer 4 (Workflow engine). Tracked in [#38](https://github.com/yesoreyeram/waft/issues/38). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 4. Tracked in [#38](https://github.com/yesoreyeram/waft/issues/38).
 
-Execute plans.
+Executes workflow plans with a bounded parallel scheduler, per-node error handling and budgets. A durable mode checkpoints action runs so they can resume.
 
-## Scope
+## When to use
 
-- Bounded parallel scheduler; per-node `on_error` (fail, partial, stale, fallback); budgets (calls, rows, bytes, time); deadlines and cancellation
-- Loops with adaptive concurrency; per-node cache
-- Query mode (stateless) and action mode (durable): `RunStore` interface for checkpoints, resume and idempotency
-- One trace per run and one span per node; audit events; run metrics
+- You run a workflow defined in the workflow format.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/engine`
-- **Depends on:** `workflow`, `frame`, `resilience`, `obs`, `audit`, `faults`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

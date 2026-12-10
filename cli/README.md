@@ -1,17 +1,13 @@
 # `cli`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#47](https://github.com/yesoreyeram/waft/issues/47). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#47](https://github.com/yesoreyeram/waft/issues/47).
 
-The `waft` command line.
+The `waft` command-line tool.
 
-## Scope
+## When to use
 
-- `connector init/annotate/test/diff/publish`, `workflow validate/plan/run`, `registry` commands
-- Local mode (embedded engine and SQLite) and remote mode (`sdk-go`)
-- Table, JSON and YAML output; documented exit codes
+- You run, validate or inspect manifests and workflows from a terminal or CI job.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/cli`
-- **Depends on:** `sdk-go`, `engine`, `discover`, `registry`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

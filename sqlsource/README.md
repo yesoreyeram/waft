@@ -1,18 +1,13 @@
 # `sqlsource`
 
-> **Status: planned, not implemented yet.** Layer 2 (Data access and processing). Tracked in [#31](https://github.com/yesoreyeram/waft/issues/31). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 2. Tracked in [#31](https://github.com/yesoreyeram/waft/issues/31).
 
 Read-only SQL queries into frames.
 
-## Scope
+## When to use
 
-- Read-only transactions where supported; statement timeout; row and byte caps
-- Parameter binding only, never string concatenation
-- Column type to frame type mapping, nullability from `ColumnType.Nullable()`
-- Optional cost check hook (EXPLAIN) before running; spans per query; caller supplies the driver
+- A workflow needs rows from a database, without writing to it.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/sqlsource`
-- **Depends on:** `frame`, `faults`, `obs`
-- **License:** Apache-2.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.

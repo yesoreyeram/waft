@@ -1,18 +1,13 @@
 # `api`
 
-> **Status: planned, not implemented yet.** Layer 5 (State and interfaces). Tracked in [#44](https://github.com/yesoreyeram/waft/issues/44). This placeholder is replaced by the module's own README when it is implemented.
+> **Status: planned.** Layer 5. Tracked in [#44](https://github.com/yesoreyeram/waft/issues/44).
 
-HTTP/JSON API.
+The HTTP/JSON API that clients and the UI use to run, inspect and manage Waft.
 
-## Scope
+## When to use
 
-- OpenAPI 3.1 spec as the source of truth; versioned under `/v1`
-- Resources: connectors, manifests, workflows, runs, actions, approvals, catalog search
-- OIDC and API key authentication; authorization through `policy`; audit for every change
-- Request ids, per-caller rate limits, ETags for optimistic concurrency, RFC 9457 errors from `faults`
+- You build a client or UI that talks to a running Waft server.
 
-## Facts
+## Example
 
-- **Module path:** `github.com/yesoreyeram/waft/api`
-- **Depends on:** `engine`, `registry`, `policy`, `actions`, `obs`, `audit`
-- **License:** AGPL-3.0
+No example yet: the API is not implemented. An example will be added with the first release of this package.
