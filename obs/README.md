@@ -1,6 +1,6 @@
 # `obs`
 
-Observability conventions for every Waft module: structured logs with `log/slog`, OpenTelemetry traces and metrics, and the attribute names they share. Logs and spans pick up the run, node, tenant and trace ids from the context automatically.
+Observability conventions for every Waft module: structured logs with `log/slog`, OpenTelemetry traces and metrics, and the attribute names they share. Log records pick up the run, node and tenant values from the context automatically, along with the trace and span ids of the active span.
 
 ## When to use
 
