@@ -247,29 +247,6 @@ func (j *jsonReader) from(tok json.Token, depth int, charged bool) (any, error) 
 	return a, err
 }
 
-// skip reads and discards one value; depth is the nesting depth of its
-// container.
-func (j *jsonReader) skip(depth int) error {
-	for open := 0; ; {
-		tok, err := j.dec.Token()
-		if err != nil {
-			return err
-		}
-		switch tok {
-		case json.Delim('{'), json.Delim('['):
-			open++
-			if depth+open > j.maxDepth {
-				return errDepthLimit
-			}
-		case json.Delim('}'), json.Delim(']'):
-			open--
-		}
-		if open == 0 {
-			return nil
-		}
-	}
-}
-
 // jsonError turns a decoding error into an extraction error. Limits, the
 // context and errors already classified pass through.
 func (r *run) jsonError(err error, offset int64) error {
