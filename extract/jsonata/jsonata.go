@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -145,7 +146,9 @@ func (x *extractor) Extract(ctx context.Context, r io.Reader) (*frame.Frame, err
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}
-		return nil, faults.Wrap(err, faults.Retryable, extract.CodeReadFailed, "the payload could not be read")
+		// The reader's error is not kept: its text can hold credentials or
+		// response content.
+		return nil, faults.New(faults.Retryable, extract.CodeReadFailed, "the payload could not be read")
 	}
 	if int64(len(raw)) > x.maxBytes {
 		return nil, faults.New(faults.Limit, CodeLimitExceeded,
@@ -331,9 +334,9 @@ func (x *extractor) eval(ctx context.Context, doc any) (any, error) {
 }
 
 // recordLines turns an evaluation result into NDJSON, one object per line.
-// Nothing (undefined or null) means no records. Each record is encoded on
-// its own, the context is checked between records, and the output is held
-// to limit bytes.
+// Nothing (undefined or null) means no records. Each record is written by
+// encoder, which stops at limit bytes and checks the context as it goes, so
+// memory stays bounded even when the result is large or shares subtrees.
 func recordLines(ctx context.Context, v any, limit int64) ([]byte, error) {
 	if v == nil {
 		return nil, nil
@@ -342,24 +345,109 @@ func recordLines(ctx context.Context, v any, limit int64) ([]byte, error) {
 	if !ok {
 		items = []any{v}
 	}
-	var buf bytes.Buffer
+	e := &encoder{ctx: ctx, limit: limit}
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		b, err := json.Marshal(it)
-		if err != nil || len(b) == 0 || b[0] != '{' {
-			return nil, faults.New(faults.Invalid, CodeResultInvalid,
-				"the expression must return objects, not scalars or lists")
+		if m, ok := it.(map[string]any); ok {
+			if err := e.value(m); err != nil {
+				return nil, err
+			}
+		} else {
+			b, err := json.Marshal(it)
+			if err != nil || len(b) == 0 || b[0] != '{' {
+				return nil, faults.New(faults.Invalid, CodeResultInvalid,
+					"the expression must return objects, not scalars or lists")
+			}
+			if err := e.write(b); err != nil {
+				return nil, err
+			}
 		}
-		if int64(buf.Len()+len(b)+1) > limit {
-			return nil, faults.New(faults.Limit, CodeLimitExceeded,
-				fmt.Sprintf("the expression result is larger than %d bytes", limit))
+		if err := e.write([]byte{'\n'}); err != nil {
+			return nil, err
 		}
-		buf.Write(b)
-		buf.WriteByte('\n')
 	}
-	return buf.Bytes(), nil
+	return e.buf.Bytes(), nil
+}
+
+// encoder writes JSON for a result tree. It writes objects with sorted keys,
+// as encoding/json does, so output is the same as json.Marshal's.
+type encoder struct {
+	ctx   context.Context
+	buf   bytes.Buffer
+	limit int64
+	steps int
+}
+
+func (e *encoder) write(b []byte) error {
+	if int64(e.buf.Len())+int64(len(b)) > e.limit {
+		return faults.New(faults.Limit, CodeLimitExceeded,
+			fmt.Sprintf("the expression result is larger than %d bytes", e.limit))
+	}
+	e.buf.Write(b)
+	return nil
+}
+
+func (e *encoder) value(v any) error {
+	e.steps++
+	if e.steps%1024 == 0 {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		if err := e.write([]byte{'{'}); err != nil {
+			return err
+		}
+		for i, k := range slices.Sorted(maps.Keys(t)) {
+			if i > 0 {
+				if err := e.write([]byte{','}); err != nil {
+					return err
+				}
+			}
+			kb, err := json.Marshal(k)
+			if err != nil {
+				return resultInvalid()
+			}
+			if err := e.write(kb); err != nil {
+				return err
+			}
+			if err := e.write([]byte{':'}); err != nil {
+				return err
+			}
+			if err := e.value(t[k]); err != nil {
+				return err
+			}
+		}
+		return e.write([]byte{'}'})
+	case []any:
+		if err := e.write([]byte{'['}); err != nil {
+			return err
+		}
+		for i, it := range t {
+			if i > 0 {
+				if err := e.write([]byte{','}); err != nil {
+					return err
+				}
+			}
+			if err := e.value(it); err != nil {
+				return err
+			}
+		}
+		return e.write([]byte{']'})
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return resultInvalid()
+		}
+		return e.write(b)
+	}
+}
+
+func resultInvalid() error {
+	return faults.New(faults.Invalid, CodeResultInvalid, "the expression result cannot be encoded")
 }
 
 // depth returns the deepest nesting of objects and arrays in v; a scalar

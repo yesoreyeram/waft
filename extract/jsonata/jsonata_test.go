@@ -3,6 +3,7 @@ package jsonata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
 	"sync"
@@ -300,3 +301,42 @@ func TestCallerColumnsAreCopied(t *testing.T) {
 		t.Fatal("column changed by the caller after New")
 	}
 }
+
+// The encoder's output matches encoding/json for the result shapes blues
+// returns, so records are the same as before it was written.
+func TestEncoderMatchesJSONMarshal(t *testing.T) {
+	v := []any{
+		map[string]any{"b": 1.5, "a": []any{"x", true, nil}, "c": map[string]any{"z": "<&>"}},
+		map[string]any{},
+	}
+	got, err := recordLines(context.Background(), v, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ""
+	for _, it := range v {
+		b, _ := json.Marshal(it)
+		want += string(b) + "\n"
+	}
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestReaderErrorTextIsNotKept(t *testing.T) {
+	x, err := New(`items`, extract.Spec{Name: "t"}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), failingReader{})
+	if err == nil || strings.Contains(err.Error(), "payload-marker") {
+		t.Fatalf("reader error text leaked: %v", err)
+	}
+	if faults.CodeOf(err) != extract.CodeReadFailed {
+		t.Fatalf("code = %q", faults.CodeOf(err))
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("payload-marker") }
