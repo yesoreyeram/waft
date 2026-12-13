@@ -3,6 +3,7 @@ package jsonata
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -274,5 +275,28 @@ func TestErrorsDoNotQuoteExpressionOrPayload(t *testing.T) {
 	_, err = run(t, `items`, `{"items":[{"marker":"payload-marker"}`, extract.Spec{Name: "t"}, Options{})
 	if err == nil || strings.Contains(err.Error(), "payload-marker") {
 		t.Fatalf("decode error leaks the payload: %v", err)
+	}
+}
+
+func TestMaxBytesAtInt64DoesNotOverflow(t *testing.T) {
+	spec := extract.Spec{Name: "t", Limits: extract.Limits{MaxBytes: math.MaxInt64}}
+	if _, err := run(t, `items`, `{"items":[]}`, spec, Options{}); err != nil {
+		t.Fatalf("valid payload rejected: %v", err)
+	}
+}
+
+func TestCallerColumnsAreCopied(t *testing.T) {
+	cols := []extract.Column{{Name: "id", Type: frame.Int64}}
+	x, err := New(`items`, extract.Spec{Name: "t", Columns: cols}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols[0].Name = "changed"
+	f, err := x.Extract(context.Background(), strings.NewReader(items))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.Field("id"); !ok {
+		t.Fatal("column changed by the caller after New")
 	}
 }

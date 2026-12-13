@@ -38,6 +38,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -108,6 +110,9 @@ func New(expression string, spec extract.Spec, opts Options) (extract.Extractor,
 	if err != nil {
 		return nil, faults.New(faults.Invalid, CodeExpressionInvalid, "the expression does not compile")
 	}
+	// The caller's Columns slice is copied, as extract's constructors do, so
+	// a later change by the caller cannot alter this extractor.
+	spec.Columns = slices.Clone(spec.Columns)
 	x := &extractor{
 		expr:     expr,
 		spec:     spec,
@@ -129,7 +134,13 @@ func New(expression string, spec extract.Spec, opts Options) (extract.Extractor,
 
 // Extract implements [extract.Extractor].
 func (x *extractor) Extract(ctx context.Context, r io.Reader) (*frame.Frame, error) {
-	raw, err := io.ReadAll(io.LimitReader(ctxReader{ctx, r}, x.maxBytes+1))
+	// One byte past the limit shows the payload is too large. The limit is
+	// saturated so that MaxBytes = math.MaxInt64 does not overflow.
+	readLimit := x.maxBytes
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	raw, err := io.ReadAll(io.LimitReader(ctxReader{ctx, r}, readLimit))
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
@@ -278,6 +289,12 @@ func (x *extractor) eval(ctx context.Context, doc any) (any, error) {
 	defer timer.Stop()
 	select {
 	case evalSlot <- struct{}{}:
+		// Both cases may be ready when the context has ended; the slot is
+		// not taken for an evaluation that will not be wanted.
+		if err := ctx.Err(); err != nil {
+			<-evalSlot
+			return nil, err
+		}
 	case <-timer.C:
 		return nil, faults.New(faults.Limit, CodeTimeout,
 			fmt.Sprintf("the expression did not finish within %s", x.timeout))
