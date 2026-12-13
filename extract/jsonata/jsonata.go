@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"io"
 	"time"
+	"unicode/utf8"
 
 	bj "github.com/blues/jsonata-go"
 	"github.com/blues/jsonata-go/jtypes"
@@ -85,7 +86,7 @@ type Options struct {
 
 type extractor struct {
 	expr     *bj.Expr
-	records  extract.Extractor
+	spec     extract.Spec
 	timeout  time.Duration
 	maxBytes int64
 	maxDepth int
@@ -98,17 +99,18 @@ func New(expression string, spec extract.Spec, opts Options) (extract.Extractor,
 	if opts.Timeout < 0 {
 		return nil, faults.New(faults.Invalid, extract.CodeSpecInvalid, "the timeout is negative")
 	}
-	records, err := extract.NewNDJSON(spec)
-	if err != nil {
+	if _, err := extract.NewNDJSON(spec); err != nil {
 		return nil, err
 	}
+	// The library's compile error can quote the expression, so its text is
+	// not returned.
 	expr, err := bj.Compile(expression)
 	if err != nil {
-		return nil, faults.Wrap(err, faults.Invalid, CodeExpressionInvalid, "the expression does not compile")
+		return nil, faults.New(faults.Invalid, CodeExpressionInvalid, "the expression does not compile")
 	}
 	x := &extractor{
 		expr:     expr,
-		records:  records,
+		spec:     spec,
 		timeout:  opts.Timeout,
 		maxBytes: spec.Limits.MaxBytes,
 		maxDepth: spec.Limits.MaxDepth,
@@ -127,13 +129,22 @@ func New(expression string, spec extract.Spec, opts Options) (extract.Extractor,
 
 // Extract implements [extract.Extractor].
 func (x *extractor) Extract(ctx context.Context, r io.Reader) (*frame.Frame, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, x.maxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(ctxReader{ctx, r}, x.maxBytes+1))
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, faults.Wrap(err, faults.Retryable, extract.CodeReadFailed, "the payload could not be read")
 	}
 	if int64(len(raw)) > x.maxBytes {
 		return nil, faults.New(faults.Limit, CodeLimitExceeded,
 			fmt.Sprintf("the payload is larger than %d bytes", x.maxBytes))
+	}
+	if err := checkText(raw); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	doc, err := x.decode(raw)
 	if err != nil {
@@ -143,11 +154,89 @@ func (x *extractor) Extract(ctx context.Context, r io.Reader) (*frame.Frame, err
 	if err != nil {
 		return nil, err
 	}
-	lines, err := recordLines(result)
+	lines, err := recordLines(ctx, result, x.maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	return x.records.Extract(ctx, bytes.NewReader(lines))
+	// The generated lines are already bounded by MaxBytes above, so the
+	// record stage's own byte cap is set to their exact size. The other
+	// record limits still apply.
+	spec := x.spec
+	spec.Limits.MaxBytes = max(int64(len(lines)), 1)
+	records, err := extract.NewNDJSON(spec)
+	if err != nil {
+		return nil, err
+	}
+	return records.Extract(ctx, bytes.NewReader(lines))
+}
+
+// ctxReader stops reading once ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// checkText rejects payloads with invalid UTF-8 or unpaired surrogate
+// escapes. The decoder would silently replace them.
+func checkText(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return faults.New(faults.Invalid, extract.CodeSyntax, "the payload is not valid UTF-8")
+	}
+	unpaired := faults.New(faults.Invalid, extract.CodeSyntax, "the payload has an unpaired surrogate escape")
+	for i := 0; i+1 < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		if raw[i+1] == '\\' { // an escaped backslash
+			i++
+			continue
+		}
+		if raw[i+1] != 'u' || i+6 > len(raw) {
+			continue
+		}
+		cp, ok := hex4(raw[i+2 : i+6])
+		if !ok {
+			continue
+		}
+		switch {
+		case cp >= 0xD800 && cp <= 0xDBFF:
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				if lo, ok := hex4(raw[i+8 : i+12]); ok && lo >= 0xDC00 && lo <= 0xDFFF {
+					i += 11
+					continue
+				}
+			}
+			return unpaired
+		case cp >= 0xDC00 && cp <= 0xDFFF:
+			return unpaired
+		}
+		i += 5
+	}
+	return nil
+}
+
+func hex4(b []byte) (rune, bool) {
+	var v rune
+	for _, c := range b {
+		switch {
+		case c >= '0' && c <= '9':
+			v = v<<4 | rune(c-'0')
+		case c >= 'a' && c <= 'f':
+			v = v<<4 | rune(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			v = v<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 // decode parses one JSON value from raw and checks its nesting depth.
@@ -155,7 +244,7 @@ func (x *extractor) decode(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var doc any
 	if err := dec.Decode(&doc); err != nil {
-		return nil, faults.Wrap(err, faults.Invalid, extract.CodeSyntax, "the payload is not valid JSON")
+		return nil, faults.New(faults.Invalid, extract.CodeSyntax, "the payload is not valid JSON")
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, faults.New(faults.Invalid, extract.CodeSyntax, "the payload has data after the JSON value")
@@ -172,6 +261,8 @@ func (x *extractor) decode(raw []byte) (any, error) {
 // each call), so two evaluations in parallel race, even on different
 // expressions. One slot is the only safe setting with this library.
 var evalSlot = make(chan struct{}, 1)
+
+var errPanic = errors.New("panic in the expression library")
 
 // eval runs the expression on doc within the timeout. The timeout covers
 // the wait for the slot too. An evaluation that outlives its timeout is
@@ -198,7 +289,7 @@ func (x *extractor) eval(ctx context.Context, doc any) (any, error) {
 		defer func() { <-evalSlot }()
 		defer func() {
 			if p := recover(); p != nil {
-				done <- outcome{err: fmt.Errorf("panic: %v", p)}
+				done <- outcome{err: errPanic}
 			}
 		}()
 		v, err := x.expr.Eval(doc)
@@ -210,7 +301,8 @@ func (x *extractor) eval(ctx context.Context, doc any) (any, error) {
 			return nil, nil
 		}
 		if o.err != nil {
-			return nil, faults.Wrap(o.err, faults.Invalid, CodeEvaluation, "the expression failed on this payload")
+			// Library errors can quote payload values; only the code is returned.
+			return nil, faults.New(faults.Invalid, CodeEvaluation, "the expression failed on this payload")
 		}
 		return o.v, nil
 	case <-timer.C:
@@ -222,39 +314,35 @@ func (x *extractor) eval(ctx context.Context, doc any) (any, error) {
 }
 
 // recordLines turns an evaluation result into NDJSON, one object per line.
-// Nothing (undefined or null) means no records.
-func recordLines(v any) ([]byte, error) {
+// Nothing (undefined or null) means no records. Each record is encoded on
+// its own, the context is checked between records, and the output is held
+// to limit bytes.
+func recordLines(ctx context.Context, v any, limit int64) ([]byte, error) {
 	if v == nil {
 		return nil, nil
 	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, faults.Wrap(err, faults.Invalid, CodeResultInvalid, "the expression result cannot be encoded")
+	items, ok := v.([]any)
+	if !ok {
+		items = []any{v}
 	}
-	switch b[0] {
-	case '{':
-		return append(b, '\n'), nil
-	case 'n':
-		return nil, nil
-	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(b, &items); err != nil {
-			return nil, faults.Wrap(err, faults.Invalid, CodeResultInvalid, "the expression result is not a list")
+	var buf bytes.Buffer
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		var buf bytes.Buffer
-		for _, it := range items {
-			if len(it) == 0 || it[0] != '{' {
-				return nil, faults.New(faults.Invalid, CodeResultInvalid,
-					"the expression must return objects, not scalars or lists")
-			}
-			buf.Write(it)
-			buf.WriteByte('\n')
+		b, err := json.Marshal(it)
+		if err != nil || len(b) == 0 || b[0] != '{' {
+			return nil, faults.New(faults.Invalid, CodeResultInvalid,
+				"the expression must return objects, not scalars or lists")
 		}
-		return buf.Bytes(), nil
-	default:
-		return nil, faults.New(faults.Invalid, CodeResultInvalid,
-			"the expression must return objects, not scalars")
+		if int64(buf.Len()+len(b)+1) > limit {
+			return nil, faults.New(faults.Limit, CodeLimitExceeded,
+				fmt.Sprintf("the expression result is larger than %d bytes", limit))
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
 	}
+	return buf.Bytes(), nil
 }
 
 // depth returns the deepest nesting of objects and arrays in v; a scalar

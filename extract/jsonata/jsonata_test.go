@@ -209,3 +209,70 @@ func TestConformance(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidUTF8IsRejected(t *testing.T) {
+	_, err := run(t, `items`, "{\"items\":[\"\xff\"]}", extract.Spec{Name: "t"}, Options{})
+	wantCode(t, err, extract.CodeSyntax)
+}
+
+func TestUnpairedSurrogateIsRejected(t *testing.T) {
+	for _, p := range []string{
+		`{"items":["\ud800"]}`,
+		`{"items":["\udc00"]}`,
+		`{"items":["\ud800A"]}`,
+	} {
+		_, err := run(t, `items`, p, extract.Spec{Name: "t"}, Options{})
+		wantCode(t, err, extract.CodeSyntax)
+	}
+}
+
+func TestPairedSurrogateAndEscapedBackslashAreAccepted(t *testing.T) {
+	for _, p := range []string{
+		`{"items":[{"v":"😀"}]}`,
+		`{"items":[{"v":"\\ud800"}]}`,
+	} {
+		if _, err := run(t, `items`, p, extract.Spec{Name: "t"}, Options{}); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+}
+
+func TestCancelledContextStopsRead(t *testing.T) {
+	x, err := New(`items`, extract.Spec{Name: "t"}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = x.Extract(ctx, strings.NewReader(items))
+	if err != context.Canceled {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestResultOverMaxBytesIsRejected(t *testing.T) {
+	spec := extract.Spec{Name: "t", Limits: extract.Limits{MaxBytes: 4096}}
+	// The payload fits; the result (a copy of every record) does not.
+	payload := `{"items":[` + strings.Repeat(`{"v":"x"},`, 400) + `{"v":"x"}]}`
+	_, err := run(t, `items.{"v": v, "w": v}`, payload, spec, Options{})
+	wantCode(t, err, CodeLimitExceeded)
+}
+
+func TestErrorsDoNotQuoteExpressionOrPayload(t *testing.T) {
+	_, err := New(`secretToken[`, extract.Spec{Name: "t"}, Options{})
+	if err == nil || strings.Contains(err.Error(), "secretToken") {
+		t.Fatalf("compile error leaks the expression: %v", err)
+	}
+	_, err = run(t, `items.nope.(`, `{"items":[]}`, extract.Spec{Name: "t"}, Options{})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	_, err = run(t, `$assert(false, "payload-marker")`, `{"marker":"payload-marker"}`, extract.Spec{Name: "t"}, Options{})
+	if err == nil || strings.Contains(err.Error(), "payload-marker") {
+		t.Fatalf("evaluation error leaks the payload: %v", err)
+	}
+	_, err = run(t, `items`, `{"items":[{"marker":"payload-marker"}`, extract.Spec{Name: "t"}, Options{})
+	if err == nil || strings.Contains(err.Error(), "payload-marker") {
+		t.Fatalf("decode error leaks the payload: %v", err)
+	}
+}
