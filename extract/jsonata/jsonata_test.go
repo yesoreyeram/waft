@@ -302,12 +302,22 @@ func TestCallerColumnsAreCopied(t *testing.T) {
 	}
 }
 
-// The encoder's output matches encoding/json for the result shapes blues
-// returns, so records are the same as before it was written.
+// The encoder's output matches encoding/json for the values a result can
+// hold: escaped strings, typed collections and nested objects.
 func TestEncoderMatchesJSONMarshal(t *testing.T) {
+	tricky := "a\"b\\c\n\r\t\x01<>&\u2028\u2029\xff😀"
 	v := []any{
-		map[string]any{"b": 1.5, "a": []any{"x", true, nil}, "c": map[string]any{"z": "<&>"}},
+		map[string]any{
+			"b": 1.5,
+			"a": []any{"x", true, nil},
+			"c": map[string]any{"z": tricky},
+			"d": map[string]int{"k": 3, "j": 2},
+			"e": []string{"p", "q"},
+			"f": (*int)(nil),
+			"g": []int(nil),
+		},
 		map[string]any{},
+		map[string]any{"s": []map[string]any{{"x": 1}}},
 	}
 	got, err := recordLines(context.Background(), v, 1<<20)
 	if err != nil {
@@ -315,12 +325,30 @@ func TestEncoderMatchesJSONMarshal(t *testing.T) {
 	}
 	want := ""
 	for _, it := range v {
-		b, _ := json.Marshal(it)
+		b, err := json.Marshal(it)
+		if err != nil {
+			t.Fatal(err)
+		}
 		want += string(b) + "\n"
 	}
 	if string(got) != want {
-		t.Fatalf("got %q, want %q", got, want)
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
+}
+
+// A string is refused before any of it is written when it cannot fit.
+func TestEncoderBoundsStrings(t *testing.T) {
+	big := strings.Repeat("<", 100000)
+	_, err := recordLines(context.Background(), []any{map[string]any{"s": big}}, 1000)
+	wantCode(t, err, CodeLimitExceeded)
+}
+
+// A cyclic value is refused instead of recursing until the limit.
+func TestEncoderRefusesCycles(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+	_, err := recordLines(context.Background(), []any{m}, 1<<30)
+	wantCode(t, err, CodeResultInvalid)
 }
 
 func TestReaderErrorTextIsNotKept(t *testing.T) {

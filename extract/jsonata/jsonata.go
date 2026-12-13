@@ -40,7 +40,10 @@ import (
 	"io"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
+	"sort"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -360,27 +363,35 @@ func recordLines(ctx context.Context, v any, limit int64) ([]byte, error) {
 				return nil, faults.New(faults.Invalid, CodeResultInvalid,
 					"the expression must return objects, not scalars or lists")
 			}
-			if err := e.write(b); err != nil {
+			if err := e.put(b...); err != nil {
 				return nil, err
 			}
 		}
-		if err := e.write([]byte{'\n'}); err != nil {
+		if err := e.put('\n'); err != nil {
 			return nil, err
 		}
 	}
 	return e.buf.Bytes(), nil
 }
 
-// encoder writes JSON for a result tree. It writes objects with sorted keys,
-// as encoding/json does, so output is the same as json.Marshal's.
+// encoder writes JSON for a result tree. It writes objects with sorted keys
+// and escapes strings as encoding/json does, so its output equals
+// json.Marshal's. Every byte is checked against the limit as it is written,
+// so the output never allocates past it, and cancellation is checked as the
+// walk goes. Typed collections are walked by reflection; the rest (numbers,
+// structs) is marshaled, and those are small.
 type encoder struct {
 	ctx   context.Context
 	buf   bytes.Buffer
 	limit int64
 	steps int
+	depth int
 }
 
-func (e *encoder) write(b []byte) error {
+// maxEncodeDepth bounds nesting in a result, so a cyclic value is refused.
+const maxEncodeDepth = 1000
+
+func (e *encoder) put(b ...byte) error {
 	if int64(e.buf.Len())+int64(len(b)) > e.limit {
 		return faults.New(faults.Limit, CodeLimitExceeded,
 			fmt.Sprintf("the expression result is larger than %d bytes", e.limit))
@@ -389,61 +400,213 @@ func (e *encoder) write(b []byte) error {
 	return nil
 }
 
-func (e *encoder) value(v any) error {
+func (e *encoder) tick() error {
 	e.steps++
 	if e.steps%1024 == 0 {
-		if err := e.ctx.Err(); err != nil {
-			return err
-		}
+		return e.ctx.Err()
+	}
+	return nil
+}
+
+func (e *encoder) value(v any) error {
+	if err := e.tick(); err != nil {
+		return err
 	}
 	switch t := v.(type) {
+	case nil:
+		return e.put([]byte("null")...)
+	case string:
+		return e.str(t)
+	case bool:
+		return e.put([]byte(strconv.FormatBool(t))...)
 	case map[string]any:
-		if err := e.write([]byte{'{'}); err != nil {
-			return err
-		}
-		for i, k := range slices.Sorted(maps.Keys(t)) {
-			if i > 0 {
-				if err := e.write([]byte{','}); err != nil {
+		return e.object(len(t), func(yield func(string, any) error) error {
+			for _, k := range slices.Sorted(maps.Keys(t)) {
+				if err := yield(k, t[k]); err != nil {
 					return err
 				}
 			}
-			kb, err := json.Marshal(k)
-			if err != nil {
-				return resultInvalid()
-			}
-			if err := e.write(kb); err != nil {
-				return err
-			}
-			if err := e.write([]byte{':'}); err != nil {
-				return err
-			}
-			if err := e.value(t[k]); err != nil {
-				return err
-			}
-		}
-		return e.write([]byte{'}'})
+			return nil
+		})
 	case []any:
-		if err := e.write([]byte{'['}); err != nil {
-			return err
-		}
-		for i, it := range t {
-			if i > 0 {
-				if err := e.write([]byte{','}); err != nil {
-					return err
-				}
-			}
-			if err := e.value(it); err != nil {
+		return e.array(len(t), func(i int) any { return t[i] })
+	}
+	return e.reflect(reflect.ValueOf(v))
+}
+
+// enter and leave track nesting for the cycle guard.
+func (e *encoder) enter() error {
+	e.depth++
+	if e.depth > maxEncodeDepth {
+		return resultInvalid()
+	}
+	return nil
+}
+
+func (e *encoder) leave() { e.depth-- }
+
+func (e *encoder) object(n int, each func(yield func(string, any) error) error) error {
+	if err := e.enter(); err != nil {
+		return err
+	}
+	defer e.leave()
+	if err := e.put('{'); err != nil {
+		return err
+	}
+	i := 0
+	err := each(func(k string, v any) error {
+		if i > 0 {
+			if err := e.put(','); err != nil {
 				return err
 			}
 		}
-		return e.write([]byte{']'})
-	default:
-		b, err := json.Marshal(t)
-		if err != nil {
-			return resultInvalid()
+		i++
+		if err := e.str(k); err != nil {
+			return err
 		}
-		return e.write(b)
+		if err := e.put(':'); err != nil {
+			return err
+		}
+		return e.value(v)
+	})
+	if err != nil {
+		return err
 	}
+	return e.put('}')
+}
+
+func (e *encoder) array(n int, at func(int) any) error {
+	if err := e.enter(); err != nil {
+		return err
+	}
+	defer e.leave()
+	if err := e.put('['); err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			if err := e.put(','); err != nil {
+				return err
+			}
+		}
+		if err := e.value(at(i)); err != nil {
+			return err
+		}
+	}
+	return e.put(']')
+}
+
+// reflect walks a value that is not a plain map or slice.
+func (e *encoder) reflect(rv reflect.Value) error {
+	switch rv.Kind() {
+	case reflect.Invalid:
+		return e.put([]byte("null")...)
+	case reflect.Interface, reflect.Pointer:
+		if rv.IsNil() {
+			return e.put([]byte("null")...)
+		}
+		return e.value(rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		if rv.Kind() == reflect.Slice && rv.IsNil() {
+			return e.put([]byte("null")...)
+		}
+		return e.array(rv.Len(), func(i int) any { return rv.Index(i).Interface() })
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			break
+		}
+		if rv.IsNil() {
+			return e.put([]byte("null")...)
+		}
+		keys := rv.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+		return e.object(len(keys), func(yield func(string, any) error) error {
+			for _, k := range keys {
+				if err := yield(k.String(), rv.MapIndex(k).Interface()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	case reflect.String:
+		return e.str(rv.String())
+	}
+	b, err := json.Marshal(rv.Interface())
+	if err != nil {
+		return resultInvalid()
+	}
+	return e.put(b...)
+}
+
+const hexDigits = "0123456789abcdef"
+
+// str writes s as a JSON string, escaped as encoding/json escapes it: quotes,
+// backslashes, control characters, <, > and & (HTML-safe), U+2028 and U+2029,
+// and invalid UTF-8, which becomes the raw U+FFFD character.
+func (e *encoder) str(s string) error {
+	if err := e.put('"'); err != nil {
+		return err
+	}
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			i++
+			switch c {
+			case '"':
+				err := e.put('\\', '"')
+				if err != nil {
+					return err
+				}
+			case '\\':
+				if err := e.put('\\', '\\'); err != nil {
+					return err
+				}
+			case '\n':
+				if err := e.put('\\', 'n'); err != nil {
+					return err
+				}
+			case '\r':
+				if err := e.put('\\', 'r'); err != nil {
+					return err
+				}
+			case '\t':
+				if err := e.put('\\', 't'); err != nil {
+					return err
+				}
+			default:
+				if c >= 0x20 && c != '<' && c != '>' && c != '&' {
+					if err := e.put(c); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := e.put('\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF]); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		switch {
+		case r == utf8.RuneError && size == 1:
+			if err := e.put([]byte("\uFFFD")...); err != nil {
+				return err
+			}
+		case r == '\u2028' || r == '\u2029':
+			if err := e.put([]byte(`\u202`)...); err != nil {
+				return err
+			}
+			if err := e.put(hexDigits[r&0xF]); err != nil {
+				return err
+			}
+		default:
+			if err := e.put([]byte(s[i-size : i])...); err != nil {
+				return err
+			}
+		}
+	}
+	return e.put('"')
 }
 
 func resultInvalid() error {
