@@ -53,7 +53,7 @@ type member struct {
 
 // source is one decoded record.
 type source interface {
-	// get returns the value at the column's path, or a missing value.
+	// get returns the value of the column's key, or a missing value.
 	get(c *column) value
 	// members returns the record's top-level keys and values in order, or
 	// an error message (no payload text) if the record has none.
@@ -229,8 +229,6 @@ func (r *run) column(key string, origin func(string) string) int {
 
 func keyPath(k string) string { return k }
 
-func jsonKeyPath(k string) string { return formatPath([]segment{{key: k, index: -1}}) }
-
 // add accepts a record. It returns errFrameLimit, without adding it, when
 // the record would take the records held past MaxFrameBytes.
 func (r *run) add(src source) error {
@@ -246,10 +244,6 @@ func (r *run) add(src source) error {
 	if msg != "" {
 		return r.malformed(msg)
 	}
-	origin := keyPath
-	if r.x.format == formatJSON || r.x.format == formatNDJSON {
-		origin = jsonKeyPath
-	}
 	for n, m := range ms {
 		if m.key == "" || !utf8.ValidString(m.key) {
 			return r.malformed(fmt.Sprintf("key %d is empty or not valid UTF-8", n+1))
@@ -257,7 +251,7 @@ func (r *run) add(src source) error {
 	}
 	ncols := len(r.cols)
 	for _, m := range ms {
-		i := r.column(m.key, origin)
+		i := r.column(m.key, keyPath)
 		if i < 0 {
 			continue
 		}

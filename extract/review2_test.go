@@ -63,7 +63,7 @@ func TestJSONNullTextIsNull(t *testing.T) {
 
 // A fault returned by the caller's reader keeps its text but is reported as a read failure.
 func TestJSONReaderFaultReportedAsReadFailure(t *testing.T) {
-	x, err := NewJSON(Spec{}, "")
+	x, err := NewJSON(Spec{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,18 +12,18 @@ import (
 )
 
 func Example() {
-	payload := `{"data": {"items": [
-		{"id": 1, "user": {"name": "ada"}, "score": 9.5},
-		{"id": 2, "user": {"name": "bob"}}
-	]}}`
+	payload := `[
+		{"id": 1, "name": "ada", "score": 9.5},
+		{"id": 2, "name": "bob"}
+	]`
 	x, err := extract.NewJSON(extract.Spec{
 		Name: "users",
 		Columns: []extract.Column{
 			{Name: "id", Type: frame.Int64},
-			{Name: "name", Path: "$.user.name", Type: frame.String},
+			{Name: "name", Type: frame.String},
 			{Name: "score", Type: frame.Float64, Nullable: true},
 		},
-	}, "$.data.items")
+	})
 	if err != nil {
 		panic(err)
 	}

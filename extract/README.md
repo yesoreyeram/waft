@@ -12,7 +12,7 @@ Layer 2. Depends only on `frame`, `faults` and the standard library.
 
 - `Extractor`: `Extract(ctx, io.Reader) (*frame.Frame, error)`. Extractors are immutable and safe for concurrent use.
 - `Spec`: frame name, `Columns` (name, path, type, nullable), `Mode` (`Strict` or `Lenient`) and `Limits`.
-- `NewJSON(spec, root)`: one JSON document; `root` is a JSON path to the records. An array there is streamed one element at a time.
+- `NewJSON(spec)`: one JSON document. A top-level array is streamed one element at a time; any other value is one record.
 - `NewNDJSON(spec)`: one JSON value per line.
 - `NewCSV(spec, CSVOptions)` and `NewTSV`: `encoding/csv`, with a header row or columns named `c1`, `c2`, ...
 - `NewRegex(spec, *regexp.Regexp)`: each named capture group is a column; one record per line.
@@ -21,7 +21,7 @@ Layer 2. Depends only on `frame`, `faults` and the standard library.
 
 ## Columns and inference
 
-Each `Column` takes the value at its `Path` in every record: a JSON path for JSON and NDJSON, the header name (or `c1`, ...) for CSV, the group name for regex, the key for logfmt. With no columns the extractor infers them from the payload, in order of first appearance. A column without a `Type` infers its kind and nullability from all its values:
+Each `Column` takes the value at its `Path` in every record: the top-level key for JSON and NDJSON, the header name (or `c1`, ...) for CSV, the group name for regex, the key for logfmt. With no columns the extractor infers them from the payload, in order of first appearance. A column without a `Type` infers its kind and nullability from all its values:
 
 | Values | Kind |
 | --- | --- |
@@ -33,16 +33,9 @@ Each `Column` takes the value at its `Path` in every record: a JSON path for JSO
 
 `duration` and `bytes` are never inferred; declare them (`time.ParseDuration` text or JSON integer nanoseconds; standard base64). A JSON `null` is null, a missing path or key is `frame.Missing`, and empty text is null in every kind except `string`.
 
-## JSON paths
+## Nested values
 
-```
-$                 the record itself ("" too)
-$.user.name       object keys; "$." may be left out: user.name
-$.items[0]        an array element, from 0
-$["a key"]        any key, as a JSON string literal
-```
-
-Names are letters, digits, `_` and `-`. No wildcards, filters or recursive descent: use the `extract/jq` or `extract/jsonata` modules for those.
+JSON and NDJSON columns read top-level keys only. Nested fields, array elements, wildcards and filters are not part of this module: use the `extract/jsonata` module (planned, #27) or `extract/jq` (planned, #26) for those.
 
 ## Strict and lenient
 
@@ -74,7 +67,7 @@ A limit is not an error: the frame keeps the rows read so far and has status `tr
 | --- | --- | --- |
 | `extract.spec_invalid` | invalid | bad spec, path, pattern or option |
 | `extract.syntax` | invalid | malformed payload or record |
-| `extract.value_invalid` | invalid | value does not convert, null in a non-nullable column, or JSON root path not found |
+| `extract.value_invalid` | invalid | value does not convert, null in a non-nullable column |
 | `extract.read_failed` | retryable | the reader failed (the cause is its error) |
 
 A cancelled or expired context is returned as the context's error. Error details name the row (records counted from 1), path, byte offset or column number, never a value or other payload text.
@@ -86,11 +79,11 @@ x, err := extract.NewJSON(extract.Spec{
 	Name: "users",
 	Columns: []extract.Column{
 		{Name: "id", Type: frame.Int64},
-		{Name: "name", Path: "$.user.name", Type: frame.String},
+		{Name: "name", Type: frame.String},
 		{Name: "score", Type: frame.Float64, Nullable: true},
 	},
 	Limits: extract.Limits{MaxRows: 10_000},
-}, "$.data.items")
+})
 if err != nil {
 	return err
 }
@@ -106,6 +99,6 @@ if f.Status() == frame.StatusTruncated {
 ## Non-goals
 
 - jq, JSONata and XML extraction (`extract/jq`, `extract/jsonata`, `extract/xml`).
-- JSON path wildcards, filters or slices.
+- JSON nested paths, wildcards, filters or slices (use `extract/jsonata` or `extract/jq`).
 - Transformations after extraction (`transform`, `join`).
 - Fetching payloads (`httpx`, connectors) or pagination (`paginate`).

@@ -10,31 +10,21 @@
 //
 // # Records and columns
 //
-// A payload is a list of records: the elements of the JSON array at the
-// root path (or the single value there), one JSON value per NDJSON line,
-// one CSV row, or one regex or logfmt line. Each [Column] takes the value
-// at its Path in every record. Row numbers in errors and reasons count
+// A payload is a list of records: the elements of a top-level JSON array
+// (or the single value there), one JSON object per NDJSON line, one CSV
+// row, or one regex or logfmt line. Each [Column] takes the value at its
+// Path in every record: for JSON and NDJSON, the top-level key. Row numbers in errors and reasons count
 // records from 1, including skipped ones and not counting a CSV header.
 //
 // With no columns in the spec, they are inferred: the keys of every JSON
 // or logfmt record in order of first appearance, the CSV header (or c1,
 // c2, ... with [CSVOptions].NoHeader), or the regex's named groups.
-// Inferred JSON columns have the path $.key (or $["key"]) and hold the
-// top-level values; nested objects and arrays become json fields.
+// Inferred JSON columns are the top-level keys and hold their values;
+// nested objects and arrays become json fields. A key that a record does
+// not have gives a missing value.
 //
-// # JSON paths
-//
-// A path selects a value inside a JSON record, or the records inside a
-// document for [NewJSON]:
-//
-//	$                 the record itself ("" too)
-//	$.user.name       object keys; a leading "$." may be left out: user.name
-//	$.items[0]        an array element, counted from 0
-//	$["a key"]        a key that is not a name, as a JSON string literal
-//
-// A name is letters, digits, "_" and "-". There are no wildcards, slices,
-// filters or recursive descent; the jq and jsonata modules cover those. A
-// path that does not exist in a record gives a missing value.
+// Nested values, filters and reshaping are not part of this package: the
+// jsonata and jq modules cover them.
 //
 // # Types and inference
 //

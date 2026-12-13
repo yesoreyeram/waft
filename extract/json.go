@@ -74,25 +74,15 @@ func jsonValue(v any) value {
 type jsonSource struct{ v any }
 
 func (s jsonSource) get(c *column) value {
-	v := s.v
-	for _, seg := range c.segs {
-		switch x := v.(type) {
-		case *object:
-			i, ok := x.find(seg.key)
-			if seg.index >= 0 || !ok {
-				return value{}
-			}
-			v = x.vals[i]
-		case []any:
-			if seg.index < 0 || seg.index >= len(x) {
-				return value{}
-			}
-			v = x[seg.index]
-		default:
-			return value{}
-		}
+	o, ok := s.v.(*object)
+	if !ok {
+		return value{}
 	}
-	return jsonValue(v)
+	i, ok := o.find(c.path)
+	if !ok {
+		return value{}
+	}
+	return jsonValue(o.vals[i])
 }
 
 func (s jsonSource) members() ([]member, string) {
@@ -326,14 +316,14 @@ func (f failingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readJSON reads one JSON document and the records at the root path.
+// readJSON reads one JSON document: the elements of a top-level array, or
+// the whole document as one record.
 func (r *run) readJSON(rd io.Reader) error {
 	// Input must reach the decoder unchanged: json.Decoder would replace
 	// invalid UTF-8, and in strict mode lone surrogates, with U+FFFD.
 	src := &rawChecker{r: failingReader{rd}, surrogates: r.x.mode != Lenient}
 	j := newJSONReader(src, r.x.limits.MaxDepth)
-	found := false
-	if err := r.walk(j, r.x.root, 0, &found); err != nil {
+	if err := r.records(j, 0); err != nil {
 		return r.jsonError(err, j.dec.InputOffset())
 	}
 	if _, err := j.dec.Token(); err != io.EOF {
@@ -342,62 +332,11 @@ func (r *run) readJSON(rd io.Reader) error {
 		}
 		return r.jsonError(err, j.dec.InputOffset())
 	}
-	if !found {
-		return rowError(CodeValueInvalid, 0, formatPath(r.x.root), "root path not found")
-	}
 	return nil
 }
 
-// walk reads one value, descending into the root path segs. The value at
-// the end of the path is read as records; everything else is skipped.
-func (r *run) walk(j *jsonReader, segs []segment, depth int, found *bool) error {
-	if len(segs) == 0 && !*found {
-		*found = true
-		return r.records(j, depth)
-	}
-	if *found {
-		return j.skip(depth)
-	}
-	tok, err := j.dec.Token()
-	if err != nil {
-		return err
-	}
-	d, ok := tok.(json.Delim)
-	if !ok {
-		return nil // a scalar on the path: not found
-	}
-	depth++
-	if depth > j.maxDepth {
-		return errDepthLimit
-	}
-	seg := segs[0]
-	for i := 0; j.dec.More(); i++ {
-		match := false
-		if d == '{' {
-			kt, err := j.dec.Token()
-			if err != nil {
-				return err
-			}
-			key, _ := kt.(string)
-			match = seg.index < 0 && key == seg.key
-		} else {
-			match = seg.index == i
-		}
-		if match && !*found {
-			err = r.walk(j, segs[1:], depth, found)
-		} else {
-			err = j.skip(depth)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	_, err = j.dec.Token() // } or ]
-	return err
-}
-
-// records reads the value at the root path: the elements of an array, or
-// one record.
+// records reads the top-level value: the elements of an array, or one
+// record.
 func (r *run) records(j *jsonReader, depth int) error {
 	tok, err := j.dec.Token()
 	if err != nil {

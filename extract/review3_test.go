@@ -228,7 +228,7 @@ func TestJSONRawTextRefused(t *testing.T) {
 	}
 	for name, doc := range bad {
 		t.Run(name, func(t *testing.T) {
-			x, err := NewJSON(Spec{}, "")
+			x, err := NewJSON(Spec{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -247,7 +247,7 @@ func TestJSONRawTextAccepted(t *testing.T) {
 		"[{\"a\":\"\\ud83d\\ude00\"}]",
 		`[{"a":"\\ud800"}]`,
 	} {
-		x, err := NewJSON(Spec{}, "")
+		x, err := NewJSON(Spec{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -260,7 +260,7 @@ func TestJSONRawTextAccepted(t *testing.T) {
 // The checker keeps its state across reads: one byte at a time must not change
 // the outcome.
 func TestJSONRawTextAcrossReads(t *testing.T) {
-	x, err := NewJSON(Spec{}, "")
+	x, err := NewJSON(Spec{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestJSONRawTextAcrossReads(t *testing.T) {
 // A record whose nested values exceed MaxFrameBytes stops while decoding with
 // byte_cap, rather than being fully decoded first.
 func TestJSONRecordBudgetWhileDecoding(t *testing.T) {
-	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}}, "")
+	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}})
 	payload := `[{"a":[` + strings.Repeat("{},", 5000) + `{}]}]`
 	f := mustExtract(t, x, err, payload)
 	if f.Len() != 0 {
@@ -289,7 +289,7 @@ func TestJSONRecordBudgetWhileDecoding(t *testing.T) {
 
 // Non-ASCII text between a high surrogate and its low pair is refused.
 func TestJSONSurrogateGapRefused(t *testing.T) {
-	x, err := NewJSON(Spec{}, "")
+	x, err := NewJSON(Spec{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestJSONSurrogateGapRefused(t *testing.T) {
 
 // Lenient JSON refuses invalid UTF-8 instead of replacing it.
 func TestJSONLenientInvalidUTF8Refused(t *testing.T) {
-	x, err := NewJSON(Spec{Mode: Lenient}, "")
+	x, err := NewJSON(Spec{Mode: Lenient})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func TestJSONLenientInvalidUTF8Refused(t *testing.T) {
 
 // A long string inside a record counts toward the record budget while decoding.
 func TestJSONStringCountsWhileDecoding(t *testing.T) {
-	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}}, "")
+	x, err := NewJSON(Spec{Limits: Limits{MaxFrameBytes: 1024}})
 	payload := `[{"a":"` + strings.Repeat("x", 4096) + `"}]`
 	f := mustExtract(t, x, err, payload)
 	if f.Len() != 0 || !strings.Contains(reasons(f), frame.ReasonByteCap) {

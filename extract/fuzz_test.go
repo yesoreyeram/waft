@@ -2,7 +2,6 @@ package extract
 
 import (
 	"context"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -52,32 +51,6 @@ func checkExtract(t *testing.T, x Extractor, data string) {
 	}
 }
 
-func FuzzParsePath(f *testing.F) {
-	for _, s := range []string{"", "$", "a.b", "$.a[0]", `$["a\"b"][12].c-d_é`, "a..b", "[01]", `["\u00e9"]`, "$[", "a[99999999999999999999]"} {
-		f.Add(s)
-	}
-	f.Fuzz(func(t *testing.T, s string) {
-		segs, err := parsePath(s)
-		if err != nil {
-			if len(s) >= 8 && strings.Contains(err.Error(), s) {
-				t.Fatalf("error quotes the path: %v", err)
-			}
-			return
-		}
-		canon := formatPath(segs)
-		again, err := parsePath(canon)
-		if err != nil {
-			t.Fatalf("canonical form %q of %q does not parse: %v", canon, s, err)
-		}
-		if !reflect.DeepEqual(segs, again) && !(len(segs) == 0 && len(again) == 0) {
-			t.Fatalf("%q -> %q: %v != %v", s, canon, segs, again)
-		}
-		if formatPath(again) != canon {
-			t.Fatalf("formatPath is not idempotent for %q", s)
-		}
-	})
-}
-
 func FuzzJSON(f *testing.F) {
 	for _, s := range []string{
 		`[{"a":1,"b":"x"},{"a":2.5,"c":[1,{"d":null}]}]`, `{"r":[{"a":true}]}`, `[1,2]`, `[{"a":1,"a":2}]`,
@@ -87,14 +60,14 @@ func FuzzJSON(f *testing.F) {
 		f.Add(s, true)
 	}
 	f.Fuzz(func(t *testing.T, data string, lenient bool) {
-		x, err := NewJSON(fuzzSpec(lenient), "")
+		x, err := NewJSON(fuzzSpec(lenient))
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkExtract(t, x, data)
 		spec := fuzzSpec(lenient)
-		spec.Columns = []Column{{Name: "a", Path: "$.a", Type: frame.Int64, Nullable: true}, {Name: "b", Path: "r[0].b"}}
-		x, err = NewJSON(spec, "r")
+		spec.Columns = []Column{{Name: "a", Type: frame.Int64, Nullable: true}, {Name: "b"}}
+		x, err = NewJSON(spec)
 		if err != nil {
 			t.Fatal(err)
 		}

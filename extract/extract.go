@@ -26,10 +26,10 @@ type Column struct {
 	// Name is the field name. It must be non-empty, valid UTF-8 and
 	// unique in the spec.
 	Name string
-	// Path says where the value is. JSON and NDJSON: a JSON path relative
-	// to the record (see the package documentation). CSV and TSV: the
-	// header name, or "c1", "c2", ... without a header. Regex: the name of
-	// a capture group. Logfmt: the key. Empty means Name.
+	// Path says where the value is: the top-level key of a JSON or NDJSON
+	// record, the header name (or "c1", "c2", ... without a header) of CSV
+	// and TSV, the name of a capture group of a regex, and the key of a
+	// logfmt line. Empty means Name.
 	Path string
 	// Type is the field kind. The zero value, [frame.KindInvalid], infers
 	// the kind from the values (see the package documentation).
@@ -142,10 +142,9 @@ const (
 // column is a validated [Column].
 type column struct {
 	name     string
-	path     string // as written in errors and FieldMeta.Origin
+	path     string // the source key, as written in errors and FieldMeta.Origin
 	kind     frame.Kind
 	nullable bool
-	segs     []segment // JSON formats
 }
 
 // extractor implements every format. It is immutable after construction.
@@ -155,26 +154,19 @@ type extractor struct {
 	mode   Mode
 	limits Limits
 	cols   []column // nil: infer
-	root   []segment
 	csv    CSVOptions
 	re     *regexp.Regexp
 	groups []string // named groups of re, in order
 }
 
-// NewJSON returns an extractor for one JSON document. root is a JSON path
-// (see the package documentation) to the records: an array is a list of
-// records, read one element at a time; any other value is one record. ""
-// or "$" is the whole document.
-func NewJSON(spec Spec, root string) (Extractor, error) {
-	segs, err := parsePath(root)
-	if err != nil {
-		return nil, specError("root path: %v", err)
-	}
+// NewJSON returns an extractor for one JSON document. An array at the top
+// is a list of records, read one element at a time; any other value is one
+// record.
+func NewJSON(spec Spec) (Extractor, error) {
 	x, err := newExtractor(formatJSON, spec)
 	if err != nil {
 		return nil, err
 	}
-	x.root = segs
 	return x, nil
 }
 
@@ -293,17 +285,6 @@ func newExtractor(f format, spec Spec) (*extractor, error) {
 		col := column{name: c.Name, path: c.Path, kind: c.Type, nullable: c.Nullable}
 		if col.path == "" {
 			col.path = c.Name
-		}
-		if f == formatJSON || f == formatNDJSON {
-			if c.Path == "" {
-				col.segs = []segment{{key: c.Name, index: -1}}
-			} else {
-				segs, err := parsePath(c.Path)
-				if err != nil {
-					return nil, specError("column %q: %v", c.Name, err)
-				}
-				col.segs = segs
-			}
 		}
 		x.cols = append(x.cols, col)
 	}

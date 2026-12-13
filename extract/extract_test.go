@@ -78,42 +78,10 @@ func TestExtract(t *testing.T) {
 		payload string
 		want    string
 	}{
-		{"json infer array", func() (Extractor, error) { return NewJSON(Spec{}, "") },
+		{"json infer array", func() (Extractor, error) { return NewJSON(Spec{}) },
 			`[{"a":1,"b":"x","c":true,"d":{"k":[1,2]}},{"a":2,"e":null,"b":"2026-01-01T00:00:00Z"}]`,
 			"a:int64 b:string c:bool? d:json? e:json?\n1|x|true|{\"k\":[1,2]}|<missing>\n2|2026-01-01T00:00:00Z|<missing>|<missing>|<null>"},
-		{"json infer kinds", func() (Extractor, error) { return NewJSON(Spec{}, "$") },
-			`[{"f":1.5,"t":"2026-01-01T00:00:00Z","m":1,"big":1e400},{"f":2,"t":"2026-01-02T00:00:00+01:00","m":"x","big":1}]`,
-			"f:float64 t:time m:json big:json\n1.5|2026-01-01T00:00:00Z|1|1e400\n2|2026-01-01T23:00:00Z|\"x\"|1"},
-		{"json single object root", func() (Extractor, error) { return NewJSON(Spec{}, "$.meta") },
-			`{"skip":[1,{"x":2}],"meta":{"n":3},"after":{"deep":[1]}}`,
-			"n:int64\n3"},
-		{"json root index and quoted key", func() (Extractor, error) { return NewJSON(Spec{}, `$["a b"][1]`) },
-			`{"a b":[[{"x":0}],[{"x":1},{"x":2}]]}`,
-			"x:int64\n1\n2"},
-		{"json duplicate root key uses first", func() (Extractor, error) { return NewJSON(Spec{}, "r") },
-			`{"r":[{"x":1}],"r":[{"x":2}]}`,
-			"x:int64\n1"},
-		{"json declared columns", func() (Extractor, error) {
-			return NewJSON(cols(
-				Column{Name: "id", Type: frame.String},
-				Column{Name: "first", Path: "$.tags[0]"},
-				Column{Name: "d", Path: "dur", Type: frame.Duration},
-				Column{Name: "d2", Path: "ns", Type: frame.Duration},
-				Column{Name: "raw", Path: "$", Type: frame.JSON},
-				Column{Name: "bin", Type: frame.Bytes, Nullable: true},
-				Column{Name: "ok", Type: frame.Bool},
-			), "items")
-		},
-			`{"items":[{"id":7,"tags":["a"],"dur":"1s","ns":5,"bin":"aGk=","ok":false}]}`,
-			"id:string first:string d:duration d2:duration raw:json bin:bytes? ok:bool\n7|a|1s|5ns|{\"id\":7,\"tags\":[\"a\"],\"dur\":\"1s\",\"ns\":5,\"bin\":\"aGk=\",\"ok\":false}|[104 105]|false"},
-		{"json path misses are missing", func() (Extractor, error) {
-			return NewJSON(cols(Column{Name: "x", Path: "a[3].b", Nullable: true}, Column{Name: "y", Path: "a.b", Nullable: true}), "")
-		},
-			`[{"a":[1]},{"a":"s"},{}]`,
-			"x:json? y:json?\n<missing>|<missing>\n<missing>|<missing>\n<missing>|<missing>"},
-		{"json scalars with $ column", func() (Extractor, error) { return NewJSON(cols(Column{Name: "v", Path: "$"}), "") },
-			`[1, 2, 3]`, "v:int64\n1\n2\n3"},
-		{"json empty array", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[]`, ""},
+		{"json empty array", func() (Extractor, error) { return NewJSON(Spec{}) }, `[]`, ""},
 		{"ndjson", func() (Extractor, error) { return NewNDJSON(Spec{}) },
 			"{\"a\":1}\n\n  \r\n{\"a\":2.5,\"b\":\"x\"}\r\n{\"b\":null}",
 			"a:float64? b:string?\n1|<missing>\n2.5|x\n<missing>|<null>"},
@@ -153,13 +121,13 @@ func TestExtract(t *testing.T) {
 }
 
 func TestFieldOrigin(t *testing.T) {
-	x, err := NewJSON(Spec{Name: "n"}, "")
+	x, err := NewJSON(Spec{Name: "n"})
 	f := mustExtract(t, x, err, `[{"a":1,"a b":2}]`)
 	var got []string
 	for _, d := range f.Schema() {
 		got = append(got, d.Meta.Origin)
 	}
-	if strings.Join(got, ",") != `$.a,$["a b"]` || f.Name() != "n" {
+	if strings.Join(got, ",") != `a,a b` || f.Name() != "n" {
 		t.Fatalf("origins %v, name %q", got, f.Name())
 	}
 }
@@ -192,20 +160,17 @@ func TestStrictErrors(t *testing.T) {
 		code    string
 		want    string
 	}{
-		{"json bad value", func() (Extractor, error) { return NewJSON(intCol, "") }, `[{"n":1},{"n":"` + secret + `"}]`, CodeValueInvalid, "row 2, path n: value does not convert to int64"},
-		{"json null in non-nullable", func() (Extractor, error) { return NewJSON(intCol, "") }, `[{"n":null}]`, CodeValueInvalid, "row 1, path n: no value"},
-		{"json missing in non-nullable", func() (Extractor, error) { return NewJSON(intCol, "") }, `[{}]`, CodeValueInvalid, "row 1, path n: no value"},
-		{"json syntax", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[{"a":1},{"a":` + secret + `}]`, CodeSyntax, "malformed JSON at byte"},
-		{"json syntax in skipped part", func() (Extractor, error) { return NewJSON(Spec{}, "r") }, `{"x":[` + secret + `],"r":[]}`, CodeSyntax, "malformed JSON"},
-		{"json truncated", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[{"a":1}`, CodeSyntax, "malformed JSON at byte 8"},
-		{"json empty", func() (Extractor, error) { return NewJSON(Spec{}, "") }, ``, CodeSyntax, "unexpected end of JSON"},
-		{"json trailing data", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[] []`, CodeSyntax, "data after the JSON document"},
-		{"json trailing garbage", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[] ` + secret, CodeSyntax, "malformed JSON"},
-		{"json root not found", func() (Extractor, error) { return NewJSON(Spec{}, "a.b") }, `{"a":{"c":1}}`, CodeValueInvalid, "path $.a.b: root path not found"},
-		{"json root through scalar", func() (Extractor, error) { return NewJSON(Spec{}, "a[0]") }, `{"a":"` + secret + `"}`, CodeValueInvalid, "root path not found"},
-		{"json not an object", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[{"a":1},2]`, CodeSyntax, "row 2: record is not an object"},
-		{"json duplicate key", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[{"a":1,"a":2}]`, CodeSyntax, "row 1: duplicate key"},
-		{"json empty key", func() (Extractor, error) { return NewJSON(Spec{}, "") }, `[{"":1}]`, CodeSyntax, "key 1 is empty"},
+		{"json bad value", func() (Extractor, error) { return NewJSON(intCol) }, `[{"n":1},{"n":"` + secret + `"}]`, CodeValueInvalid, "row 2, path n: value does not convert to int64"},
+		{"json null in non-nullable", func() (Extractor, error) { return NewJSON(intCol) }, `[{"n":null}]`, CodeValueInvalid, "row 1, path n: no value"},
+		{"json missing in non-nullable", func() (Extractor, error) { return NewJSON(intCol) }, `[{}]`, CodeValueInvalid, "row 1, path n: no value"},
+		{"json syntax", func() (Extractor, error) { return NewJSON(Spec{}) }, `[{"a":1},{"a":` + secret + `}]`, CodeSyntax, "malformed JSON at byte"},
+		{"json truncated", func() (Extractor, error) { return NewJSON(Spec{}) }, `[{"a":1}`, CodeSyntax, "malformed JSON at byte 8"},
+		{"json empty", func() (Extractor, error) { return NewJSON(Spec{}) }, ``, CodeSyntax, "unexpected end of JSON"},
+		{"json trailing data", func() (Extractor, error) { return NewJSON(Spec{}) }, `[] []`, CodeSyntax, "data after the JSON document"},
+		{"json trailing garbage", func() (Extractor, error) { return NewJSON(Spec{}) }, `[] ` + secret, CodeSyntax, "malformed JSON"},
+		{"json not an object", func() (Extractor, error) { return NewJSON(Spec{}) }, `[{"a":1},2]`, CodeSyntax, "row 2: record is not an object"},
+		{"json duplicate key", func() (Extractor, error) { return NewJSON(Spec{}) }, `[{"a":1,"a":2}]`, CodeSyntax, "row 1: duplicate key"},
+		{"json empty key", func() (Extractor, error) { return NewJSON(Spec{}) }, `[{"":1}]`, CodeSyntax, "key 1 is empty"},
 		{"ndjson syntax", func() (Extractor, error) { return NewNDJSON(Spec{}) }, "{\"a\":1}\n{" + secret + "\n", CodeSyntax, "row 2: malformed JSON"},
 		{"ndjson trailing", func() (Extractor, error) { return NewNDJSON(Spec{}) }, "1 2\n", CodeSyntax, "row 1: data after the JSON value"},
 		{"ndjson value", func() (Extractor, error) { return NewNDJSON(intCol) }, "{\"n\":1.5}\n", CodeValueInvalid, "row 1, path n"},
@@ -255,14 +220,14 @@ func TestLenient(t *testing.T) {
 		reasons string
 	}{
 		{"json bad values and nulls", func() (Extractor, error) {
-			return NewJSON(lenient(Column{Name: "n", Type: frame.Int64}, Column{Name: "s", Type: frame.String}), "")
+			return NewJSON(lenient(Column{Name: "n", Type: frame.Int64}, Column{Name: "s", Type: frame.String}))
 		}, `[{"n":1,"s":"a"},{"n":"x","s":{}},{"s":"c"}]`,
 			"n:int64? s:string?\n1|a\n<null>|<null>\n<missing>|c",
 			"partial nullability_widened:2 nullability_widened:1 value_invalid:1 value_invalid:1"},
 		{"json widening alone is partial", func() (Extractor, error) {
-			return NewJSON(lenient(Column{Name: "n", Type: frame.Int64}), "")
+			return NewJSON(lenient(Column{Name: "n", Type: frame.Int64}))
 		}, `[{"n":1},{"n":null}]`, "n:int64?\n1\n<null>", "partial nullability_widened:1"},
-		{"json skipped records", func() (Extractor, error) { return NewJSON(Spec{Mode: Lenient}, "") },
+		{"json skipped records", func() (Extractor, error) { return NewJSON(Spec{Mode: Lenient}) },
 			`[{"a":1},2,{"a":2,"a":3},{"":1},{"a":4}]`, "a:int64\n1\n4", "partial record_skipped:3"},
 		{"ndjson skipped", func() (Extractor, error) { return NewNDJSON(Spec{Mode: Lenient}) },
 			"{\"a\":1}\n{bad\n1 2\n{\"a\":2}\n", "a:int64\n1\n2", "partial record_skipped:2"},
@@ -316,7 +281,7 @@ func TestLimits(t *testing.T) {
 	re := regexp.MustCompile(`(?P<a>\w+)`)
 	lim := func(l Limits) Spec { return Spec{Limits: l} }
 	scalar := func(l Limits) Spec {
-		return Spec{Limits: l, Columns: []Column{{Name: "v", Path: "$", Type: frame.JSON}}}
+		return Spec{Limits: l, Columns: []Column{{Name: "v", Type: frame.JSON}}}
 	}
 	tests := []struct {
 		name    string
@@ -325,25 +290,20 @@ func TestLimits(t *testing.T) {
 		rows    int
 		reason  string
 	}{
-		{"json rows", func() (Extractor, error) { return NewJSON(lim(Limits{MaxRows: 2}), "") }, `[{"a":1},{"a":2},{"a":3}]`, 2, frame.ReasonRowCap},
-		{"json rows exact", func() (Extractor, error) { return NewJSON(lim(Limits{MaxRows: 2}), "") }, `[{"a":1},{"a":2}]`, 2, ""},
-		{"json single record", func() (Extractor, error) { return NewJSON(lim(Limits{MaxRows: 1}), "") }, `{"a":1}`, 1, ""},
-		{"json bytes", func() (Extractor, error) { return NewJSON(lim(Limits{MaxBytes: 20}), "") }, `[{"a":1},{"a":2},{"a":3},{"a":4}]`, 2, frame.ReasonByteCap},
-		{"json bytes exact", func() (Extractor, error) { return NewJSON(lim(Limits{MaxBytes: 9}), "") }, `[{"a":1}]`, 1, ""},
-		{"json bytes in tail", func() (Extractor, error) { return NewJSON(lim(Limits{MaxBytes: 16}), "r") }, `{"r":[{"a":1}],"x":[1,2,3,4]}`, 1, frame.ReasonByteCap},
-		{"json depth", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 3}), "") }, `[{"a":1},{"a":[[1]]},{"a":3}]`, 1, ReasonDepthCap},
-		{"json depth ok", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 3}), "") }, `[{"a":[1]}]`, 1, ""},
-		{"json depth on path", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 1}), "a.b") }, `{"a":{"b":1}}`, 0, ReasonDepthCap},
-		{"json depth of root array", func() (Extractor, error) { return NewJSON(scalar(Limits{MaxDepth: 1}), "a") }, `{"a":1}`, 1, ""},
-		{"json depth in array root", func() (Extractor, error) { return NewJSON(scalar(Limits{MaxDepth: 1}), "a") }, `{"a":[1]}`, 0, ReasonDepthCap},
-		{"json depth in skipped", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 2}), "r") }, `{"x":[[1]],"r":[]}`, 0, ReasonDepthCap},
-		{"json columns", func() (Extractor, error) { return NewJSON(lim(Limits{MaxColumns: 1}), "") }, `[{"a":1,"b":2},{"c":3}]`, 2, ReasonColumnCap},
-		{"json frame bytes", func() (Extractor, error) { return NewJSON(lim(Limits{MaxFrameBytes: 90}), "") }, `[{"a":1},{"a":2},{"a":3}]`, 2, frame.ReasonByteCap},
-		{"ndjson rows", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxRows: 1})) }, "1\n2\n", 1, frame.ReasonRowCap},
+		{"json rows", func() (Extractor, error) { return NewJSON(lim(Limits{MaxRows: 2})) }, `[{"a":1},{"a":2},{"a":3}]`, 2, frame.ReasonRowCap},
+		{"json rows exact", func() (Extractor, error) { return NewJSON(lim(Limits{MaxRows: 2})) }, `[{"a":1},{"a":2}]`, 2, ""},
+		{"json single record", func() (Extractor, error) { return NewJSON(lim(Limits{MaxRows: 1})) }, `{"a":1}`, 1, ""},
+		{"json bytes", func() (Extractor, error) { return NewJSON(lim(Limits{MaxBytes: 20})) }, `[{"a":1},{"a":2},{"a":3},{"a":4}]`, 2, frame.ReasonByteCap},
+		{"json bytes exact", func() (Extractor, error) { return NewJSON(lim(Limits{MaxBytes: 9})) }, `[{"a":1}]`, 1, ""},
+		{"json depth", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 3})) }, `[{"a":1},{"a":[[1]]},{"a":3}]`, 1, ReasonDepthCap},
+		{"json depth ok", func() (Extractor, error) { return NewJSON(lim(Limits{MaxDepth: 3})) }, `[{"a":[1]}]`, 1, ""},
+		{"json columns", func() (Extractor, error) { return NewJSON(lim(Limits{MaxColumns: 1})) }, `[{"a":1,"b":2},{"c":3}]`, 2, ReasonColumnCap},
+		{"json frame bytes", func() (Extractor, error) { return NewJSON(lim(Limits{MaxFrameBytes: 90})) }, `[{"a":1},{"a":2},{"a":3}]`, 2, frame.ReasonByteCap},
+		{"ndjson rows", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxRows: 1})) }, "{\"v\":1}\n{\"v\":2}\n", 1, frame.ReasonRowCap},
 		{"ndjson line", func() (Extractor, error) { return NewNDJSON(lim(Limits{MaxLineBytes: 7})) }, "{\"a\":1}\r\n{\"a\":22}\n", 1, ReasonLineCap},
-		{"ndjson line long chunk", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxLineBytes: 70000})) }, "1\n" + strings.Repeat(" ", 80000) + "2\n", 1, ReasonLineCap},
-		{"ndjson bytes", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxBytes: 4})) }, "1\n2\n3\n", 2, frame.ReasonByteCap},
-		{"ndjson depth", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxDepth: 1})) }, "[1]\n[[1]]\n", 1, ReasonDepthCap},
+		{"ndjson line long chunk", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxLineBytes: 70000})) }, "{\"v\":1}\n" + strings.Repeat(" ", 80000) + "{\"v\":2}\n", 1, ReasonLineCap},
+		{"ndjson bytes", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxBytes: 16})) }, "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n", 2, frame.ReasonByteCap},
+		{"ndjson depth", func() (Extractor, error) { return NewNDJSON(scalar(Limits{MaxDepth: 2})) }, "{\"v\":[1]}\n{\"v\":[[1]]}\n", 1, ReasonDepthCap},
 		{"csv rows", func() (Extractor, error) { return NewCSV(lim(Limits{MaxRows: 1}), CSVOptions{}) }, "a\n1\n2\n", 1, frame.ReasonRowCap},
 		{"csv bytes", func() (Extractor, error) { return NewCSV(lim(Limits{MaxBytes: 7}), CSVOptions{}) }, "a\n1\n2\n333\n", 2, frame.ReasonByteCap},
 		{"csv line", func() (Extractor, error) { return NewCSV(lim(Limits{MaxLineBytes: 3}), CSVOptions{}) }, "a\n1\n2222\n", 1, ReasonLineCap},
@@ -389,9 +349,7 @@ func TestSpecInvalid(t *testing.T) {
 		{"duplicate name", func() (Extractor, error) { return NewNDJSON(cols(Column{Name: "a"}, Column{Name: "a"})) }},
 		{"bad type", func() (Extractor, error) { return NewNDJSON(cols(Column{Name: "a", Type: 99})) }},
 		{"bad path utf8", func() (Extractor, error) { return NewLogfmt(cols(Column{Name: "a", Path: "\xff"})) }},
-		{"bad path", func() (Extractor, error) { return NewNDJSON(cols(Column{Name: "a", Path: "a..b"})) }},
-		{"bad root", func() (Extractor, error) { return NewJSON(Spec{}, "$[") }},
-		{"json bad spec", func() (Extractor, error) { return NewJSON(Spec{Mode: 9}, "") }},
+		{"json bad spec", func() (Extractor, error) { return NewJSON(Spec{Mode: 9}) }},
 		{"csv comma", func() (Extractor, error) { return NewCSV(Spec{}, CSVOptions{Comma: '"'}) }},
 		{"csv comment equals comma", func() (Extractor, error) { return NewCSV(Spec{}, CSVOptions{Comment: ','}) }},
 		{"csv bad spec", func() (Extractor, error) { return NewCSV(Spec{Mode: 9}, CSVOptions{}) }},
@@ -408,58 +366,6 @@ func TestSpecInvalid(t *testing.T) {
 				t.Fatalf("got %v", err)
 			}
 		})
-	}
-}
-
-func TestParsePath(t *testing.T) {
-	tests := []struct {
-		in, want string // want "" means invalid
-	}{
-		{"", "$"},
-		{"$", "$"},
-		{"a", "$.a"},
-		{"a.b-c_1.é", "$.a.b-c_1.é"},
-		{"$.a[0][12].b", "$.a[0][12].b"},
-		{`$["a b"]["x\"y"][3]`, `$["a b"]["x\"y"][3]`},
-		{`["a"]`, "$.a"},
-		{`[0]`, "$[0]"},
-		{`$[""]`, `$[""]`},
-		{".a", ""},
-		{"$a", ""},
-		{"a..b", ""},
-		{"a.", ""},
-		{"a[01]", ""},
-		{"a[-1]", ""},
-		{"a[x]", ""},
-		{"a[]", ""},
-		{"a[1", ""},
-		{"a[99999999999999999999]", ""},
-		{`a["x]`, ""},
-		{`a["x"`, ""},
-		{`a["\q"]`, ""},
-		{`a["x"`, ""},
-		{"a b", ""},
-		{"a*", ""},
-		{"\xff", ""},
-		{strings.Repeat("a", maxPathLen+1), ""},
-	}
-	for _, tt := range tests {
-		segs, err := parsePath(tt.in)
-		if tt.want == "" {
-			if err == nil {
-				t.Errorf("parsePath(%q) = %v, want error", tt.in, segs)
-			} else if len(tt.in) > 3 && strings.Contains(err.Error(), tt.in) {
-				t.Errorf("error quotes the path: %v", err)
-			}
-			continue
-		}
-		if err != nil {
-			t.Errorf("parsePath(%q): %v", tt.in, err)
-			continue
-		}
-		if got := formatPath(segs); got != tt.want {
-			t.Errorf("parsePath(%q) formats as %q, want %q", tt.in, got, tt.want)
-		}
 	}
 }
 
@@ -600,7 +506,7 @@ func allExtractors(t *testing.T) map[string]Extractor {
 		}
 		x[name] = e
 	}
-	e, err := NewJSON(Spec{}, "")
+	e, err := NewJSON(Spec{})
 	add("json", e, err)
 	e, err = NewNDJSON(Spec{})
 	add("ndjson", e, err)
@@ -672,7 +578,7 @@ func TestBuildChecksContext(t *testing.T) {
 }
 
 func TestConcurrentUse(t *testing.T) {
-	x, err := NewJSON(Spec{}, "")
+	x, err := NewJSON(Spec{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +600,7 @@ func TestWideObject(t *testing.T) {
 		keys = append(keys, fmt.Sprintf(`"k%d":%d`, i, i))
 	}
 	obj := "{" + strings.Join(keys, ",") + "}"
-	x, err := NewJSON(cols(Column{Name: "v", Path: "k17"}), "")
+	x, err := NewJSON(cols(Column{Name: "v", Path: "k17"}))
 	if got := dump(mustExtract(t, x, err, "["+obj+"]")); got != "v:int64\n17" {
 		t.Fatalf("got %s", got)
 	}
