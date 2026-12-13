@@ -259,14 +259,14 @@ func (r *run) jsonError(err error, offset int64) error {
 		// reported as a read failure, not passed through with their code.
 		return readError(rf.err)
 	case errors.As(err, &raw):
-		return rowError(CodeSyntax, r.row, "", raw.msg)
+		return rowError(CodeSyntax, r.errRow(), "", raw.msg)
 	case errors.Is(err, errByteLimit), errors.Is(err, errDepthLimit), errors.Is(err, errRowLimit),
 		errors.Is(err, errLineLimit), errors.Is(err, errFrameLimit), r.ctx.Err() != nil:
 		return err
 	case errors.As(err, &syn):
-		return rowError(CodeSyntax, r.row, "", fmt.Sprintf("malformed JSON at byte %d", syn.Offset))
+		return rowError(CodeSyntax, r.errRow(), "", fmt.Sprintf("malformed JSON at byte %d", syn.Offset))
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
-		return rowError(CodeSyntax, r.row, "", fmt.Sprintf("unexpected end of JSON at byte %d", offset))
+		return rowError(CodeSyntax, r.errRow(), "", fmt.Sprintf("unexpected end of JSON at byte %d", offset))
 	}
 	if _, ok := faults.As(err); ok {
 		return err

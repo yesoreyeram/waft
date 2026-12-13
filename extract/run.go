@@ -107,6 +107,7 @@ type run struct {
 
 	skipped, firstSkipped int             // lenient: malformed records
 	dropped               map[string]bool // inferred columns beyond MaxColumns
+	dropBytes             int64           // bytes held by dropped, charged to the frame budget
 	invalid               []int           // lenient: values that did not convert, by column
 	held                  int64           // estimated bytes of recs (see heldCellBytes)
 	stop                  frame.Reason
@@ -169,6 +170,16 @@ func (r *run) stopAt(code, msg string) {
 	r.stop = frame.Reason{Code: code, Message: msg}
 }
 
+// droppedEntryBytes is the estimated cost of one dropped key beyond its text:
+// the map entry and its header.
+const droppedEntryBytes = 48
+
+// errRow is the row to report for an error: the current row, or row 1 when
+// the error comes before the first record begins (rows are 1-based).
+func (r *run) errRow() int {
+	return max(r.row, 1)
+}
+
 // begin starts the next record. It returns errRowLimit when the frame is
 // full, since a further record exists.
 func (r *run) begin() error {
@@ -219,7 +230,10 @@ func (r *run) column(key string, origin func(string) string) int {
 		if r.dropped == nil {
 			r.dropped = map[string]bool{}
 		}
-		r.dropped[key] = true
+		if !r.dropped[key] {
+			r.dropped[key] = true
+			r.dropBytes += int64(len(key)) + droppedEntryBytes
+		}
 		return -1
 	}
 	r.index[key] = len(r.cols)
@@ -304,7 +318,7 @@ func (r *run) keep(rec record, added int) error {
 		size += valueBytes(v, mayBeJSON(r.cols[i].kind))
 	}
 	size += int64(added) * int64(len(r.recs)) * heldCellBytes
-	if r.held+size > r.x.limits.MaxFrameBytes {
+	if r.held+r.dropBytes+size > r.x.limits.MaxFrameBytes {
 		return errFrameLimit
 	}
 	strict := r.x.mode == Strict

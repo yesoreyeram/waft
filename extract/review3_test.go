@@ -2,6 +2,7 @@ package extract
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -29,16 +30,21 @@ func TestMissingCellsCharged(t *testing.T) {
 	}
 }
 
-// A JSON column charges a string by its JSON encoding, not its text.
+// A JSON column charges a string by its JSON encoding, not its text: the
+// first record's value is refused by the byte cap, so the bad line after it is
+// never read, and the frame is empty and truncated.
 func TestDeclaredJSONChargedEncoded(t *testing.T) {
 	x, err := NewNDJSON(Spec{Columns: []Column{{Name: "j", Type: frame.JSON}}, Limits: Limits{MaxFrameBytes: 100}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := `"` + strings.Repeat("<", 30) + `"` + "\n" + `{bad` + "\n"
-	_, err = x.Extract(context.Background(), strings.NewReader(payload))
-	if faults.CodeOf(err) == CodeSyntax {
-		t.Fatalf("encoded size not charged: a later syntax error was reported")
+	payload := `{"j":"` + strings.Repeat("<", 30) + `"}` + "\n" + `{bad` + "\n"
+	f, err := x.Extract(context.Background(), strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("err = %v, want a truncated frame (encoded size not charged?)", err)
+	}
+	if f.Len() != 0 || f.Status() != frame.StatusTruncated {
+		t.Fatalf("rows = %d, status = %v; want 0 rows, truncated", f.Len(), f.Status())
 	}
 }
 
@@ -330,4 +336,50 @@ func TestNDJSONRecordBudgetWhileDecoding(t *testing.T) {
 	if f.Len() != 0 || !strings.Contains(reasons(f), frame.ReasonByteCap) {
 		t.Fatalf("rows %d, want byte_cap with 0 rows (%s)", f.Len(), reasons(f))
 	}
+}
+
+// A syntax error before the first record is reported at row 1, not row 0.
+func TestPreRecordSyntaxErrorReportsRowOne(t *testing.T) {
+	x, err := NewJSON(Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = x.Extract(context.Background(), strings.NewReader("}"))
+	if err == nil {
+		t.Fatal("want a syntax error")
+	}
+	if !strings.Contains(err.Error(), "row 1") {
+		t.Fatalf("error = %v, want row 1", err)
+	}
+}
+
+// Dropped column names are charged to the frame budget: distinct long names
+// past MaxColumns stop the frame with a byte cap.
+func TestDroppedKeysChargedToFrameBudget(t *testing.T) {
+	x, err := NewNDJSON(Spec{Limits: Limits{MaxColumns: 1, MaxFrameBytes: 100000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString(`{"a":1}` + "\n")
+	// The cells for 501 rows fit the budget; the 500 dropped names do not.
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(&b, `{"%s%d":1}`+"\n", strings.Repeat("k", 300), i)
+	}
+	f, err := x.Extract(context.Background(), strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasReason(f, frame.ReasonByteCap) {
+		t.Fatalf("status %v, reasons %v: want a byte cap from the dropped names", f.Status(), f.Meta().Reasons)
+	}
+}
+
+func hasReason(f *frame.Frame, code string) bool {
+	for _, r := range f.Meta().Reasons {
+		if r.Code == code {
+			return true
+		}
+	}
+	return false
 }
