@@ -1,0 +1,211 @@
+package jsonata
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	bj "github.com/blues/jsonata-go"
+
+	"github.com/yesoreyeram/waft/extract"
+	"github.com/yesoreyeram/waft/faults"
+	"github.com/yesoreyeram/waft/frame"
+)
+
+const items = `{"items":[{"id":1,"name":"a","score":3},{"id":2,"name":"b","score":1},{"id":3,"name":"c","score":5}]}`
+
+func cols() []extract.Column {
+	return []extract.Column{
+		{Name: "id", Type: frame.Int64},
+		{Name: "name", Type: frame.String},
+		{Name: "score", Type: frame.Int64},
+	}
+}
+
+func run(t *testing.T, expr, payload string, spec extract.Spec, opts Options) (*frame.Frame, error) {
+	t.Helper()
+	x, err := New(expr, spec, opts)
+	if err != nil {
+		return nil, err
+	}
+	return x.Extract(context.Background(), strings.NewReader(payload))
+}
+
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("want %s, got no error", code)
+	}
+	if got := faults.CodeOf(err); got != code {
+		t.Fatalf("code = %q, want %q (%v)", got, code, err)
+	}
+}
+
+func TestSelectAndReshape(t *testing.T) {
+	spec := extract.Spec{Name: "t", Columns: cols()}
+	f, err := run(t, `items[score > 2]`, items, spec, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 2 {
+		t.Fatalf("rows = %d, want 2", f.Len())
+	}
+	if f.Status() != frame.StatusComplete {
+		t.Fatalf("status = %v, want complete", f.Status())
+	}
+}
+
+func TestProjectionRenamesKeys(t *testing.T) {
+	spec := extract.Spec{Name: "t", Columns: []extract.Column{{Name: "label", Type: frame.String}}}
+	f, err := run(t, `items.{"label": name}`, items, spec, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 3 {
+		t.Fatalf("rows = %d, want 3", f.Len())
+	}
+}
+
+func TestSingleObjectIsOneRecord(t *testing.T) {
+	spec := extract.Spec{Name: "t", Columns: []extract.Column{{Name: "id", Type: frame.Int64}}}
+	f, err := run(t, `items[0]`, items, spec, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 1 {
+		t.Fatalf("rows = %d, want 1", f.Len())
+	}
+}
+
+func TestUndefinedIsNoRecords(t *testing.T) {
+	spec := extract.Spec{Name: "t", Columns: cols()}
+	f, err := run(t, `items[score > 100]`, items, spec, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Len() != 0 {
+		t.Fatalf("rows = %d, want 0", f.Len())
+	}
+}
+
+func TestScalarResultIsRejected(t *testing.T) {
+	spec := extract.Spec{Name: "t"}
+	_, err := run(t, `items.id`, items, spec, Options{})
+	wantCode(t, err, CodeResultInvalid)
+}
+
+func TestCompileErrorIsRejected(t *testing.T) {
+	_, err := New(`items[`, extract.Spec{Name: "t"}, Options{})
+	wantCode(t, err, CodeExpressionInvalid)
+}
+
+func TestInvalidSpecIsRejected(t *testing.T) {
+	_, err := New(`items`, extract.Spec{Name: "t", Limits: extract.Limits{MaxRows: -1}}, Options{})
+	wantCode(t, err, extract.CodeSpecInvalid)
+	_, err = New(`items`, extract.Spec{Name: "t"}, Options{Timeout: -time.Second})
+	wantCode(t, err, extract.CodeSpecInvalid)
+}
+
+func TestStrictValueMismatchComesFromRecordStage(t *testing.T) {
+	spec := extract.Spec{Name: "t", Columns: []extract.Column{{Name: "name", Type: frame.Int64}}}
+	_, err := run(t, `items`, items, spec, Options{})
+	wantCode(t, err, extract.CodeValueInvalid)
+}
+
+func TestMalformedPayload(t *testing.T) {
+	spec := extract.Spec{Name: "t"}
+	_, err := run(t, `items`, `{"items":[`, spec, Options{})
+	wantCode(t, err, extract.CodeSyntax)
+	_, err = run(t, `items`, `{} {}`, spec, Options{})
+	wantCode(t, err, extract.CodeSyntax)
+}
+
+func TestPayloadOverMaxBytes(t *testing.T) {
+	spec := extract.Spec{Name: "t", Limits: extract.Limits{MaxBytes: 8}}
+	_, err := run(t, `items`, items, spec, Options{})
+	wantCode(t, err, CodeLimitExceeded)
+}
+
+func TestPayloadOverMaxDepth(t *testing.T) {
+	spec := extract.Spec{Name: "t", Limits: extract.Limits{MaxDepth: 2}}
+	_, err := run(t, `$`, `[[[1]]]`, spec, Options{})
+	wantCode(t, err, CodeLimitExceeded)
+}
+
+func TestTimeoutAbandonsEvaluation(t *testing.T) {
+	// A long reduction; a nanosecond timeout always fires first.
+	spec := extract.Spec{Name: "t"}
+	_, err := run(t, `$sum([1..1000000])`, `{}`, spec, Options{Timeout: time.Nanosecond})
+	wantCode(t, err, CodeTimeout)
+}
+
+func TestContextCancellation(t *testing.T) {
+	x, err := New(`items`, extract.Spec{Name: "t"}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := x.Extract(ctx, strings.NewReader(items)); err == nil {
+		t.Fatal("want an error from a cancelled context")
+	}
+}
+
+// TestConcurrentUse runs one extractor from many goroutines; run with -race.
+// Evaluations are serialized, so the timeout covers the queue as well: it is
+// long here so that queued callers do not time out.
+func TestConcurrentUse(t *testing.T) {
+	x, err := New(`items[score > 2]`, extract.Spec{Name: "t", Columns: cols()}, Options{Timeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f, err := x.Extract(context.Background(), strings.NewReader(items))
+			if err != nil || f.Len() != 2 {
+				t.Errorf("rows = %v, err = %v", f, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// TestConformance pins the JSONata features this package relies on, as
+// implemented by jsonata-js 1.5.4 (see the package's Known limits).
+func TestConformance(t *testing.T) {
+	var doc any
+	if err := json.Unmarshal([]byte(items), &doc); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		expr string
+		want any
+	}{
+		{`$count(items)`, 3.0},
+		{`$string(items[0].id)`, "1"},
+		{`items[name in ["a","c"]].id`, []any{1.0, 3.0}},
+		{`$sum(items.score)`, 9.0},
+		{`$sum(items[score > 2].score)`, 8.0},
+	}
+	for _, c := range cases {
+		expr, err := bj.Compile(c.expr)
+		if err != nil {
+			t.Fatalf("%s: compile: %v", c.expr, err)
+		}
+		got, err := expr.Eval(doc)
+		if err != nil {
+			t.Fatalf("%s: eval: %v", c.expr, err)
+		}
+		gb, _ := json.Marshal(got)
+		wb, _ := json.Marshal(c.want)
+		if string(gb) != string(wb) {
+			t.Fatalf("%s = %s, want %s", c.expr, gb, wb)
+		}
+	}
+}
