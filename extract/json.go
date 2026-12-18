@@ -297,8 +297,8 @@ func (f failingReader) Read(p []byte) (int, error) {
 // the whole document as one record.
 func (r *run) readJSON(rd io.Reader) error {
 	// Input must reach the decoder unchanged: json.Decoder would replace
-	// invalid UTF-8, and in strict mode lone surrogates, with U+FFFD.
-	src := &rawChecker{r: failingReader{rd}, surrogates: r.x.mode != Lenient}
+	// invalid UTF-8 or lone surrogates, with U+FFFD, in every mode.
+	src := &rawChecker{r: failingReader{rd}}
 	j := newJSONReader(src, r.x.limits.MaxDepth)
 	if err := r.records(j, 0); err != nil {
 		return r.jsonError(err, j.dec.InputOffset())

@@ -17,10 +17,6 @@ func (e errRawText) Error() string { return e.msg }
 // surrogate pairing there. Structural errors are left to the decoder.
 type rawChecker struct {
 	r io.Reader
-	// surrogates says whether unpaired surrogate escapes are refused. Lenient
-	// mode leaves them to the per-cell handling, but still refuses invalid
-	// UTF-8, which the decoder would otherwise replace.
-	surrogates bool
 
 	inStr   bool
 	esc     bool // a backslash was read inside a string
@@ -111,9 +107,6 @@ func (c *rawChecker) step(b byte) string {
 
 // endEscape checks a completed \uXXXX escape for pairing.
 func (c *rawChecker) endEscape() string {
-	if !c.surrogates {
-		return ""
-	}
 	v := c.hexVal
 	switch {
 	case v >= 0xD800 && v <= 0xDBFF:
