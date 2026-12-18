@@ -63,7 +63,7 @@ waft/
 ├── httpx/              safe, observable HTTP client
 ├── auth/               apply credentials to requests
 ├── paginate/           safe pagination
-├── extract/            payloads to frames
+├── extract/            ✅ payloads to frames
 │   ├── jq/             jq extractor
 │   ├── jsonata/        JSONata extractor
 │   └── xml/            XPath and CSS selectors
