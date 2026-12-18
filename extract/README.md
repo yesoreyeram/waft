@@ -35,7 +35,7 @@ Each `Column` takes the value at its `Path` in every record: the top-level key f
 
 ## Nested values
 
-JSON and NDJSON columns read top-level keys only. Nested fields, array elements, wildcards and filters are not part of this module: use the `extract/jsonata` module (planned, #27) or `extract/jq` (planned, #26) for those.
+JSON and NDJSON columns read top-level keys only. Nested fields, array elements, wildcards and filters are not part of this module: use the `extract/jsonata` module (#27) or `extract/jq` (planned, #26) for those.
 
 ## Strict and lenient
 
