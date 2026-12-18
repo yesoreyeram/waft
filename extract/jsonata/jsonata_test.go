@@ -368,3 +368,29 @@ func TestReaderErrorTextIsNotKept(t *testing.T) {
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("payload-marker") }
+
+func TestTypedSliceResultIsRecords(t *testing.T) {
+	// $match returns []map[string]any, not []any; each map is a record.
+	v := []map[string]any{{"x": 1}, {"x": 2}}
+	items := topLevelItems(v)
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2", len(items))
+	}
+	got, err := recordLines(context.Background(), v, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "{\"x\":1}\n{\"x\":2}\n"; string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestCancelStopsLongString(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	long := strings.Repeat("a", 1<<20)
+	e := &encoder{ctx: ctx, limit: 1 << 30}
+	if err := e.str(long); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}

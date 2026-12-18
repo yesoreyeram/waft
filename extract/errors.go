@@ -96,7 +96,16 @@ func rowError(code string, row int, path, msg string) *faults.Error {
 	return faults.New(category(code), code, publicMessage(code)).WithDetail(detail).WithAttrs(attrs...)
 }
 
-// readError wraps an error returned by the caller's reader.
+// readError wraps an error returned by the caller's reader. The reader's
+// message is not kept, since it may hold credentials or response text;
+// the chain is kept so errors.Is still finds the reader's error.
 func readError(err error) *faults.Error {
-	return faults.Wrap(err, faults.Retryable, CodeReadFailed, publicMessage(CodeReadFailed))
+	return faults.Wrap(redactedCause{err}, faults.Retryable, CodeReadFailed, publicMessage(CodeReadFailed))
 }
+
+// redactedCause hides the text of a wrapped error and keeps the chain.
+type redactedCause struct{ err error }
+
+func (redactedCause) Error() string { return "reader error" }
+
+func (r redactedCause) Unwrap() error { return r.err }

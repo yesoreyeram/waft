@@ -336,6 +336,23 @@ func (x *extractor) eval(ctx context.Context, doc any) (any, error) {
 	}
 }
 
+// topLevelItems returns the records of a result: the elements of any slice
+// or array, whatever its element type, or the value itself.
+func topLevelItems(v any) []any {
+	if items, ok := v.([]any); ok {
+		return items
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return []any{v}
+	}
+	items := make([]any, rv.Len())
+	for i := range items {
+		items[i] = rv.Index(i).Interface()
+	}
+	return items
+}
+
 // recordLines turns an evaluation result into NDJSON, one object per line.
 // Nothing (undefined or null) means no records. Each record is written by
 // encoder, which stops at limit bytes and checks the context as it goes, so
@@ -344,10 +361,7 @@ func recordLines(ctx context.Context, v any, limit int64) ([]byte, error) {
 	if v == nil {
 		return nil, nil
 	}
-	items, ok := v.([]any)
-	if !ok {
-		items = []any{v}
-	}
+	items := topLevelItems(v)
 	e := &encoder{ctx: ctx, limit: limit}
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
@@ -548,6 +562,9 @@ func (e *encoder) str(s string) error {
 		return err
 	}
 	for i := 0; i < len(s); {
+		if err := e.tick(); err != nil {
+			return err
+		}
 		c := s[i]
 		if c < utf8.RuneSelf {
 			i++
